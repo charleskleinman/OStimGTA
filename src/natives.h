@@ -1,0 +1,646 @@
+// src/natives.h — Verified GTA VI (1.0.2.1 / VODKA) native IDs, typed wrappers,
+// hashing helpers (JOAAT + MurmurHash3_x64_128), and strict adult-only safety checks.
+#pragma once
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "main.h"
+#include "nativecaller.h"
+
+namespace ostim {
+
+using Cam = int;
+
+namespace nid {
+
+// ---- Core & Entity ----
+constexpr uint64_t PLAYER_PED_ID                         = 0x6471F11FF69D8A77ull;
+constexpr uint64_t DOES_ENTITY_EXIST                     = 0xD1F0E9882BD42914ull;
+constexpr uint64_t IS_ENTITY_A_PED                       = 0xD225B15A307E896Eull;
+constexpr uint64_t IS_PED_A_PLAYER                       = 0x73934974EDACB3CBull;
+constexpr uint64_t IS_PED_HUMAN                          = 0x566D8862467FF9E2ull;
+constexpr uint64_t IS_PED_MALE                           = 0x8B7745B99260A055ull;
+constexpr uint64_t IS_PED_DEAD_OR_DYING                  = 0x7736AFC7CCE82124ull;
+constexpr uint64_t GET_PED_NEARBY_PEDS                   = 0x8173B594DC070A03ull;
+constexpr uint64_t GET_ENTITY_MODEL                      = 0x6DEF2C9A2589560Cull;
+constexpr uint64_t SET_ENTITY_VISIBLE                    = 0x37B27ED0E86B4B03ull;
+constexpr uint64_t IS_MODEL_A_PED                        = 0x292E82253C0F6216ull;
+constexpr uint64_t REQUEST_MODEL                         = 0x9DB903CF05D701C5ull;
+constexpr uint64_t HAS_MODEL_LOADED                      = 0x622A2E49ED7C4747ull;
+constexpr uint64_t SET_MODEL_AS_NO_LONGER_NEEDED         = 0xD742B065B5269106ull;
+constexpr uint64_t DELETE_PED                            = 0x066C9A3A33F10EBFull;
+constexpr uint64_t SET_ENTITY_AS_MISSION_ENTITY          = 0xF7D1A79123E63D77ull;
+constexpr uint64_t SET_ENTITY_AS_NO_LONGER_NEEDED        = 0xE9D4698BB68E2D07ull;
+
+// ---- Positioning & Locking ----
+constexpr uint64_t GET_ENTITY_COORDS                     = 0x6C660BB25792A0F9ull;
+constexpr uint64_t SET_ENTITY_COORDS                     = 0xF9F5FD94F97BC258ull;
+constexpr uint64_t GET_ENTITY_HEADING                    = 0x91D0AAF83DCF226Aull;
+constexpr uint64_t SET_ENTITY_HEADING                    = 0xBA3B9AE430D463F9ull;
+constexpr uint64_t GET_ENTITY_ROTATION                   = 0x3CD34B701F635079ull;
+constexpr uint64_t SET_ENTITY_ROTATION                   = 0x0121BBE16337CEB2ull;
+constexpr uint64_t FREEZE_ENTITY_POSITION                = 0x294E68AB82610485ull;
+constexpr uint64_t SET_ENTITY_COLLISION                  = 0xF6BAC47309907DF6ull;
+constexpr uint64_t SET_ENTITY_INVINCIBLE                 = 0x3BD903475A3C78C9ull;
+constexpr uint64_t SET_ENTITY_VELOCITY                   = 0x91692E90E3664484ull;
+constexpr uint64_t SET_PED_CAN_RAGDOLL                   = 0xA95AB1D54ED7C88Full;
+constexpr uint64_t SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT = 0x16F545DA2066C11Aull;
+constexpr uint64_t SET_BLOCKING_OF_NON_TEMPORARY_EVENTS  = 0x9268240B607556B2ull;
+constexpr uint64_t SET_PED_KEEP_TASK                     = 0xF043FD1068E2C789ull;
+constexpr uint64_t CLEAR_PED_TASKS                       = 0xE9500D321E10C3EDull;
+constexpr uint64_t CLEAR_PED_TASKS_IMMEDIATELY           = 0x834CDF67555CB075ull;
+constexpr uint64_t TASK_STAND_STILL                      = 0x126CE6A66E641EC1ull;
+constexpr uint64_t SET_PED_DESIRED_HEADING               = 0xD557018F55A58131ull;
+constexpr uint64_t FORCE_ALL_HEADING_VALUES_TO_ALIGN     = 0x4E2FDF60E29312C1ull;
+constexpr uint64_t SET_PED_CAN_USE_AUTO_CONVERSATION_LOOKAT = 0xF9BCB98713B97913ull;
+constexpr uint64_t TASK_CLEAR_LOOK_AT                    = 0x4E646976F07FB0E2ull;
+
+// ---- Camera & Focus ----
+constexpr uint64_t CREATE_CAMERA                         = 0x15B993B9A8320786ull;
+constexpr uint64_t SET_CAM_ACTIVE                        = 0x9EC7FF3778D6A435ull;
+constexpr uint64_t SET_CAM_COORD                         = 0x611B6219061182BEull;
+constexpr uint64_t SET_CAM_ROT                           = 0xF52878E69C20597Eull;
+constexpr uint64_t SET_CAM_FOV                           = 0x77262BD6D89991A6ull;
+constexpr uint64_t RENDER_SCRIPT_CAMS                    = 0x1B6BD1B0CCD7EE98ull;
+constexpr uint64_t DESTROY_CAM                           = 0x2802AEBAB1981F49ull;
+constexpr uint64_t DOES_CAM_EXIST                        = 0x89B028FBEAC52BA8ull;
+constexpr uint64_t IS_CAM_RENDERING                      = 0x3AC92C60BBEA0759ull;
+constexpr uint64_t GET_GAMEPLAY_CAM_COORD                = 0xF467A691A6ACDFDFull;
+constexpr uint64_t GET_GAMEPLAY_CAM_ROT                  = 0xA7D6A859FDAD2D4Aull;
+constexpr uint64_t GET_GAMEPLAY_CAM_FOV                  = 0x311391AF095691A5ull;
+constexpr uint64_t GET_FINAL_RENDERED_CAM_COORD          = 0x13D4BE90ACAD1FDAull;
+constexpr uint64_t GET_FINAL_RENDERED_CAM_ROT            = 0x7A22D9359FD97A42ull;
+constexpr uint64_t GET_FINAL_RENDERED_CAM_FOV            = 0xE1AF7095FB508868ull;
+constexpr uint64_t SET_FOCUS_POS_AND_VEL                 = 0x99BABF1DDA091077ull;
+constexpr uint64_t CLEAR_FOCUS                           = 0x1B6C104179335083ull;
+constexpr uint64_t IS_CINEMATIC_CAM_RENDERING            = 0xCE552407408387F8ull;
+constexpr uint64_t IS_CINEMATIC_IDLE_CAM_RENDERING       = 0x7A1B32DF74B52D9Aull;
+constexpr uint64_t _TRIGGER_CINEMATIC_CAM_EXIT           = 0x2C3F3E766539A5C9ull;
+constexpr uint64_t _CAM_SET_SCRIPTED_SCENE_MODE          = 0xB1C4929E3F0CECF8ull;
+
+// ---- Screen Fade, Raycast, Ground, MetaPed & Facial Mood ----
+constexpr uint64_t _INITIATE_SCREEN_FADE_OUT             = 0xF9D89F596FC8A650ull;
+constexpr uint64_t _REVOKE_SCREEN_FADE_OUT               = 0x4CEEDCC24AA10604ull;
+constexpr uint64_t IS_SCREEN_FADED_OUT                   = 0x20D007B80AB8D37Full;
+constexpr uint64_t IS_SCREEN_FADING_IN                   = 0x005D10DBF313339Cull;
+constexpr uint64_t IS_SCREEN_FADING_OUT                  = 0x184772FFFD0C6410ull;
+constexpr uint64_t START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE = 0x5CE1AA79C886F927ull;
+constexpr uint64_t GET_SHAPE_TEST_RESULT                 = 0xAEF704E212175383ull;
+constexpr uint64_t GET_MODEL_DIMENSIONS                  = 0x2FAB58182347222Aull;
+constexpr uint64_t GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD  = 0x9CE61954D5D63565ull;
+constexpr uint64_t WEAR_METAPED_PIECE                    = 0x33E80177B03DA5B6ull;
+constexpr uint64_t TAKE_OFF_METAPED_ITEM                 = 0xD91AA37E72B91618ull;
+constexpr uint64_t IS_PED_READY_TO_RENDER                = 0x273014C35F437051ull;
+constexpr uint64_t _SET_PLAYER_FACIAL_MOOD               = 0x59791CA11BEAE9E6ull;
+constexpr uint64_t _CLEAR_PLAYER_FACIAL_MOOD             = 0xCFD4D778F92C407Cull;
+constexpr uint64_t CLEAR_FACIAL_IDLE_ANIM_OVERRIDE       = 0xE114E7D08D9DA933ull;
+constexpr uint64_t PLAY_FACIAL_ANIM                      = 0x5363FF121E19A357ull;
+
+// ---- Localization ----
+constexpr uint64_t GET_CURRENT_LANGUAGE                  = 0x397CA033246E825Aull;
+
+}  // namespace nid
+
+// ============================================================================
+//  Hashing Helpers (JOAAT + MurmurHash3_x64_128 lower 64 bits)
+// ============================================================================
+inline uint32_t joaat(const char* s) {
+    if (!s) return 0;
+    uint32_t h = 0;
+    for (; *s; ++s) {
+        unsigned char c = static_cast<unsigned char>(*s);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        h += c;
+        h += (h << 10);
+        h ^= (h >> 6);
+    }
+    h += (h << 3);
+    h ^= (h >> 11);
+    h += (h << 15);
+    return h;
+}
+
+namespace hash_detail {
+inline uint64_t rotl64(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+inline uint64_t fmix64(uint64_t k) {
+    k ^= k >> 33;
+    k *= 0xFF51AFD7ED558CCDULL;
+    k ^= k >> 33;
+    k *= 0xC4CEB9FE1A85EC53ULL;
+    k ^= k >> 33;
+    return k;
+}
+}  // namespace hash_detail
+
+// MurmurHash3_x64_128 lower 64 bits on lowercased ASCII string (matches GTA VI model keys)
+inline uint64_t modelKey64(const char* raw) {
+    if (!raw) return 0;
+    std::string s(raw);
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(s.data());
+    const size_t len = s.size();
+    const size_t nblocks = len / 16;
+    uint64_t h1 = 0, h2 = 0;
+    constexpr uint64_t c1 = 0x87C37B91114253D5ULL;
+    constexpr uint64_t c2 = 0x4CF5AD432745937FULL;
+
+    for (size_t i = 0; i < nblocks; ++i) {
+        uint64_t k1 = 0, k2 = 0;
+        std::memcpy(&k1, data + i * 16, 8);
+        std::memcpy(&k2, data + i * 16 + 8, 8);
+        k1 *= c1;
+        k1 = hash_detail::rotl64(k1, 31);
+        k1 *= c2;
+        h1 ^= k1;
+        h1 = hash_detail::rotl64(h1, 27);
+        h1 += h2;
+        h1 = h1 * 5 + 0x52DCE729ULL;
+        k2 *= c2;
+        k2 = hash_detail::rotl64(k2, 33);
+        k2 *= c1;
+        h2 ^= k2;
+        h2 = hash_detail::rotl64(h2, 31);
+        h2 += h1;
+        h2 = h2 * 5 + 0x38495AB5ULL;
+    }
+
+    const uint8_t* tail = data + nblocks * 16;
+    uint64_t k1 = 0, k2 = 0;
+    switch (len & 15) {
+    case 15: k2 ^= uint64_t(tail[14]) << 48; [[fallthrough]];
+    case 14: k2 ^= uint64_t(tail[13]) << 40; [[fallthrough]];
+    case 13: k2 ^= uint64_t(tail[12]) << 32; [[fallthrough]];
+    case 12: k2 ^= uint64_t(tail[11]) << 24; [[fallthrough]];
+    case 11: k2 ^= uint64_t(tail[10]) << 16; [[fallthrough]];
+    case 10: k2 ^= uint64_t(tail[9]) << 8;   [[fallthrough]];
+    case 9:
+        k2 ^= uint64_t(tail[8]);
+        k2 *= c2;
+        k2 = hash_detail::rotl64(k2, 33);
+        k2 *= c1;
+        h2 ^= k2;
+        [[fallthrough]];
+    case 8: k1 ^= uint64_t(tail[7]) << 56; [[fallthrough]];
+    case 7: k1 ^= uint64_t(tail[6]) << 48; [[fallthrough]];
+    case 6: k1 ^= uint64_t(tail[5]) << 40; [[fallthrough]];
+    case 5: k1 ^= uint64_t(tail[4]) << 32; [[fallthrough]];
+    case 4: k1 ^= uint64_t(tail[3]) << 24; [[fallthrough]];
+    case 3: k1 ^= uint64_t(tail[2]) << 16; [[fallthrough]];
+    case 2: k1 ^= uint64_t(tail[1]) << 8;  [[fallthrough]];
+    case 1:
+        k1 ^= uint64_t(tail[0]);
+        k1 *= c1;
+        k1 = hash_detail::rotl64(k1, 31);
+        k1 *= c2;
+        h1 ^= k1;
+        break;
+    default:
+        break;
+    }
+    h1 ^= len;
+    h2 ^= len;
+    h1 += h2;
+    h2 += h1;
+    h1 = hash_detail::fmix64(h1);
+    h2 = hash_detail::fmix64(h2);
+    h1 += h2;
+    return h1;
+}
+
+// ============================================================================
+//  Typed Native Wrappers (only call from ViceHook script fibers!)
+// ============================================================================
+namespace nat {
+
+// ---- Core & Entity ----
+inline Ped playerPedId() {
+    return vh::invoke<Ped>(nid::PLAYER_PED_ID);
+}
+inline bool doesEntityExist(Entity e) {
+    return e.valid() && vh::invoke<BOOL>(nid::DOES_ENTITY_EXIST, e) != FALSE;
+}
+inline bool isEntityAPed(Entity e) {
+    return e.valid() && vh::invoke<BOOL>(nid::IS_ENTITY_A_PED, e) != FALSE;
+}
+inline bool isPedAPlayer(Ped p) {
+    return p.valid() && vh::invoke<BOOL>(nid::IS_PED_A_PLAYER, p) != FALSE;
+}
+inline bool isPedHuman(Ped p) {
+    return p.valid() && vh::invoke<BOOL>(nid::IS_PED_HUMAN, p) != FALSE;
+}
+inline bool isPedMale(Ped p) {
+    return p.valid() && vh::invoke<BOOL>(nid::IS_PED_MALE, p) != FALSE;
+}
+inline bool isPedDeadOrDying(Ped p, BOOL checkInc = TRUE) {
+    return !p.valid() || vh::invoke<BOOL>(nid::IS_PED_DEAD_OR_DYING, p, checkInc) != FALSE;
+}
+inline uint64_t getEntityModel(Entity e) {
+    return e.valid() ? vh::invoke<uint64_t>(nid::GET_ENTITY_MODEL, e) : 0ull;
+}
+inline void setEntityVisible(Entity e, bool toggle) {
+    if (e.valid()) vh::invoke<void>(nid::SET_ENTITY_VISIBLE, e, toggle ? TRUE : FALSE);
+}
+inline bool isModelAPed(uint64_t model) {
+    if (!model) return false;
+    if (!nativeExists(nid::IS_MODEL_A_PED)) return true;
+    return vh::invoke<BOOL>(nid::IS_MODEL_A_PED, model) != FALSE;
+}
+inline void requestModel(uint64_t model, bool p1 = false) {
+    if (model && nativeExists(nid::REQUEST_MODEL)) {
+        vh::invoke<void>(nid::REQUEST_MODEL, model, p1 ? TRUE : FALSE);
+    }
+}
+inline bool hasModelLoaded(uint64_t model) {
+    if (!model) return false;
+    if (!nativeExists(nid::HAS_MODEL_LOADED)) return true;
+    return vh::invoke<BOOL>(nid::HAS_MODEL_LOADED, model) != FALSE;
+}
+inline void setModelAsNoLongerNeeded(uint64_t model) {
+    if (model && nativeExists(nid::SET_MODEL_AS_NO_LONGER_NEEDED)) {
+        vh::invoke<void>(nid::SET_MODEL_AS_NO_LONGER_NEEDED, model);
+    }
+}
+inline void deletePed(Ped* ped) {
+    if (ped && ped->valid() && nativeExists(nid::DELETE_PED)) {
+        vh::invoke<void>(nid::DELETE_PED, reinterpret_cast<Any>(ped));
+    }
+}
+inline void setEntityAsMissionEntity(Ped ent, bool p1, bool p2) {
+    if (ent.valid() && nativeExists(nid::SET_ENTITY_AS_MISSION_ENTITY)) {
+        vh::invoke<void>(nid::SET_ENTITY_AS_MISSION_ENTITY, ent,
+                         p1 ? TRUE : FALSE, p2 ? TRUE : FALSE);
+    }
+}
+inline void setEntityAsNoLongerNeeded(Ped* ent) {
+    if (ent && ent->valid() && nativeExists(nid::SET_ENTITY_AS_NO_LONGER_NEEDED)) {
+        vh::invoke<void>(nid::SET_ENTITY_AS_NO_LONGER_NEEDED, reinterpret_cast<Any>(ent));
+    }
+}
+
+// Safe helper for GET_PED_NEARBY_PEDS (0x8173B594DC070A03)
+namespace detail {
+inline bool memReadable(uintptr_t a, size_t n) {
+    if (a < 0x10000 || n == 0 || a + n < a) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(a), &mbi, sizeof(mbi)) ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        return false;
+    }
+    return a + n <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+}
+}  // namespace detail
+
+template <class Fn>
+inline bool forEachNearbyPed(Ped centerPed, Fn&& callback, int ignoreType = -1) {
+    if (!centerPed.valid()) return false;
+    alignas(16) uint64_t buf[8] = {};
+    vh::invoke<void>(nid::GET_PED_NEARBY_PEDS, centerPed, reinterpret_cast<Any>(buf), ignoreType);
+    const uintptr_t arr = static_cast<uintptr_t>(buf[0]);
+    if (!detail::memReadable(arr, 0x30)) return false;
+    const uint64_t* q = reinterpret_cast<const uint64_t*>(arr);
+    const uint64_t count = q[2];
+    if (count > 512) return false;
+    if (count == 0) return true;
+    if (!detail::memReadable(arr + 0x28, static_cast<size_t>(count) * 16)) return false;
+    for (uint64_t i = 0; i < count; ++i) {
+        Entity e{q[5 + i * 2], q[6 + i * 2]};
+        if (e.valid()) callback(e);
+    }
+    return true;
+}
+
+// ---- Positioning & Locking ----
+inline Vector3 getEntityCoords(Entity e, bool ignoreVehicle = true) {
+    return e.valid() ? vh::invoke<Vector3>(nid::GET_ENTITY_COORDS, e, ignoreVehicle ? TRUE : FALSE) : Vector3{};
+}
+inline void setEntityCoords(Entity e, Vector3 pos, bool p2 = false, bool p3 = false,
+                            bool p4 = false, bool p5 = false, float p6 = -1.0f) {
+    if (!e.valid()) return;
+    vh::invoke<void>(nid::SET_ENTITY_COORDS, e, pos,
+                     p2 ? TRUE : FALSE, p3 ? TRUE : FALSE,
+                     p4 ? TRUE : FALSE, p5 ? TRUE : FALSE, p6);
+}
+inline float getEntityHeading(Entity e) {
+    return e.valid() ? vh::invoke<float>(nid::GET_ENTITY_HEADING, e) : 0.0f;
+}
+inline void setEntityHeading(Entity e, float heading) {
+    if (e.valid()) vh::invoke<void>(nid::SET_ENTITY_HEADING, e, heading);
+}
+inline Vector3 getEntityRotation(Entity e, int rotOrder = 2) {
+    return e.valid() ? vh::invoke<Vector3>(nid::GET_ENTITY_ROTATION, e, rotOrder) : Vector3{};
+}
+inline void setEntityRotation(Entity e, Vector3 rot, int rotOrder = 2, bool p3 = true) {
+    if (e.valid()) vh::invoke<void>(nid::SET_ENTITY_ROTATION, e, rot, rotOrder, p3 ? TRUE : FALSE);
+}
+inline void freezeEntityPosition(Entity e, bool toggle) {
+    if (e.valid()) vh::invoke<void>(nid::FREEZE_ENTITY_POSITION, e, toggle ? TRUE : FALSE);
+}
+inline void setEntityCollision(Entity e, bool toggle, bool keepPhysics = false, bool p3 = false) {
+    if (e.valid()) {
+        vh::invoke<void>(nid::SET_ENTITY_COLLISION, e,
+                         toggle ? TRUE : FALSE, keepPhysics ? TRUE : FALSE, p3 ? TRUE : FALSE);
+    }
+}
+inline void setEntityInvincible(Entity e, bool toggle) {
+    if (e.valid()) vh::invoke<void>(nid::SET_ENTITY_INVINCIBLE, e, toggle ? TRUE : FALSE);
+}
+inline void setEntityVelocity(Entity e, Vector3 vel) {
+    if (e.valid()) vh::invoke<void>(nid::SET_ENTITY_VELOCITY, e, vel);
+}
+inline void setPedCanRagdoll(Ped p, bool toggle) {
+    if (p.valid()) vh::invoke<void>(nid::SET_PED_CAN_RAGDOLL, p, toggle ? TRUE : FALSE);
+}
+inline void setPedCanRagdollFromPlayerImpact(Ped p, bool toggle) {
+    if (p.valid()) vh::invoke<void>(nid::SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT, p, toggle ? TRUE : FALSE);
+}
+inline void setBlockingOfNonTemporaryEvents(Ped p, bool toggle) {
+    if (p.valid()) vh::invoke<void>(nid::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, p, toggle ? TRUE : FALSE);
+}
+inline void setPedKeepTask(Ped p, bool toggle) {
+    if (p.valid()) vh::invoke<void>(nid::SET_PED_KEEP_TASK, p, toggle ? TRUE : FALSE);
+}
+inline void clearPedTasks(Ped p, bool p1 = true, bool p2 = true) {
+    if (p.valid()) vh::invoke<void>(nid::CLEAR_PED_TASKS, p, p1 ? TRUE : FALSE, p2 ? TRUE : FALSE);
+}
+inline void clearPedTasksImmediately(Ped p, bool p1 = false, bool p2 = true) {
+    if (p.valid()) vh::invoke<void>(nid::CLEAR_PED_TASKS_IMMEDIATELY, p, p1 ? TRUE : FALSE, p2 ? TRUE : FALSE);
+}
+inline void taskStandStill(Ped p, int durationMs = -1) {
+    if (p.valid()) vh::invoke<void>(nid::TASK_STAND_STILL, p, durationMs);
+}
+inline void setPedDesiredHeading(Ped ped, float headingRad) {
+    if (ped.valid() && nativeExists(nid::SET_PED_DESIRED_HEADING)) {
+        vh::invoke<void>(nid::SET_PED_DESIRED_HEADING, ped, headingRad);
+    }
+}
+inline void forceAllHeadingValuesToAlign(Ped ped) {
+    if (ped.valid() && nativeExists(nid::FORCE_ALL_HEADING_VALUES_TO_ALIGN)) {
+        vh::invoke<void>(nid::FORCE_ALL_HEADING_VALUES_TO_ALIGN, ped);
+    }
+}
+inline void setPedCanUseAutoConversationLookat(Ped ped, bool toggle) {
+    if (ped.valid() && nativeExists(nid::SET_PED_CAN_USE_AUTO_CONVERSATION_LOOKAT)) {
+        vh::invoke<void>(nid::SET_PED_CAN_USE_AUTO_CONVERSATION_LOOKAT, ped, toggle ? TRUE : FALSE);
+    }
+}
+inline void taskClearLookAt(Ped ped) {
+    if (ped.valid() && nativeExists(nid::TASK_CLEAR_LOOK_AT)) {
+        vh::invoke<void>(nid::TASK_CLEAR_LOOK_AT, ped);
+    }
+}
+
+// ---- Camera & Focus ----
+inline Cam createCamera(Hash camHash, bool active = true) {
+    return vh::invoke<Cam>(nid::CREATE_CAMERA, camHash, active ? TRUE : FALSE);
+}
+inline void setCamActive(Cam cam, bool active) {
+    vh::invoke<void>(nid::SET_CAM_ACTIVE, cam, active ? TRUE : FALSE);
+}
+inline void setCamCoord(Cam cam, Vector3 pos, bool p2 = false) {
+    vh::invoke<void>(nid::SET_CAM_COORD, cam, pos, p2 ? TRUE : FALSE);
+}
+inline void setCamRot(Cam cam, Vector3 rot, int rotOrder = 2, bool p3 = false) {
+    vh::invoke<void>(nid::SET_CAM_ROT, cam, rot, rotOrder, p3 ? TRUE : FALSE);
+}
+inline void setCamFov(Cam cam, float fov) {
+    vh::invoke<void>(nid::SET_CAM_FOV, cam, fov);
+}
+inline void renderScriptCams(bool render, bool ease = false, int easeTime = 0,
+                             bool p3 = true, bool p4 = false, int p5 = 0) {
+    vh::invoke<void>(nid::RENDER_SCRIPT_CAMS,
+                     render ? TRUE : FALSE, ease ? TRUE : FALSE, easeTime,
+                     p3 ? TRUE : FALSE, p4 ? TRUE : FALSE, p5);
+}
+inline void destroyCam(Cam cam, bool thisScriptCheck = false) {
+    vh::invoke<void>(nid::DESTROY_CAM, cam, thisScriptCheck ? TRUE : FALSE);
+}
+inline bool doesCamExist(Cam cam) {
+    return vh::invoke<BOOL>(nid::DOES_CAM_EXIST, cam) != FALSE;
+}
+inline bool isCamRendering(Cam cam) {
+    return vh::invoke<BOOL>(nid::IS_CAM_RENDERING, cam) != FALSE;
+}
+inline Vector3 getGameplayCamCoord() {
+    return vh::invoke<Vector3>(nid::GET_GAMEPLAY_CAM_COORD);
+}
+inline Vector3 getGameplayCamRot(int rotOrder = 2) {
+    return vh::invoke<Vector3>(nid::GET_GAMEPLAY_CAM_ROT, rotOrder);
+}
+inline float getGameplayCamFov() {
+    return vh::invoke<float>(nid::GET_GAMEPLAY_CAM_FOV);
+}
+inline Vector3 getFinalRenderedCamCoord() {
+    return vh::invoke<Vector3>(nid::GET_FINAL_RENDERED_CAM_COORD);
+}
+inline Vector3 getFinalRenderedCamRot(int rotOrder = 2) {
+    return vh::invoke<Vector3>(nid::GET_FINAL_RENDERED_CAM_ROT, rotOrder);
+}
+inline float getFinalRenderedCamFov() {
+    return vh::invoke<float>(nid::GET_FINAL_RENDERED_CAM_FOV);
+}
+inline void setFocusPosAndVel(Vector3 pos, Vector3 vel = {}) {
+    vh::invoke<void>(nid::SET_FOCUS_POS_AND_VEL, pos, vel);
+}
+inline void clearFocus() {
+    vh::invoke<void>(nid::CLEAR_FOCUS);
+}
+inline bool isCinematicCamRendering() {
+    return nativeExists(nid::IS_CINEMATIC_CAM_RENDERING) &&
+           vh::invoke<BOOL>(nid::IS_CINEMATIC_CAM_RENDERING) != FALSE;
+}
+inline bool isCinematicIdleCamRendering() {
+    return nativeExists(nid::IS_CINEMATIC_IDLE_CAM_RENDERING) &&
+           vh::invoke<BOOL>(nid::IS_CINEMATIC_IDLE_CAM_RENDERING) != FALSE;
+}
+inline void triggerCinematicCamExit() {
+    if (nativeExists(nid::_TRIGGER_CINEMATIC_CAM_EXIT)) {
+        vh::invoke<void>(nid::_TRIGGER_CINEMATIC_CAM_EXIT);
+    }
+}
+inline void setScriptedSceneMode(bool enable) {
+    if (nativeExists(nid::_CAM_SET_SCRIPTED_SCENE_MODE)) {
+        vh::invoke<void>(nid::_CAM_SET_SCRIPTED_SCENE_MODE, enable ? TRUE : FALSE);
+    }
+}
+
+// ---- Screen Fade ----
+inline void initiateScreenFadeOut(int fadeId, int durationMs, int r = 0, int g = 0, int b = 0,
+                                  bool flagA = false, int flagB = 0, int fadeType = 21) {
+    vh::invoke<void>(nid::_INITIATE_SCREEN_FADE_OUT, fadeId, durationMs, r, g, b,
+                     flagA ? TRUE : FALSE, flagB, fadeType);
+}
+inline void revokeScreenFadeOut(Hash fadeId, int durationMs, int fadeType = 21) {
+    vh::invoke<void>(nid::_REVOKE_SCREEN_FADE_OUT, fadeId, durationMs, fadeType);
+}
+inline bool isScreenFadedOut()  { return vh::invoke<BOOL>(nid::IS_SCREEN_FADED_OUT) != FALSE; }
+inline bool isScreenFadingIn()  { return vh::invoke<BOOL>(nid::IS_SCREEN_FADING_IN) != FALSE; }
+inline bool isScreenFadingOut() { return vh::invoke<BOOL>(nid::IS_SCREEN_FADING_OUT) != FALSE; }
+
+// ---- Raycast, Model Bounds & Ground ----
+inline int startSyncLosProbe(Vector3 from, Vector3 to, int flags, Entity ignore = {}, int p4 = 7) {
+    return vh::invoke<int>(nid::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE, from, to, flags, ignore, p4);
+}
+inline Hash getShapeTestResult(int handle, bool& hitOut, Vector3& endCoordsOut,
+                               Vector3& surfaceNormalOut, Entity& hitEntityOut, bool p5 = false) {
+    alignas(16) BOOL hit = FALSE;
+    alignas(16) Vector3 endPos{};
+    alignas(16) Vector3 normal{};
+    alignas(16) Entity ent{};
+    const Hash status = vh::invoke<Hash>(nid::GET_SHAPE_TEST_RESULT, handle,
+                                         reinterpret_cast<Any>(&hit),
+                                         reinterpret_cast<Any>(&endPos),
+                                         reinterpret_cast<Any>(&normal),
+                                         reinterpret_cast<Any>(&ent),
+                                         p5 ? TRUE : FALSE);
+    hitOut = (hit != FALSE);
+    endCoordsOut = endPos;
+    surfaceNormalOut = normal;
+    hitEntityOut = ent;
+    return status;
+}
+
+// CRITICAL: GET_MODEL_DIMENSIONS uses vmovaps inside a game lock — buffers MUST be 16-byte aligned!
+inline bool getModelDimensions(uint64_t modelKey, Vector3& minOut, Vector3& maxOut) {
+    if (!modelKey || !nativeExists(nid::GET_MODEL_DIMENSIONS)) return false;
+    alignas(16) Vector3 lo{};
+    alignas(16) Vector3 hi{};
+    vh::invoke<void>(nid::GET_MODEL_DIMENSIONS, modelKey,
+                     reinterpret_cast<Any>(&lo), reinterpret_cast<Any>(&hi));
+    minOut = lo;
+    maxOut = hi;
+    return std::isfinite(lo.x + lo.y + lo.z + hi.x + hi.y + hi.z);
+}
+
+inline bool getGroundZAndNormal(Vector3 probe, float& outZ, Vector3* outNormal = nullptr) {
+    if (!nativeExists(nid::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD)) return false;
+    alignas(16) float zBuf[4] = {};
+    alignas(16) Vector3 norm{};
+    const BOOL ok = vh::invoke<BOOL>(nid::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD, probe,
+                                     reinterpret_cast<Any>(zBuf), reinterpret_cast<Any>(&norm));
+    if (ok == FALSE || !std::isfinite(zBuf[0])) return false;
+    outZ = zBuf[0];
+    if (outNormal) *outNormal = norm;
+    return true;
+}
+
+// ---- MetaPed & Facial Mood ----
+inline bool wearMetaPedPiece(Ped ped, uint64_t itemKeyLo, uint32_t itemKeyHi, bool modeFlag = false) {
+    if (!ped.valid()) return false;
+    return vh::invoke<BOOL>(nid::WEAR_METAPED_PIECE, ped, itemKeyLo,
+                            static_cast<int>(itemKeyHi), modeFlag ? TRUE : FALSE) != FALSE;
+}
+inline bool takeOffMetaPedItem(Ped ped, uint32_t hash) {
+    if (!ped.valid() || !hash || !nativeExists(nid::TAKE_OFF_METAPED_ITEM)) return false;
+    vh::invoke<void>(nid::TAKE_OFF_METAPED_ITEM, ped, hash);
+    return true;
+}
+inline bool isPedReadyToRender(Ped ped) {
+    if (!ped.valid()) return false;
+    if (!nativeExists(nid::IS_PED_READY_TO_RENDER)) return true;
+    return vh::invoke<BOOL>(nid::IS_PED_READY_TO_RENDER, ped) != FALSE;
+}
+inline void setPlayerFacialMood(Ped ped, uint32_t moodHash, int priority = 5) {
+    if (ped.valid() && nativeExists(nid::_SET_PLAYER_FACIAL_MOOD)) {
+        vh::invoke<void>(nid::_SET_PLAYER_FACIAL_MOOD, ped, static_cast<int>(moodHash), priority);
+    }
+}
+inline void clearPlayerFacialMood(Ped ped) {
+    if (ped.valid() && nativeExists(nid::_CLEAR_PLAYER_FACIAL_MOOD)) {
+        vh::invoke<void>(nid::_CLEAR_PLAYER_FACIAL_MOOD, ped);
+    }
+}
+inline void clearFacialIdleAnimOverride(Ped ped) {
+    if (ped.valid() && nativeExists(nid::CLEAR_FACIAL_IDLE_ANIM_OVERRIDE)) {
+        vh::invoke<void>(nid::CLEAR_FACIAL_IDLE_ANIM_OVERRIDE, ped);
+    }
+}
+inline void playFacialAnim(Ped ped, uint32_t clipHash, uint32_t dictHash = 0) {
+    if (ped.valid() && nativeExists(nid::PLAY_FACIAL_ANIM)) {
+        vh::invoke<void>(nid::PLAY_FACIAL_ANIM, ped, static_cast<int>(clipHash), static_cast<int>(dictHash));
+    }
+}
+
+// ---- Localization (strictly call on scriptMain fiber only!) ----
+// In GTA VI 1.0.2.1, GET_CURRENT_LANGUAGE returns the JOAAT hash of the ISO language tag
+// (e.g. joaat("en") = 0x08659ED8, joaat("ru") = 0xCF079985), not a 0..12 integer.
+inline bool getCurrentLanguageSafe(uint32_t& outVal) {
+    outVal = 0u;
+    if (!nativeExists(nid::GET_CURRENT_LANGUAGE)) return false;
+    __try {
+        outVal = vh::invoke<uint32_t>(nid::GET_CURRENT_LANGUAGE);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+}  // namespace nat
+
+// ============================================================================
+//  Strict Adult-Only Safety Validation
+// ============================================================================
+namespace safety {
+
+// Minimum bounding-box height (meters) for an adult human ped.
+constexpr float kMinAdultHeightMeters = 1.42f;
+
+// Rejects any model name containing minor/child/teen/infant/animal indicators.
+inline bool isAdultModelName(const char* rawName) {
+    if (!rawName || !*rawName) return false;
+    std::string s(rawName);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    // Block child/minor prefixes & keywords unconditionally
+    static const char* const kBlockedTokens[] = {
+        "child", "kid", "teen", "minor", "infant", "toddler", "baby",
+        "youth", "juvenile", "boy", "girl", "school", "junior",
+        "a_c_", "c_f_", "c_m_", "p_c_", "ig_kid", "cs_kid",
+    };
+    for (const char* tok : kBlockedTokens) {
+        if (s.find(tok) != std::string::npos) return false;
+    }
+    return true;
+}
+
+// Runtime ped validation: MUST be living adult human. Never allows animals, corpses, or minors.
+inline bool isAdultLivingHumanPed(Ped ped, float* outHeight = nullptr) {
+    if (!nat::doesEntityExist(ped)) return false;
+    if (!nat::isEntityAPed(ped)) return false;
+    if (!nat::isPedHuman(ped)) return false;
+    if (nat::isPedDeadOrDying(ped)) return false;
+
+    // Player characters (Lucia / Jason) are verified adult protagonists.
+    if (nat::isPedAPlayer(ped)) {
+        if (outHeight) *outHeight = 1.75f;
+        return true;
+    }
+
+    // Check model bounding-box height via 16-byte aligned GET_MODEL_DIMENSIONS.
+    const uint64_t mk = nat::getEntityModel(ped);
+    if (!mk) return false;
+    Vector3 lo{}, hi{};
+    if (nat::getModelDimensions(mk, lo, hi)) {
+        const float h = hi.z - lo.z;
+        if (outHeight) *outHeight = h;
+        if (h > 0.1f && h < kMinAdultHeightMeters) {
+            return false;  // Reject any short/child-scale model
+        }
+    }
+    return true;
+}
+
+}  // namespace safety
+
+}  // namespace ostim

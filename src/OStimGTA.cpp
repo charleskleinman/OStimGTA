@@ -1,0 +1,2785 @@
+// src/OStimGTA.cpp — OStimGTA.asi (Release 1.0) for Grand Theft Auto VI (1.0.2.1 / VODKA / ViceHook)
+//
+// Architecture:
+//   - Fiber 1 (scriptMain): Config/Graph/Audio/Alignment loading, OStimThread simulation,
+//     MetaPed undress/redress, FacialEngine, FreeCam, FurnitureScanner, and UiCommand dispatch.
+//   - Fiber 2 (uiScriptMain): Pure 2D ViceHook overlay rendering via UiOverlay (ZERO native calls).
+//   - Lazy Pose Hook (0x04DA5740): Installed only on first scene start or skeleton dump via
+//     process-persistent chainable VirtualAlloc trampoline (reload-safe, coexists with Kerosene & BodyDetails).
+//   - Persistent IAT Keyboard Filter: Blocks menu/FreeCam keys from reaching vodka.exe / SDL3.dll.
+//
+// 65% Keyboard Right-Hand Defaults (configurable in OStimGTA.ini):
+//   ;  (Tap)         : Open Start Menu (idle) / Toggle Scene Menu (in-scene)
+//   ;  (Hold >= 1s)  : Start 1P Solo scene immediately (when idle)
+//   Right Alt + ;    : Dump live player crSkeleton JSON (OStimGTA_skeleton_dump.json)
+//   End              : End active scene cleanly (in-scene)
+//   '                : Toggle FreeCam FreeFly <-> Off (in-scene; Tab/O = Orbit, Z/X or [/] = FOV, Shift/Ctrl = Speed)
+//   , / .            : Speed down / up (in-scene)
+//   /                : Toggle 6-DOF Alignment Editor (in-scene)
+//   K                : Toggle Scene Search Browser (in-scene)
+//   L                : Toggle AutoMode AI Director (in-scene)
+//   P                : Pullout / Climax action (in-scene)
+//   -                : Toggle HUD visibility (in-scene)
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "main.h"
+#include "nativecaller.h"
+#include "natives.h"
+#include "hook_stub.h"
+#include "config.h"
+#include "i18n.h"
+#include "oanim.h"
+#include "skeleton_engine.h"
+#include "json_mini.h"
+#include "ostim_graph.h"
+#include "ostim_alignment.h"
+#include "ostim_furniture.h"
+#include "ostim_thread.h"
+#include "freecam.h"
+#include "saved_characters.h"
+#include "undress_metaped.h"
+#include "facial_engine.h"
+#include "audio_engine.h"
+#include "ui_overlay.h"
+
+namespace {
+
+using namespace ostim;
+
+// ============================================================================
+//  Module State & Subsystems
+// ============================================================================
+static HMODULE              g_module = nullptr;
+static std::atomic<bool>    g_stopping{false};
+static std::atomic<bool>    g_sceneActive{false};
+static std::atomic<bool>    g_freeCamActive{false};
+static std::atomic<bool>    g_hudVisible{true};
+
+// Atomic copies of configured keybindings for lock-free keyboardHandler / kb_filter access
+struct AtomicKeyMap {
+    std::atomic<DWORD> menuStart{VK_OEM_1};
+    std::atomic<DWORD> endScene{VK_END};
+    std::atomic<DWORD> freeCam{VK_OEM_7};
+    std::atomic<DWORD> speedDown{VK_OEM_COMMA};
+    std::atomic<DWORD> speedUp{VK_OEM_PERIOD};
+    std::atomic<DWORD> alignMenu{VK_OEM_2};
+    std::atomic<DWORD> searchMenu{'K'};
+    std::atomic<DWORD> autoMode{'L'};
+    std::atomic<DWORD> pullout{'P'};
+    std::atomic<DWORD> toggleHud{VK_OEM_MINUS};
+
+    void loadFrom(const OStimConfig& c) {
+        menuStart.store(c.keyMenuStart, std::memory_order_relaxed);
+        endScene.store(c.keyEndScene, std::memory_order_relaxed);
+        freeCam.store(c.keyFreeCam, std::memory_order_relaxed);
+        speedDown.store(c.keySpeedDown, std::memory_order_relaxed);
+        speedUp.store(c.keySpeedUp, std::memory_order_relaxed);
+        alignMenu.store(c.keyAlignMenu, std::memory_order_relaxed);
+        searchMenu.store(c.keySearchMenu, std::memory_order_relaxed);
+        autoMode.store(c.keyAutoMode, std::memory_order_relaxed);
+        pullout.store(c.keyPullout, std::memory_order_relaxed);
+        toggleHud.store(c.keyToggleHud, std::memory_order_relaxed);
+    }
+};
+
+static AtomicKeyMap         g_keys;
+
+// Tap vs Hold (>= 1.0s) state for keyMenuStart (';')
+static std::atomic<ULONGLONG> g_menuKeyDownTick{0};
+static std::atomic<bool>      g_menuKeyHoldFired{false};
+
+// Lightweight hotkey signals from keyboardHandler -> scriptMain
+static std::atomic<bool>    g_sigToggleFreeCamOrbit{false};
+static std::atomic<int>     g_sigFreeCamFovStep{0};
+static std::atomic<bool>    g_sigOpenStartMenu{false};
+static std::atomic<bool>    g_sigToggleAlignMenu{false};
+static std::atomic<bool>    g_sigToggleSearchMenu{false};
+static std::atomic<bool>    g_needLangRefresh{false};
+static bool                 g_hasLastGtaLang = false;
+static uint32_t             g_lastGtaLangVal = 0u;
+
+// Menu nav auto-repeat (own accelerated key-repeat, independent of the OS repeat delay/rate)
+static std::atomic<DWORD>     g_navRepeatKey{0};
+static std::atomic<ULONGLONG> g_navRepeatStartMs{0};
+static std::atomic<ULONGLONG> g_navRepeatNextMs{0};
+
+// Core engines (owned/mutated exclusively by scriptMain fiber except shutdown in DllMain)
+static OStimConfig                  g_cfg;
+static AppearancePresetStore        g_appearancePresets;
+static SavedCharacterStore          g_savedChars;
+static GraphTable                   g_graph;
+static AlignmentDB                  g_alignDB;
+static OAnimCache                   g_animCache;
+static skel::SkeletonManager        g_skelMgr;
+static OStimThread                  g_thread;
+static FreeCam                      g_freeCam;
+static SceneZoomCam                 g_sceneZoomCam;
+static FacialEngine                 g_facial;
+static AudioEngine                  g_audio;
+static ui::UiOverlay                g_ui;
+
+static std::string                  g_gameDir;
+static std::string                  g_dllDir;
+static std::string                  g_alignPath;
+static bool                         g_engineReady            = false;
+static bool                         g_poseHookInstalled      = false;
+static bool                         g_poseHookChained        = false;
+static bool                         g_hairColHookOk          = false;
+static bool                         g_manualUndressOverride  = false;
+static bool                         g_scriptedSceneCamMode   = false;
+static bool                         g_viewDirty              = true;
+
+// Hidden player state when player is replaced or removed from an active scene
+static bool                         g_playerHiddenForScene     = false;
+static Vector3                      g_hiddenPlayerSavedPos{};
+static float                        g_hiddenPlayerSavedHeading = 0.0f;
+
+// World NPCs replaced or removed during an active scene (kept hidden/frozen at savedPos until scene ends)
+static std::vector<Ped>             g_hiddenSceneNpcs;
+
+// Cached immutable scene catalog & pack list (shared_ptr -> zero per-frame copies), furniture & nearby NPC probe
+static std::shared_ptr<const std::vector<ui::SceneEntryView>> g_sceneCatalog;
+static std::shared_ptr<const std::vector<ui::PackOptionView>> g_availablePacks;
+static std::vector<FurnitureSpot>                             g_scannedFurniture;
+static FurnitureSpot                   g_selectedFurniture{};
+static bool                            g_hasSelectedFurniture = false;
+
+static bool                            g_hasNearestNpc       = false;
+static Ped                             g_nearestNpc{};
+static float                           g_nearestNpcDist      = 0.0f;
+static bool                            g_nearestNpcFemale    = true;
+static int                             g_nearbyAdultNpcCount = 0;
+
+// Status banner (shown in top-center UI overlay)
+static std::string                     g_statusBanner;
+static ULONGLONG                       g_statusBannerUntilMs = 0;
+
+// ============================================================================
+//  Logging & Path Utilities
+// ============================================================================
+static void logf(const char* fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    const std::string line = std::string("[OStimGTA] ") + buf;
+    logLine(line.c_str());
+}
+
+static std::string dirOfModule(HMODULE mod) {
+    char path[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameA(mod, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return {};
+    std::string s(path, n);
+    const size_t slash = s.find_last_of("\\/");
+    if (slash != std::string::npos) s.resize(slash);
+    return s;
+}
+
+static void ensureDirRecursive(const std::string& dir) {
+    if (dir.empty()) return;
+    size_t pos = 0;
+    while ((pos = dir.find_first_of("\\/", pos + 1)) != std::string::npos) {
+        const std::string sub = dir.substr(0, pos);
+        if (sub.size() > 2) CreateDirectoryA(sub.c_str(), nullptr);
+    }
+    CreateDirectoryA(dir.c_str(), nullptr);
+}
+
+static void setBanner(const std::string& msg, ULONGLONG durationMs = 3500ULL, bool alsoNotify = false) {
+    g_statusBanner        = msg;
+    g_statusBannerUntilMs = GetTickCount64() + durationMs;
+    g_viewDirty           = true;
+    if (alsoNotify && !msg.empty()) {
+        showNotification(msg.c_str());
+    }
+}
+
+static std::string translateFurnitureTypeLoc(const std::string& fType) {
+    const std::string f = strutil::canonicalFurniture(fType);
+    if (f.empty()) return "";
+    return i18n::translateFurnitureType(f.c_str());
+}
+
+static std::atomic<bool>      g_searchMenuOpen{false};
+static std::atomic<bool>      g_settingsMenuOpen{false};
+static std::atomic<bool>      g_appearanceMenuOpen{false};
+static std::atomic<bool>      g_actorsMenuOpen{false};
+
+// ============================================================================
+//  Custom Key Predicate for Persistent IAT Filter
+// ============================================================================
+static bool kbFilterCustomPred(int vk) {
+    const auto mode = hooks::kb_filter::getMode();
+    if (hooks::kb_filter::hasMode(mode, hooks::kb_filter::FilterMode::FreeCamKeys)) {
+        // Swallow Orbit toggle & FOV keys while FreeCam is actively controlling camera
+        if (vk == VK_TAB || vk == 'O' || vk == VK_OEM_4 || vk == VK_OEM_6) return true;
+        if (static_cast<DWORD>(vk) == g_keys.freeCam.load(std::memory_order_relaxed)) return true;
+    }
+    if (hooks::kb_filter::hasMode(mode, hooks::kb_filter::FilterMode::MenuKeys)) {
+        const DWORD k = static_cast<DWORD>(vk);
+        if (k == g_keys.menuStart.load(std::memory_order_relaxed) ||
+            k == g_keys.alignMenu.load(std::memory_order_relaxed) ||
+            k == g_keys.searchMenu.load(std::memory_order_relaxed) ||
+            k == g_keys.freeCam.load(std::memory_order_relaxed) ||
+            k == g_keys.autoMode.load(std::memory_order_relaxed) ||
+            k == g_keys.pullout.load(std::memory_order_relaxed) ||
+            k == g_keys.toggleHud.load(std::memory_order_relaxed)) {
+            return true;
+        }
+        if (g_searchMenuOpen.load(std::memory_order_relaxed)) {
+            if (vk == 'Q' || vk == 'E' || vk == 'F' || vk == VK_OEM_2 || vk == VK_TAB ||
+                vk == VK_DELETE || vk == VK_PRIOR || vk == VK_NEXT ||
+                vk == VK_HOME || vk == VK_END) {
+                return true;
+            }
+        }
+        if (g_settingsMenuOpen.load(std::memory_order_relaxed)) {
+            if (vk == 'Q' || vk == 'E') {
+                return true;
+            }
+        }
+        if (g_appearanceMenuOpen.load(std::memory_order_relaxed)) {
+            if (vk == 'Q' || vk == 'E') {
+                return true;
+            }
+        }
+        if (g_actorsMenuOpen.load(std::memory_order_relaxed)) {
+            if (vk == 'Q' || vk == 'E') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static std::atomic<int>       g_menuOpenEnvState{-1};
+static std::atomic<ULONGLONG> g_menuClosedAtMs{0};
+
+static void syncKbFilterMode() {
+    const ui::UiPanel curPanel = g_ui.currentPanel();
+    const bool menuOpen = (curPanel != ui::UiPanel::NONE && curPanel != ui::UiPanel::HUD_ONLY);
+    const bool textInput = menuOpen && g_ui.isTextInputActive();
+    g_searchMenuOpen.store(curPanel == ui::UiPanel::SEARCH_MENU, std::memory_order_relaxed);
+    g_settingsMenuOpen.store(curPanel == ui::UiPanel::SETTINGS_MENU, std::memory_order_relaxed);
+    g_appearanceMenuOpen.store(curPanel == ui::UiPanel::APPEARANCE_MENU, std::memory_order_relaxed);
+    g_actorsMenuOpen.store(curPanel == ui::UiPanel::ACTORS_MENU, std::memory_order_relaxed);
+    hooks::kb_filter::FilterMode mode = hooks::kb_filter::FilterMode::None;
+    if (menuOpen) {
+        mode = mode | hooks::kb_filter::FilterMode::MenuKeys;
+    }
+    if (textInput) {
+        mode = mode | hooks::kb_filter::FilterMode::AllKeys;
+    }
+    if (g_freeCam.isActive()) {
+        mode = mode | hooks::kb_filter::FilterMode::FreeCamKeys;
+    }
+    hooks::kb_filter::setMode(mode);
+
+    // Capture mouse wheel for scene zoom (both Normal-Mode SceneZoomCam and FreeCam)
+    // whenever a scene or FreeCam is active (including while an OStim menu is open)
+    // and the game window is foreground.
+    bool wantWheel = false;
+    if (g_sceneActive.load(std::memory_order_relaxed) || g_freeCam.isActive()) {
+        HWND fg = GetForegroundWindow();
+        DWORD fgPid = 0;
+        if (fg != nullptr && GetWindowThreadProcessId(fg, &fgPid) != 0 && fgPid == GetCurrentProcessId()) {
+            wantWheel = true;
+        }
+    }
+    hooks::kb_filter::setWheelCapture(wantWheel);
+
+    // Publish __OSTIMGTA_MENU_OPEN for sibling ViceHook mods (e.g. BodyDetails) with a 150ms
+    // close grace window so the Enter/Esc keystroke closing OStim's menu never bleeds through.
+    const ULONGLONG nowMs = GetTickCount64();
+    bool envOpen = menuOpen;
+    if (menuOpen) {
+        g_menuClosedAtMs.store(0ULL, std::memory_order_relaxed);
+    } else if (g_menuOpenEnvState.load(std::memory_order_relaxed) == 1) {
+        ULONGLONG closedAt = g_menuClosedAtMs.load(std::memory_order_relaxed);
+        if (closedAt == 0ULL) {
+            g_menuClosedAtMs.store(nowMs, std::memory_order_relaxed);
+            closedAt = nowMs;
+        }
+        if ((nowMs - closedAt) < 150ULL) {
+            envOpen = true;
+        }
+    }
+    const int wantEnv = envOpen ? 1 : 0;
+    if (g_menuOpenEnvState.exchange(wantEnv, std::memory_order_relaxed) != wantEnv) {
+        SetEnvironmentVariableA("__OSTIMGTA_MENU_OPEN", wantEnv ? "1" : "0");
+    }
+}
+
+// ============================================================================
+//  Scene Catalog Builder (for SEARCH_MENU)
+// ============================================================================
+static uint32_t classifySceneCategories(const SceneNode& n) {
+    uint32_t mask = 0u;
+    auto setCat = [&](ui::SceneCategory c) {
+        mask |= (1u << static_cast<uint8_t>(c));
+    };
+
+    if (n.actorCount() == 1) setCat(ui::SceneCategory::SOLO);
+    if (!n.furnitureType.empty()) setCat(ui::SceneCategory::FURNITURE);
+    if (n.isIdle() || n.isIntro()) setCat(ui::SceneCategory::IDLE);
+
+    auto hasToken = [&](std::initializer_list<const char*> toks) -> bool {
+        for (const char* tk : toks) {
+            if (n.id.find(tk) != std::string::npos) return true;
+            for (const auto& t : n.tags) {
+                if (t.find(tk) != std::string::npos) return true;
+            }
+            for (const auto& ac : n.actions) {
+                if (ac.type.find(tk) != std::string::npos) return true;
+                if (const ActionDef* ad = g_graph.findAction(ac.type)) {
+                    if (ad->id.find(tk) != std::string::npos) return true;
+                    for (const auto& at : ad->tags) {
+                        if (at.find(tk) != std::string::npos) return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    const bool isOral = hasToken({
+        "oral", "blowjob", "fellatio", "cunnilingus", "anilingus",
+        "licking", "sucking", "facesit", "deepthroat", "69"
+    });
+    const bool isSex = hasToken({
+        "vaginalsex", "analsex", "intercourse", "penetration", "tribbing",
+        "grinding", "cowgirl", "doggy", "missionary", "riding", "reversecowgirl", "prone"
+    });
+    const bool isForeplay = hasToken({
+        "foreplay", "kiss", "fondl", "handjob", "fingering", "rubbing",
+        "cuddle", "hug", "massage", "boobjob", "footjob", "thighjob",
+        "spank", "masturbat", "undress", "teas", "holding"
+    });
+
+    if (isOral) setCat(ui::SceneCategory::ORAL);
+    if (isSex)  setCat(ui::SceneCategory::SEX);
+    if (isForeplay || (!n.isIdle() && !isOral && !isSex && !n.actions.empty())) {
+        setCat(ui::SceneCategory::FOREPLAY);
+    }
+
+    return mask;
+}
+
+static std::string pickSceneIcon(const SceneNode& n) {
+    for (const auto& nav : n.navigations) {
+        if (!nav.icon.empty()) return nav.icon;
+    }
+    if (n.actorCount() == 1) {
+        if (!n.actors.empty() && n.actors[0].intendedSex == "male") return "OStim/symbols/gender_m";
+        return "OStim/symbols/gender_f";
+    }
+    if (n.actorCount() == 3 && n.actors.size() >= 3) {
+        int males = 0;
+        int females = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (n.actors[static_cast<size_t>(i)].intendedSex == "male") ++males;
+            else if (n.actors[static_cast<size_t>(i)].intendedSex == "female") ++females;
+        }
+        if (females == 3) return "OStim/symbols/gender_fff";
+        if (males == 3)   return "OStim/symbols/gender_mmm";
+        if (males == 2)   return "OStim/symbols/gender_mmf";
+        return "OStim/symbols/gender_mff";
+    }
+    if (n.actors.size() >= 2) {
+        const bool f0 = (n.actors[0].intendedSex == "female");
+        const bool f1 = (n.actors[1].intendedSex == "female");
+        if (f0 && f1) return "OStim/symbols/gender_ff";
+        if (!f0 && !f1 && n.actors[0].intendedSex == "male" && n.actors[1].intendedSex == "male") {
+            return "OStim/symbols/gender_mm";
+        }
+        return "OStim/symbols/gender_mf";
+    }
+    return "OStim/symbols/gender_mf";
+}
+
+static void buildSceneCatalog() {
+    auto catalog = std::make_shared<std::vector<ui::SceneEntryView>>();
+    const auto allPlayable = g_graph.searchNodes(0, "", "");
+    catalog->reserve(allPlayable.size());
+
+    std::map<std::string, int> packCounts;
+    for (const SceneNode* n : allPlayable) {
+        if (!n || n->isTransition || !n->hasAnimation || n->actorCount() <= 0) continue;
+        ui::SceneEntryView ev{};
+        ev.sceneId       = n->id;
+        ev.name          = n->displayName.empty() ? n->id : n->displayName;
+        ev.modpack       = n->modpack.empty() ? std::string("OStim") : n->modpack;
+        ev.iconPath      = pickSceneIcon(*n);
+        ev.actorCount    = n->actorCount();
+        ev.furnitureType = n->furnitureType;
+        ev.categoryMask  = classifySceneCategories(*n);
+        ++packCounts[ev.modpack];
+        catalog->push_back(std::move(ev));
+    }
+
+    // Build dynamic sorted pack list: "" (All), then "OStim" (if present), then alphabetical pack names
+    auto packs = std::make_shared<std::vector<ui::PackOptionView>>();
+    packs->reserve(packCounts.size() + 1);
+    packs->push_back(ui::PackOptionView{"", "", static_cast<int>(catalog->size())});
+
+    auto itOStim = packCounts.find("OStim");
+    if (itOStim != packCounts.end()) {
+        packs->push_back(ui::PackOptionView{itOStim->first, itOStim->first, itOStim->second});
+    }
+
+    std::vector<std::string> otherPacks;
+    otherPacks.reserve(packCounts.size());
+    for (const auto& kv : packCounts) {
+        if (kv.first == "OStim") continue;
+        otherPacks.push_back(kv.first);
+    }
+    std::sort(otherPacks.begin(), otherPacks.end(), [](const std::string& a, const std::string& b) {
+        const std::string la = strutil::toLower(a);
+        const std::string lb = strutil::toLower(b);
+        if (la != lb) return la < lb;
+        return a < b;
+    });
+    for (const std::string& pk : otherPacks) {
+        packs->push_back(ui::PackOptionView{pk, pk, packCounts[pk]});
+    }
+
+    std::unordered_map<std::string, int> packIdxMap;
+    packIdxMap.reserve(packs->size() * 2 + 4);
+    for (size_t i = 1; i < packs->size(); ++i) {
+        packIdxMap[(*packs)[i].name] = static_cast<int>(i);
+    }
+    for (ui::SceneEntryView& ev : *catalog) {
+        auto it = packIdxMap.find(ev.modpack);
+        ev.packIndex = (it != packIdxMap.end()) ? it->second : 0;
+    }
+
+    std::sort(catalog->begin(), catalog->end(),
+              [](const ui::SceneEntryView& a, const ui::SceneEntryView& b) {
+                  if (a.actorCount != b.actorCount) return a.actorCount < b.actorCount;
+                  return a.name < b.name;
+              });
+    g_sceneCatalog   = std::move(catalog);
+    g_availablePacks = std::move(packs);
+}
+
+// ============================================================================
+//  Nearby Adult NPC Scanner & Smart Start Node Selection
+// ============================================================================
+struct NearbyNpcCandidate {
+    Ped   ped{};
+    float distSq   = 0.0f;
+    float dist     = 0.0f;
+    bool  isFemale = true;
+};
+
+static std::vector<NearbyNpcCandidate> gatherNearbyAdultNpcs(float maxRadius = 12.0f) {
+    std::vector<NearbyNpcCandidate> out;
+    const Ped player = nat::playerPedId();
+    if (!safety::isAdultLivingHumanPed(player)) return out;
+
+    const Vector3 pPos = nat::getEntityCoords(player);
+    const float maxDistSq = maxRadius * maxRadius;
+
+    nat::forEachNearbyPed(player, [&](Entity e) {
+        if (e == player) return;
+        if (!safety::isAdultLivingHumanPed(e)) return;
+        const Vector3 cPos = nat::getEntityCoords(e);
+        const float dx = cPos.x - pPos.x;
+        const float dy = cPos.y - pPos.y;
+        const float dz = cPos.z - pPos.z;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 <= maxDistSq) {
+            NearbyNpcCandidate c{};
+            c.ped      = e;
+            c.distSq   = d2;
+            c.dist     = std::sqrt(d2);
+            c.isFemale = !nat::isPedMale(e);
+            out.push_back(c);
+        }
+    });
+
+    std::sort(out.begin(), out.end(), [](const NearbyNpcCandidate& a, const NearbyNpcCandidate& b) {
+        return a.distSq < b.distSq;
+    });
+    return out;
+}
+
+static void refreshNearestAdultNpc(float maxRadius = 12.0f) {
+    g_hasNearestNpc       = false;
+    g_nearestNpc          = Ped{};
+    g_nearestNpcDist      = 0.0f;
+    g_nearestNpcFemale    = true;
+    g_nearbyAdultNpcCount = 0;
+
+    const auto cands = gatherNearbyAdultNpcs(maxRadius);
+    g_nearbyAdultNpcCount = static_cast<int>(cands.size());
+    if (!cands.empty()) {
+        g_hasNearestNpc    = true;
+        g_nearestNpc       = cands[0].ped;
+        g_nearestNpcDist   = cands[0].dist;
+        g_nearestNpcFemale = cands[0].isFemale;
+    }
+}
+
+static void rescanFurniture(bool notify) {
+    const Ped player = nat::playerPedId();
+    if (!nat::doesEntityExist(player)) return;
+    g_scannedFurniture = FurnitureScanner::scanNearby(player, g_cfg.furnitureSearchRadius);
+    g_viewDirty = true;
+    if (notify) {
+        const size_t furnCount = (g_scannedFurniture.size() > 1) ? (g_scannedFurniture.size() - 1) : 0;
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), i18n::tr(i18n::Str::MsgFurnFoundFmt), furnCount);
+        setBanner(buf, 2500ULL, false);
+    }
+}
+
+static const SceneNode* pickBestStartNodeBySexes(const std::vector<bool>& isFemales, const std::string& furnType) {
+    const int nActors = static_cast<int>(isFemales.size());
+    if (nActors <= 0) return nullptr;
+
+    std::vector<std::string> actorSexes;
+    actorSexes.reserve(isFemales.size());
+    for (bool f : isFemales) {
+        actorSexes.push_back(f ? "female" : "male");
+    }
+
+    auto pickFromList = [&](const std::vector<const SceneNode*>& list) -> const SceneNode* {
+        if (list.empty()) return nullptr;
+        int bestScore = -100000;
+        std::vector<const SceneNode*> bestPool;
+
+        for (const SceneNode* n : list) {
+            if (!n || n->isTransition || !n->hasAnimation) continue;
+            if (n->actorCount() != nActors) continue;
+
+            int score = 0;
+            bool sexExact = true;
+            for (int i = 0; i < nActors; ++i) {
+                const std::string& want = n->actors[static_cast<size_t>(i)].intendedSex;
+                if (!want.empty() && want != actorSexes[static_cast<size_t>(i)]) {
+                    sexExact = false;
+                }
+            }
+            if (sexExact)             score += 100;
+            if (n->isIntro())         score += 40;
+            if (n->isIdle())          score += 25;
+            if (!n->noRandomSelection) score += 15;
+
+            if (score > bestScore) {
+                bestScore = score;
+                bestPool.clear();
+                bestPool.push_back(n);
+            } else if (score == bestScore) {
+                bestPool.push_back(n);
+            }
+        }
+        if (bestPool.empty()) return nullptr;
+        return bestPool[rng::nextIndex(bestPool.size())];
+    };
+
+    const SceneNode* chosen = pickFromList(g_graph.getNodesFor(nActors, furnType));
+    if (!chosen && !furnType.empty()) {
+        chosen = pickFromList(g_graph.getNodesFor(nActors, ""));
+    }
+    if (!chosen) {
+        chosen = g_graph.getRandomStartNode(nActors, furnType);
+    }
+    return chosen;
+}
+
+static const SceneNode* pickBestStartNode(const std::vector<Ped>& peds, const std::string& furnType) {
+    std::vector<bool> isFemales;
+    isFemales.reserve(peds.size());
+    for (const Ped& p : peds) {
+        isFemales.push_back(!nat::isPedMale(p));
+    }
+    return pickBestStartNodeBySexes(isFemales, furnType);
+}
+
+// ============================================================================
+//  Lazy Pose Hook Installation & Skeleton Dump
+// ============================================================================
+static bool ensurePoseHookReady() {
+    if (!g_engineReady) return false;
+    if (g_poseHookInstalled) return true;
+    bool chained   = false;
+    bool hairColOk = false;
+    if (!skel::ensurePoseHookInstalled(&chained, &hairColOk)) {
+        logf("ERROR: ensurePoseHookInstalled() failed!");
+        return false;
+    }
+    g_poseHookInstalled = true;
+    g_poseHookChained   = chained;
+    g_hairColHookOk     = hairColOk;
+    logf("SkeletonPose hook installed lazily (chained=%d hairCol=%d)",
+         chained ? 1 : 0, hairColOk ? 1 : 0);
+    return true;
+}
+
+static void dumpPlayerSkeleton() {
+    if (!g_engineReady) {
+        setBanner(i18n::tr(i18n::Str::MsgEngineNotReadyDump), 4000ULL, true);
+        return;
+    }
+    const Ped player = nat::playerPedId();
+    if (!nat::doesEntityExist(player)) {
+        setBanner(i18n::tr(i18n::Str::MsgPlayerNotFoundDump), 3500ULL, true);
+        return;
+    }
+
+    const std::string outDir = !g_dllDir.empty() ? g_dllDir
+                             : (!g_gameDir.empty() ? (g_gameDir + "\\mods") : std::string("."));
+    ensureDirRecursive(outDir);
+    const std::string outPath = outDir + "\\OStimGTA_skeleton_dump.json";
+
+    int boneCount = 0;
+    const bool ok = skel::dumpSkeletonToJson(player, outPath, &boneCount);
+    if (ok) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgSkeletonSavedFmt), boneCount);
+        logf("Skeleton dump OK: %d bones -> %s", boneCount, outPath.c_str());
+        setBanner(msg, 5000ULL, true);
+    } else {
+        logf("Skeleton dump FAILED -> %s", outPath.c_str());
+        setBanner(i18n::tr(i18n::Str::MsgSkeletonSaveErr), 4000ULL, true);
+    }
+}
+
+// ============================================================================
+//  OStimThread Integration Callbacks
+// ============================================================================
+static ThreadCallbacks makeThreadCallbacks() {
+    ThreadCallbacks cb{};
+
+    cb.onPlayAnim = [](int actorSlot, Ped ped, const std::string& animStem,
+                       float phaseSec, float speed, bool looping, bool crossfade) {
+        if (!ensurePoseHookReady()) return;
+        std::shared_ptr<const OAnimClip> clip = g_animCache.get(animStem);
+        if (!clip) {
+            logf("WARN: Missing .oanim clip '%s', falling back to built-in test pose", animStem.c_str());
+            static std::shared_ptr<const OAnimClip> s_fallback = OAnimClip::makeBuiltinTestPose();
+            clip = s_fallback;
+        }
+        if (!g_skelMgr.setActorAnim(actorSlot, ped, clip, phaseSec, speed, looping, crossfade)) {
+            logf("WARN: setActorAnim failed for slot=%d clip=%s", actorSlot, animStem.c_str());
+        }
+    };
+
+    cb.onReleaseAnim = [](Ped ped) {
+        g_skelMgr.clearActor(ped);
+        g_facial.clearActor(ped);
+    };
+
+    cb.onUndress = [](Ped ped, uint32_t stripMask, bool fullStrip,
+                      const FemaleAppearance& femApp, const MaleAppearance& maleApp) {
+        if (!g_cfg.autoUndress && !g_cfg.undressAtStart && !g_manualUndressOverride) return;
+        undressPed(ped, stripMask, fullStrip, g_cfg.applyAnatomy, &femApp, &maleApp);
+    };
+
+    cb.onRedress = [](Ped ped) {
+        redressPed(ped);
+    };
+
+    cb.onApplyAppearance = [](Ped ped, bool isFemale, bool isPlayer,
+                              const FemaleAppearance& femApp, const MaleAppearance& maleApp) {
+        return applyPedAppearanceLive(ped, isFemale, isPlayer, femApp, maleApp);
+    };
+
+    cb.onFacialUpdate = [](Ped ped, const std::string& exprName, float excitement,
+                           float speed, float lookPitch, float lookYaw) {
+        if (!g_cfg.enableFacial) {
+            g_skelMgr.setActorFacial(ped, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false);
+            return;
+        }
+        // Generic excitement tiers delegate to FacialEngine Layer 4 smooth curve (and allow Layer 2 events);
+        // explicit scene/action overrides (climax, openmouth, tongue, kissing, penetrated, stimulated, etc.) override Layer 1.
+        std::string overrideExpr;
+        if (!exprName.empty() &&
+            exprName != "neutral" &&
+            exprName != "sensual" &&
+            exprName != "pleasure_high" &&
+            exprName.rfind("tier_", 0) != 0) {
+            overrideExpr = exprName;
+        }
+        const float normSpeed = std::clamp((speed - 0.5f) / 2.5f, 0.0f, 1.0f);
+        const FacialPoseOut fp = g_facial.updateActor(
+            ped, 0.05f, overrideExpr, "", 0.0f,
+            excitement, normSpeed, lookPitch, lookYaw, g_cfg.useNativeMood);
+        g_skelMgr.setActorFacial(ped, fp.jawOpen, fp.eyePitch, fp.eyeYaw, fp.blink, fp.brow,
+                                 fp.tongueOut, fp.moodDrivesJaw);
+    };
+
+    cb.onPlaySound = [](const std::string& category, Vector3 pos, bool isFemale) {
+        // Trigger brief facial reaction on matching actor for vocal/spank events
+        if (g_cfg.enableFacial && (category == "moan" || category == "spank" || category == "climax")) {
+            for (const auto& a : g_thread.actors()) {
+                if (a.isFemale == isFemale && nat::doesEntityExist(a.ped)) {
+                    const float dur = (category == "climax") ? 2.5f : ((category == "spank") ? 0.55f : 0.85f);
+                    g_facial.triggerEvent(a.ped, category, dur);
+                    break;
+                }
+            }
+        }
+
+        if (!g_cfg.enableAudio || !g_audio.isReady()) return;
+
+        std::string audioCat = category;
+        float pitchScale = 1.0f;
+        if (category == "moan") {
+            audioCat = isFemale ? "moan_f" : "moan_m";
+        } else if (category == "moan_muffled") {
+            audioCat   = isFemale ? "moan_f" : "moan_m";
+            pitchScale = 0.88f;
+        } else if (category == "climax") {
+            audioCat = isFemale ? "climax_f" : "climax_m";
+        }
+
+        Vector3 camPos{};
+        float   camYawRad = 0.0f;
+        if (g_freeCam.isActive()) {
+            camPos    = g_freeCam.getCamPos();
+            camYawRad = g_freeCam.getCamYawRad();
+        } else {
+            camPos = nat::getFinalRenderedCamCoord();
+            const Vector3 camRot = nat::getFinalRenderedCamRot(2);
+            camYawRad = g_freeCam.rotIsDegrees() ? (camRot.z * FreeCam::kDeg2Rad) : camRot.z;
+        }
+
+        g_audio.playCategory(audioCat, pos, camPos, camYawRad, pitchScale);
+    };
+
+    cb.onNotify = [](const std::string& msg) {
+        setBanner(msg, 3500ULL, true);
+    };
+
+    cb.onQueryActorRoot = [](Ped ped, float outTargetChar[3], float outRootBindT[3]) -> bool {
+        return g_skelMgr.queryAndSyncActorRoot(ped, outTargetChar, outRootBindT);
+    };
+
+    cb.onSetSosBend = [](Ped ped, int sosBend) {
+        g_skelMgr.setActorSosBend(ped, sosBend);
+    };
+
+    cb.onSetScale = [](Ped ped, float scale) {
+        g_skelMgr.setActorScale(ped, scale);
+    };
+
+    cb.onReadBodySize = [](Ped ped) -> float {
+        return skel::readPedBodySizeByHandle(ped);
+    };
+
+    cb.onWriteBodySize = [](Ped ped, float scale) -> bool {
+        return skel::writePedBodySizeByHandle(ped, scale);
+    };
+
+    cb.onQueryActorBindMetrics = [](Ped ped, float& outHeadH, float& outMouthH, float& outHipToSole) -> bool {
+        return g_skelMgr.getActorBindMetrics(ped, outHeadH, outMouthH, outHipToSole);
+    };
+
+    cb.onSetScaleParams = [](Ped ped, float entityScale, float actorScale, float sceneScale, float alignScale) {
+        g_skelMgr.setActorScaleParams(ped, entityScale, actorScale, sceneScale, alignScale);
+    };
+
+    cb.onSetActorSceneTransform = [](Ped ped, float offX, float offY, float offZ, float yawRad) {
+        g_skelMgr.setActorSceneTransform(ped, offX, offY, offZ, yawRad);
+    };
+
+    cb.onUpdateHairFloors = [](const ActorFloorDef* floors, int count) {
+        if (!floors || count <= 0) {
+            g_skelMgr.clearHairFloors();
+            return;
+        }
+        Ped peds[hair::kMaxActors]{};
+        hair::Floor hf[hair::kMaxActors]{};
+        const int n = (count < hair::kMaxActors) ? count : hair::kMaxActors;
+        for (int i = 0; i < n; ++i) {
+            peds[i]         = floors[i].ped;
+            hf[i].point[0]  = floors[i].point[0];
+            hf[i].point[1]  = floors[i].point[1];
+            hf[i].point[2]  = floors[i].point[2];
+            hf[i].normal[0] = floors[i].normal[0];
+            hf[i].normal[1] = floors[i].normal[1];
+            hf[i].normal[2] = floors[i].normal[2];
+        }
+        g_skelMgr.updateHairFloors(peds, hf, n);
+    };
+
+    cb.onReapplyExprs = [](Ped ped, const std::vector<SavedCharacterExpr>& exprs) {
+        reapplySavedExprs(ped, exprs);
+    };
+
+    cb.onDeleteSpawnedPed = [](Ped ped) {
+        forgetSavedWardrobe(ped);
+        if (nat::doesEntityExist(ped)) {
+            nat::deletePed(&ped);
+        }
+    };
+
+    return cb;
+}
+
+// ============================================================================
+//  Hidden Player Management & 3D -> 2D Highlighted Actor Head Marker
+// ============================================================================
+static void hidePlayerAtSceneCenter(Ped player, Vector3 savedPos, float savedHeading) {
+    g_playerHiddenForScene     = true;
+    g_hiddenPlayerSavedPos     = savedPos;
+    g_hiddenPlayerSavedHeading = savedHeading;
+    if (nat::doesEntityExist(player)) {
+        nat::setEntityVisible(player, false);
+        nat::setEntityCollision(player, false, false, false);
+        nat::freezeEntityPosition(player, true);
+        nat::setEntityInvincible(player, true);
+        nat::setEntityCoords(player, g_thread.anchorPos(), false, false, false, false, -1.0f);
+        nat::setEntityVelocity(player, {0.0f, 0.0f, 0.0f});
+    }
+}
+
+static void restoreHiddenPlayer(bool restoreSavedPos) {
+    if (!g_playerHiddenForScene) return;
+    const Ped player = nat::playerPedId();
+    if (nat::doesEntityExist(player)) {
+        if (restoreSavedPos && g_cfg.resetPositionOnEnd) {
+            float gZ = g_hiddenPlayerSavedPos.z - 0.95f;
+            nat::getGroundZAndNormal({g_hiddenPlayerSavedPos.x, g_hiddenPlayerSavedPos.y,
+                                      g_hiddenPlayerSavedPos.z + 0.5f}, gZ);
+            nat::setEntityCoords(player, {g_hiddenPlayerSavedPos.x, g_hiddenPlayerSavedPos.y, gZ},
+                                 false, false, false, false, -1.0f);
+            nat::setEntityHeading(player, g_hiddenPlayerSavedHeading);
+        }
+        nat::setEntityVisible(player, true);
+        nat::freezeEntityPosition(player, false);
+        nat::setEntityCollision(player, true, true, false);
+        nat::setEntityInvincible(player, false);
+        nat::setPedCanRagdoll(player, true);
+        nat::setPedCanRagdollFromPlayerImpact(player, true);
+        nat::setBlockingOfNonTemporaryEvents(player, false);
+        nat::setPedKeepTask(player, false);
+        nat::setPedCanUseAutoConversationLookat(player, true);
+        nat::clearPedTasksImmediately(player);
+        nat::setEntityVelocity(player, {0.0f, 0.0f, 0.0f});
+    }
+    g_playerHiddenForScene = false;
+}
+
+static void trackHiddenSceneNpc(Ped ped) {
+    if (!nat::doesEntityExist(ped)) return;
+    for (const Ped existing : g_hiddenSceneNpcs) {
+        if (existing == ped) return;
+    }
+    g_hiddenSceneNpcs.push_back(ped);
+}
+
+static void restoreHiddenSceneNpcs() {
+    for (const Ped p : g_hiddenSceneNpcs) {
+        if (!nat::doesEntityExist(p)) continue;
+        nat::setEntityVisible(p, true);
+        nat::freezeEntityPosition(p, false);
+        nat::setEntityCollision(p, true, true, false);
+        nat::setEntityInvincible(p, false);
+        nat::setPedCanRagdoll(p, true);
+        nat::setPedCanRagdollFromPlayerImpact(p, true);
+        nat::setBlockingOfNonTemporaryEvents(p, false);
+        nat::setPedKeepTask(p, false);
+        nat::setPedCanUseAutoConversationLookat(p, true);
+        nat::clearPedTasksImmediately(p);
+        nat::setEntityVelocity(p, {0.0f, 0.0f, 0.0f});
+    }
+    g_hiddenSceneNpcs.clear();
+}
+
+static void updateHeadMarker() {
+    const int idx = g_ui.getHighlightedActorIndex();
+    if (idx < 0 || !g_thread.isActive() || idx >= g_thread.actorCount()) {
+        g_ui.setHeadMarker({});
+        return;
+    }
+
+    Ped ped{};
+    bool isPlayer = false;
+    bool isFemale = true;
+    std::string name;
+    FemaleAppearance femApp{};
+    MaleAppearance   maleApp{};
+    if (!g_thread.getActorInfo(idx, ped, isPlayer, isFemale, name, femApp, maleApp) ||
+        !nat::doesEntityExist(ped)) {
+        g_ui.setHeadMarker({});
+        return;
+    }
+
+    Vector3 headPos{};
+    if (!g_skelMgr.getActorHeadWorldPos(ped, headPos)) {
+        const Vector3 ec = nat::getEntityCoords(ped);
+        headPos = {ec.x, ec.y, ec.z + 0.75f};
+    }
+    const Vector3 target{headPos.x, headPos.y, headPos.z + 0.25f};
+
+    g_freeCam.ensureRotationUnits();
+    const Vector3 camPos = nat::getFinalRenderedCamCoord();
+    const Vector3 camRot = nat::getFinalRenderedCamRot(2);
+    float fovDeg         = nat::getFinalRenderedCamFov();
+    if (!std::isfinite(camPos.x + camPos.y + camPos.z + camRot.x + camRot.y + camRot.z)) {
+        g_ui.setHeadMarker({});
+        return;
+    }
+    if (!std::isfinite(fovDeg) || fovDeg < 10.0f || fovDeg > 140.0f) {
+        fovDeg = 55.0f;
+    }
+
+    const float k     = g_freeCam.rotIsDegrees() ? FreeCam::kDeg2Rad : 1.0f;
+    const float pitch = camRot.x * k;
+    const float roll  = camRot.y * k;
+    const float yaw   = camRot.z * k;
+
+    const float cp = std::cos(pitch), sp = std::sin(pitch);
+    const float cy = std::cos(yaw),   sy = std::sin(yaw);
+    const float cr = std::cos(roll),  sr = std::sin(roll);
+
+    // GTA camera basis (rotOrder = 2): forward = (-sin(yaw)*cos(pitch), cos(yaw)*cos(pitch), sin(pitch))
+    const float fwd[3]    = {-sy * cp, cy * cp, sp};
+    const float right0[3] = {cy, sy, 0.0f};
+    const float up0[3]    = {sy * sp, -cy * sp, cp};
+    const float right[3]  = {
+        right0[0] * cr + up0[0] * sr,
+        right0[1] * cr + up0[1] * sr,
+        right0[2] * cr + up0[2] * sr
+    };
+    const float up[3] = {
+        up0[0] * cr - right0[0] * sr,
+        up0[1] * cr - right0[1] * sr,
+        up0[2] * cr - right0[2] * sr
+    };
+
+    const float dx = target.x - camPos.x;
+    const float dy = target.y - camPos.y;
+    const float dz = target.z - camPos.z;
+
+    const float camZ = dx * fwd[0]   + dy * fwd[1]   + dz * fwd[2];
+    if (camZ <= 0.08f) {
+        g_ui.setHeadMarker({});
+        return;
+    }
+    const float camX = dx * right[0] + dy * right[1] + dz * right[2];
+    const float camY = dx * up[0]    + dy * up[1]    + dz * up[2];
+
+    const int cx = GetSystemMetrics(SM_CXSCREEN);
+    const int cyScr = GetSystemMetrics(SM_CYSCREEN);
+    const float aspect = (cx > 0 && cyScr > 0)
+                             ? std::clamp(static_cast<float>(cx) / static_cast<float>(cyScr), 1.0f, 4.0f)
+                             : (16.0f / 9.0f);
+
+    const float tanHalfY = std::tan(fovDeg * 0.5f * FreeCam::kDeg2Rad);
+    const float tanHalfX = tanHalfY * aspect;
+    if (tanHalfY <= 1e-4f || tanHalfX <= 1e-4f) {
+        g_ui.setHeadMarker({});
+        return;
+    }
+
+    const float ndcX = camX / (camZ * tanHalfX);
+    const float ndcY = camY / (camZ * tanHalfY);
+    const float rawSx = 0.5f + 0.5f * ndcX;
+    const float rawSy = 0.5f - 0.5f * ndcY;
+    if (!std::isfinite(rawSx) || !std::isfinite(rawSy) ||
+        rawSx < -0.1f || rawSx > 1.1f || rawSy < -0.1f || rawSy > 1.1f) {
+        g_ui.setHeadMarker({});
+        return;
+    }
+
+    char lbl[96];
+    std::snprintf(lbl, sizeof(lbl), "[%d/%d] %s", idx + 1, g_thread.actorCount(), name.c_str());
+
+    ui::HeadMarkerView hm{};
+    hm.visible  = true;
+    hm.sx       = std::clamp(rawSx, 0.04f, 0.96f);
+    hm.sy       = std::clamp(rawSy, 0.04f, 0.96f);
+    hm.isFemale = isFemale;
+    hm.label    = lbl;
+    g_ui.setHeadMarker(hm);
+}
+
+// ============================================================================
+//  Scene Start / Stop Helpers
+// ============================================================================
+static void stopActiveScene(bool redress) {
+    if (g_freeCam.isActive()) {
+        g_freeCam.disable();
+        g_freeCamActive.store(false, std::memory_order_relaxed);
+    }
+    if (g_sceneZoomCam.isActive()) {
+        g_sceneZoomCam.disable();
+    }
+    hooks::kb_filter::setWheelCapture(false);
+    hooks::kb_filter::consumeWheelDelta();
+    if (g_thread.isActive()) {
+        g_thread.stop(redress);
+    }
+    restoreHiddenPlayer(true);
+    restoreHiddenSceneNpcs();
+    if (g_scriptedSceneCamMode) {
+        nat::setScriptedSceneMode(false);
+        g_scriptedSceneCamMode = false;
+    }
+    g_skelMgr.clearAll();
+    g_facial.clearAll();
+    g_audio.stopAll();
+    g_ui.setHeadMarker({});
+    g_sceneActive.store(false, std::memory_order_relaxed);
+    setSceneActiveEnv(false);
+    g_ui.closeMenu();
+    syncKbFilterMode();
+    g_viewDirty = true;
+}
+
+static void publishUiViewState();
+
+static bool startSceneWithPeds(std::vector<Ped> peds, const SceneNode* explicitNode, bool preserveSlotOrder = false) {
+    if (!g_engineReady) {
+        setBanner(i18n::tr(i18n::Str::MsgEngineRequired), 4500ULL, true);
+        return false;
+    }
+    if (g_graph.playableSceneCount() == 0) {
+        setBanner(i18n::tr(i18n::Str::MsgNoScenesLoaded), 4500ULL, true);
+        return false;
+    }
+    if (!ensurePoseHookReady()) {
+        setBanner(i18n::tr(i18n::Str::MsgPoseHookErr), 4500ULL, true);
+        return false;
+    }
+
+    // Strict adult-only filter on every ped
+    for (const Ped& p : peds) {
+        if (!safety::isAdultLivingHumanPed(p)) {
+            setBanner(i18n::tr(i18n::Str::MsgAdultOnlyBlocked), 3500ULL, true);
+            return false;
+        }
+    }
+
+    // Order MF 2P scenes with Male in slot 0 and Female in slot 1 unless explicit scene slot ordering was matched
+    if (!preserveSlotOrder && peds.size() == 2) {
+        const bool p0Male = nat::isPedMale(peds[0]);
+        const bool p1Male = nat::isPedMale(peds[1]);
+        if (!p0Male && p1Male) {
+            std::swap(peds[0], peds[1]);
+        }
+    }
+
+    // Auto-clear stale furniture selection if player moved far away or entity despawned
+    if (g_hasSelectedFurniture && g_selectedFurniture.valid) {
+        const Vector3 leadPos = nat::getEntityCoords(peds[0]);
+        const float dx = leadPos.x - g_selectedFurniture.pos.x;
+        const float dy = leadPos.y - g_selectedFurniture.pos.y;
+        const float dz = leadPos.z - g_selectedFurniture.pos.z;
+        const bool entGone = g_selectedFurniture.entity.valid() &&
+                             !nat::doesEntityExist(g_selectedFurniture.entity);
+        if (entGone || (dx * dx + dy * dy + dz * dz) > 100.0f) {
+            g_hasSelectedFurniture = false;
+            g_selectedFurniture    = FurnitureSpot{};
+        }
+    }
+
+    FurnitureSpot autoFurnSpot{};
+    const FurnitureSpot* furnPtr = (g_hasSelectedFurniture && g_selectedFurniture.valid)
+                                       ? &g_selectedFurniture
+                                       : nullptr;
+    if (!furnPtr && g_cfg.autoUseFurniture) {
+        const auto nearbyFurn = FurnitureScanner::scanNearby(peds[0], g_cfg.furnitureSearchRadius);
+        for (const FurnitureSpot& fs : nearbyFurn) {
+            if (fs.valid && fs.type != "none") {
+                autoFurnSpot = fs;
+                furnPtr      = &autoFurnSpot;
+                break;
+            }
+        }
+    }
+    const std::string furnType = furnPtr ? furnPtr->type : "";
+
+    const SceneNode* startNode = explicitNode;
+    if (!startNode || !startNode->hasAnimation || startNode->actorCount() != static_cast<int>(peds.size())) {
+        startNode = pickBestStartNode(peds, furnType);
+    }
+    if (!startNode) {
+        setBanner(i18n::tr(i18n::Str::MsgNoCompatScene), 3500ULL, true);
+        return false;
+    }
+
+    const bool ok = g_thread.start(peds, furnPtr, startNode, g_graph, g_alignDB, makeThreadCallbacks());
+    if (!ok) {
+        return false;
+    }
+
+    g_sceneActive.store(true, std::memory_order_relaxed);
+    nat::setScriptedSceneMode(true);
+    g_scriptedSceneCamMode = true;
+
+    if (g_cfg.enableAutoModeDefault && !g_thread.isAutoMode()) {
+        g_thread.toggleAutoMode();
+    }
+    if (g_cfg.freeCamAutoOnStart) {
+        if (g_sceneZoomCam.isActive()) {
+            g_sceneZoomCam.disable();
+        }
+        g_freeCam.setSpeed(g_cfg.freeCamSpeed);
+        g_freeCam.setFov(g_cfg.freeCamFov);
+        if (g_freeCam.enable(g_thread.anchorPos(), g_thread.anchorHeadingRad())) {
+            g_freeCam.setOrbit(g_cfg.freeCamStartOrbit);
+            g_freeCamActive.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    // Publish fresh scene navs/autoMode state immediately so UiOverlay transitions to SCENE_MENU
+    // (when Auto-Mode is OFF) before syncKbFilterMode() updates the IAT keyboard filter.
+    publishUiViewState();
+    syncKbFilterMode();
+    g_viewDirty = false;
+    logf("Scene started: id='%s' actors=%zu furn='%s'",
+         startNode->id.c_str(), peds.size(), furnType.c_str());
+    return true;
+}
+
+static bool start1PSolo(const SceneNode* explicitNode = nullptr) {
+    const Ped player = nat::playerPedId();
+    if (!safety::isAdultLivingHumanPed(player)) {
+        setBanner(i18n::tr(i18n::Str::MsgPlayerNotReady), 3000ULL, true);
+        return false;
+    }
+    return startSceneWithPeds({player}, explicitNode, false);
+}
+
+// Multi-actor launcher supporting 1P through skel::kMaxActors (8P).
+// Matches player + nearest valid adult NPCs within radius to scene actors' intendedSex
+// with graceful fallback to nearest remaining adult NPCs when exact gender mix isn't present.
+static bool startMultiActorScene(int actorCount, const SceneNode* explicitNode = nullptr, float radius = 12.0f) {
+    if (actorCount < 1 || actorCount > skel::kMaxActors) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgUnsupportedActorsFmt),
+                      actorCount, skel::kMaxActors);
+        setBanner(msg, 3500ULL, true);
+        return false;
+    }
+    if (actorCount == 1) {
+        return start1PSolo(explicitNode);
+    }
+
+    const Ped player = nat::playerPedId();
+    if (!safety::isAdultLivingHumanPed(player)) {
+        setBanner(i18n::tr(i18n::Str::MsgPlayerNotReady), 3000ULL, true);
+        return false;
+    }
+
+    const auto candidates = gatherNearbyAdultNpcs(radius);
+    g_nearbyAdultNpcCount = static_cast<int>(candidates.size());
+    if (!candidates.empty()) {
+        g_hasNearestNpc    = true;
+        g_nearestNpc       = candidates[0].ped;
+        g_nearestNpcDist   = candidates[0].dist;
+        g_nearestNpcFemale = candidates[0].isFemale;
+    }
+
+    const int neededNpcs = actorCount - 1;
+    if (static_cast<int>(candidates.size()) < neededNpcs) {
+        const int missing = neededNpcs - static_cast<int>(candidates.size());
+        char msg[160];
+        const i18n::Lang lang = i18n::getLang();
+        if (lang == i18n::Lang::KO || lang == i18n::Lang::JA ||
+            lang == i18n::Lang::ZH_CN || lang == i18n::Lang::ZH_TW) {
+            std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgNeedMoreNpcsFmt),
+                          actorCount, radius, missing);
+        } else {
+            std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgNeedMoreNpcsFmt),
+                          missing, radius, actorCount);
+        }
+        setBanner(msg, 3800ULL, true);
+        return false;
+    }
+
+    // Smart slot assignment by intendedSex when launching an explicit scene
+    if (explicitNode && explicitNode->actorCount() == actorCount) {
+        std::vector<Ped>  assigned(static_cast<size_t>(actorCount));
+        std::vector<bool> slotFilled(static_cast<size_t>(actorCount), false);
+        std::vector<bool> candUsed(candidates.size(), false);
+
+        const std::string playerSex = nat::isPedMale(player) ? "male" : "female";
+
+        // 1. Place player in the first slot matching player's sex, else first unspecified slot, else slot 0
+        int playerSlot = -1;
+        for (int s = 0; s < actorCount; ++s) {
+            if (explicitNode->actors[static_cast<size_t>(s)].intendedSex == playerSex) {
+                playerSlot = s;
+                break;
+            }
+        }
+        if (playerSlot < 0) {
+            for (int s = 0; s < actorCount; ++s) {
+                if (explicitNode->actors[static_cast<size_t>(s)].intendedSex.empty()) {
+                    playerSlot = s;
+                    break;
+                }
+            }
+        }
+        if (playerSlot < 0) playerSlot = 0;
+        assigned[static_cast<size_t>(playerSlot)]   = player;
+        slotFilled[static_cast<size_t>(playerSlot)] = true;
+
+        // 2. Fill remaining slots that specify intendedSex with the nearest matching-sex NPC
+        for (int s = 0; s < actorCount; ++s) {
+            if (slotFilled[static_cast<size_t>(s)]) continue;
+            const std::string& want = explicitNode->actors[static_cast<size_t>(s)].intendedSex;
+            if (want.empty()) continue;
+            for (size_t c = 0; c < candidates.size(); ++c) {
+                if (candUsed[c]) continue;
+                const char* cSex = candidates[c].isFemale ? "female" : "male";
+                if (want == cSex) {
+                    assigned[static_cast<size_t>(s)]   = candidates[c].ped;
+                    slotFilled[static_cast<size_t>(s)] = true;
+                    candUsed[c]                        = true;
+                    break;
+                }
+            }
+        }
+
+        // 3. Fallback: fill any remaining slots with the closest unused adult NPCs
+        for (int s = 0; s < actorCount; ++s) {
+            if (slotFilled[static_cast<size_t>(s)]) continue;
+            for (size_t c = 0; c < candidates.size(); ++c) {
+                if (candUsed[c]) continue;
+                assigned[static_cast<size_t>(s)]   = candidates[c].ped;
+                slotFilled[static_cast<size_t>(s)] = true;
+                candUsed[c]                        = true;
+                break;
+            }
+        }
+
+        return startSceneWithPeds(std::move(assigned), explicitNode, true);
+    }
+
+    // Generic multi-actor start (no explicit node): take player + nearest (actorCount-1) NPCs,
+    // ordered Male-first to match OStim MF / MMF / MFF conventions.
+    std::vector<Ped> peds;
+    peds.reserve(static_cast<size_t>(actorCount));
+    peds.push_back(player);
+    for (int i = 0; i < neededNpcs; ++i) {
+        peds.push_back(candidates[static_cast<size_t>(i)].ped);
+    }
+    std::stable_sort(peds.begin(), peds.end(), [](const Ped& a, const Ped& b) {
+        const bool aMale = nat::isPedMale(a);
+        const bool bMale = nat::isPedMale(b);
+        return aMale && !bMale;
+    });
+    return startSceneWithPeds(std::move(peds), nullptr, true);
+}
+
+static bool start2PNearest(const SceneNode* explicitNode = nullptr) {
+    return startMultiActorScene(2, explicitNode, g_cfg.npcSearchRadius);
+}
+
+static void applyAllConfigToEngines() {
+    i18n::applyConfigLanguage(g_cfg.language);
+    g_keys.loadFrom(g_cfg);
+    g_thread.applyConfig(g_cfg);
+    g_audio.setMuted(!g_cfg.enableAudio);
+    g_audio.setVolume(g_cfg.audioVolume);
+    g_audio.setMoanVolume(g_cfg.moanVolume);
+    g_audio.setSfxVolume(g_cfg.sfxVolume);
+    g_facial.setIntensity(g_cfg.facialIntensity);
+    g_freeCam.setSpeed(g_cfg.freeCamSpeed);
+    g_freeCam.setFov(g_cfg.freeCamFov);
+    skel::g_enableContactIK.store(g_cfg.enableContactIK, std::memory_order_relaxed);
+}
+
+// ============================================================================
+//  UiCommand Dispatcher (runs exclusively on scriptMain fiber)
+// ============================================================================
+static void processUiCommands() {
+    std::vector<ui::UiCommand> cmds;
+    g_ui.drainCommands(cmds);
+    if (cmds.empty()) return;
+
+    for (const ui::UiCommand& cmd : cmds) {
+        switch (cmd.type) {
+            case ui::UiCommandType::START_2P_SCENE:
+                start2PNearest(nullptr);
+                break;
+
+            case ui::UiCommandType::START_3P_SCENE:
+                startMultiActorScene(3, nullptr, g_cfg.npcSearchRadius);
+                break;
+
+            case ui::UiCommandType::START_1P_SOLO:
+                start1PSolo(nullptr);
+                break;
+
+            case ui::UiCommandType::END_SCENE:
+                stopActiveScene(g_cfg.redressOnEnd);
+                break;
+
+            case ui::UiCommandType::NAVIGATE_SCENE: {
+                if (!g_thread.isActive()) break;
+                bool navigated = false;
+                if (const SceneNode* navSrc = g_thread.navigationSourceNode()) {
+                    const std::string want = strutil::toLower(cmd.strArg);
+                    for (size_t i = 0; i < navSrc->navigations.size(); ++i) {
+                        if (navSrc->navigations[i].destination == want ||
+                            navSrc->navigations[i].rawDestination == want) {
+                            navigated = g_thread.navigateOptionFrom(navSrc, i);
+                            break;
+                        }
+                    }
+                }
+                if (!navigated) {
+                    if (const SceneNode* dst = g_graph.findNode(cmd.strArg)) {
+                        g_thread.navigateTo(dst);
+                    }
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::JUMP_TO_SCENE: {
+                const SceneNode* target = g_graph.findNode(cmd.strArg);
+                if (!target || !target->hasAnimation) break;
+                if (g_thread.isActive()) {
+                    if (target->actorCount() == g_thread.actorCount()) {
+                        g_thread.navigateTo(target);
+                    } else {
+                        char msg[128];
+                        std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgSceneRequiresActorsFmt),
+                                      target->displayName.c_str(), target->actorCount(), g_thread.actorCount());
+                        setBanner(msg, 3000ULL, true);
+                    }
+                } else {
+                    startMultiActorScene(target->actorCount(), target, g_cfg.npcSearchRadius);
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::SPEED_DELTA:
+                if (g_thread.isActive()) {
+                    if (cmd.intArg > 0) g_thread.speedUp();
+                    else if (cmd.intArg < 0) g_thread.speedDown();
+                    g_viewDirty = true;
+                }
+                break;
+
+            case ui::UiCommandType::TOGGLE_UNDRESS:
+                if (g_thread.isActive()) {
+                    g_manualUndressOverride = true;
+                    g_thread.toggleAllUndress();
+                    g_manualUndressOverride = false;
+                    g_viewDirty = true;
+                }
+                break;
+
+            case ui::UiCommandType::SWAP_ROLES:
+                if (g_thread.isActive() && g_thread.actorCount() >= 2) {
+                    g_thread.swapActors(cmd.intValue < 0 ? -1 : 1);
+                    const ThreadSnapshot snap = g_thread.getSnapshot();
+                    std::string order;
+                    for (size_t i = 0; i < snap.actors.size(); ++i) {
+                        if (i > 0) order += ", ";
+                        order += snap.actors[i].name;
+                    }
+                    char msg[256];
+                    if (snap.rolePermTotal > 1 && !order.empty()) {
+                        std::snprintf(msg, sizeof(msg), "%s (%d/%d: %s)",
+                                      i18n::tr(i18n::Str::MsgThreadSwapped),
+                                      snap.rolePermIndex + 1, snap.rolePermTotal,
+                                      order.c_str());
+                    } else {
+                        std::snprintf(msg, sizeof(msg), "%s", i18n::tr(i18n::Str::MsgThreadSwapped));
+                    }
+                    setBanner(msg, 3500ULL, true);
+                    publishUiViewState();
+                    g_viewDirty = false;
+                }
+                break;
+
+            case ui::UiCommandType::TOGGLE_FREECAM:
+                if (g_freeCam.isActive()) {
+                    g_freeCam.disable();
+                    g_freeCamActive.store(false, std::memory_order_relaxed);
+                    setBanner(i18n::tr(i18n::Str::MsgFreeCamOff), 2000ULL, false);
+                } else {
+                    if (g_sceneZoomCam.isActive()) {
+                        g_sceneZoomCam.disable();
+                    }
+                    g_freeCam.setSpeed(g_cfg.freeCamSpeed);
+                    g_freeCam.setFov(g_cfg.freeCamFov);
+                    const Vector3 center = g_thread.isActive()
+                                               ? g_thread.anchorPos()
+                                               : nat::getEntityCoords(nat::playerPedId());
+                    const float hdg = g_thread.isActive()
+                                          ? g_thread.anchorHeadingRad()
+                                          : (nat::getEntityHeading(nat::playerPedId()) * FreeCam::kDeg2Rad);
+                    if (g_freeCam.enable(center, hdg)) {
+                        g_freeCam.setOrbit(g_cfg.freeCamStartOrbit);
+                        g_freeCamActive.store(true, std::memory_order_relaxed);
+                        g_ui.closeMenu();
+                        setBanner(i18n::tr(g_cfg.freeCamStartOrbit
+                                               ? i18n::Str::MsgFreeCamOrbitHint
+                                               : i18n::Str::MsgFreeCamFreeFlyHint),
+                                  2800ULL, false);
+                    }
+                }
+                syncKbFilterMode();
+                g_viewDirty = true;
+                break;
+
+            case ui::UiCommandType::TOGGLE_AUTOMODE:
+                if (g_thread.isActive()) {
+                    g_thread.toggleAutoMode();
+                    g_viewDirty = true;
+                }
+                break;
+
+            case ui::UiCommandType::TRIGGER_PULLOUT:
+                if (g_thread.isActive()) {
+                    if (!g_thread.triggerPullout()) {
+                        // Fallback: trigger climax on lead actor
+                        g_thread.triggerClimax(0);
+                    }
+                    g_viewDirty = true;
+                }
+                break;
+
+            case ui::UiCommandType::SCAN_FURNITURE:
+                rescanFurniture(true);
+                break;
+
+            case ui::UiCommandType::SELECT_FURNITURE: {
+                if (cmd.intArg < 0 || cmd.intArg >= static_cast<int>(g_scannedFurniture.size())) {
+                    g_hasSelectedFurniture = false;
+                    g_selectedFurniture    = FurnitureSpot{};
+                    if (g_thread.isActive() && !g_scannedFurniture.empty()) {
+                        g_thread.setFurniture(g_scannedFurniture[0]);
+                    }
+                    setBanner(i18n::tr(i18n::Str::MsgSurfaceGround), 2500ULL, false);
+                } else {
+                    g_selectedFurniture    = g_scannedFurniture[static_cast<size_t>(cmd.intArg)];
+                    g_hasSelectedFurniture = g_selectedFurniture.valid;
+                    if (g_thread.isActive() && g_selectedFurniture.valid) {
+                        g_thread.setFurniture(g_selectedFurniture);
+                    }
+                    const std::string fLoc = translateFurnitureTypeLoc(g_selectedFurniture.type);
+                    setBanner(std::string(i18n::tr(i18n::Str::MsgFurnitureSelected)) +
+                                  (fLoc.empty() ? g_selectedFurniture.label : fLoc),
+                              2800ULL, false);
+                }
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::ALIGN_ADJUST: {
+                if (!g_thread.isActive() || !g_thread.currentNode()) break;
+                const int slot = cmd.intArg;
+                if (slot < 0 || slot >= g_thread.actorCount()) break;
+                ActorAlign a = g_alignDB.get(g_thread.comboKey(), g_thread.currentNode()->id, slot);
+                switch (cmd.subArg) {
+                    case 0: a.x = std::clamp(a.x + cmd.floatArg, -3.0f, 3.0f); break;
+                    case 1: a.y = std::clamp(a.y + cmd.floatArg, -3.0f, 3.0f); break;
+                    case 2: a.z = std::clamp(a.z + cmd.floatArg, -2.0f, 2.0f); break;
+                    case 3: {
+                        a.rotDeg += cmd.floatArg;
+                        while (a.rotDeg >  180.0f) a.rotDeg -= 360.0f;
+                        while (a.rotDeg < -180.0f) a.rotDeg += 360.0f;
+                        break;
+                    }
+                    case 4: a.scale = std::clamp(a.scale + cmd.floatArg, 0.70f, 1.30f); break;
+                    case 5: {
+                        const int step = (cmd.floatArg >= 0.0f) ? 1 : -1;
+                        const int baseBend = g_thread.baseSosBendForActor(slot);
+                        a.sosBendOffset = std::clamp(a.sosBendOffset + step, -10 - baseBend, 9 - baseBend);
+                        break;
+                    }
+                    default: break;
+                }
+                g_thread.applyAlignment(slot, a);
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::ALIGN_RESET: {
+                if (!g_thread.isActive() || !g_thread.currentNode()) break;
+                const std::string& combo   = g_thread.comboKey();
+                const std::string& sceneId = g_thread.currentNode()->id;
+                if (cmd.intArg < 0) {
+                    g_alignDB.resetScene(combo, sceneId);
+                    for (int i = 0; i < g_thread.actorCount(); ++i) {
+                        g_thread.applyAlignment(i, ActorAlign{});
+                    }
+                } else if (cmd.intArg < g_thread.actorCount()) {
+                    g_alignDB.reset(combo, sceneId, cmd.intArg);
+                    g_thread.applyAlignment(cmd.intArg, ActorAlign{});
+                }
+                setBanner(i18n::tr(i18n::Str::MsgAlignReset), 2000ULL, false);
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::ALIGN_SAVE: {
+                if (!g_alignPath.empty() && g_alignDB.save(g_alignPath)) {
+                    setBanner(i18n::tr(i18n::Str::MsgAlignSaved), 3000ULL, true);
+                } else {
+                    setBanner(i18n::tr(i18n::Str::MsgAlignSaveErr), 3000ULL, true);
+                }
+                break;
+            }
+
+            case ui::UiCommandType::APPLY_SETTINGS:
+            case ui::UiCommandType::SAVE_CONFIG: {
+                const OStimConfig& p = cmd.configPayload;
+
+                // Gameplay
+                std::snprintf(g_cfg.language, sizeof(g_cfg.language), "%s", p.language[0] ? p.language : "auto");
+                g_cfg.resetPositionOnEnd          = p.resetPositionOnEnd;
+                g_cfg.autoScaleActors             = p.autoScaleActors;
+                g_cfg.enableContactIK             = p.enableContactIK;
+                g_cfg.npcSearchRadius             = std::clamp(p.npcSearchRadius, 4.0f, 40.0f);
+                g_cfg.furnitureSearchRadius       = std::clamp(p.furnitureSearchRadius, 2.0f, 20.0f);
+                g_cfg.autoUseFurniture            = p.autoUseFurniture;
+
+                // Undressing
+                g_cfg.autoUndress                 = p.autoUndress;
+                g_cfg.undressAtStart              = p.undressAtStart;
+                g_cfg.partialUndressing           = p.partialUndressing;
+                g_cfg.applyAnatomy                = p.applyAnatomy;
+                g_cfg.redressOnEnd                = p.redressOnEnd;
+
+                // Excitement
+                g_cfg.maleExcitementMult          = std::clamp(p.maleExcitementMult, 0.1f, 5.0f);
+                g_cfg.femaleExcitementMult        = std::clamp(p.femaleExcitementMult, 0.1f, 5.0f);
+                g_cfg.excitementDecayRate         = std::clamp(p.excitementDecayRate, 0.0f, 5.0f);
+                g_cfg.postOrgasmExcitement        = std::clamp(p.postOrgasmExcitement, 0.0f, 80.0f);
+                g_cfg.climaxDurationSec           = std::clamp(p.climaxDurationSec, 1.0f, 20.0f);
+                g_cfg.useAutoClimaxAnims          = p.useAutoClimaxAnims;
+                g_cfg.endOnPlayerOrgasm           = p.endOnPlayerOrgasm;
+                g_cfg.endOnAllOrgasm              = p.endOnAllOrgasm;
+
+                // AutoMode
+                g_cfg.enableAutoModeDefault       = p.enableAutoModeDefault;
+                g_cfg.autoSpeedControl            = p.autoSpeedControl;
+                g_cfg.autoModeAnimDurationSec     = std::clamp(p.autoModeAnimDurationSec, 5.0f, 90.0f);
+                g_cfg.autoModeForeplayThreshold   = std::clamp(p.autoModeForeplayThreshold, 10.0f, 90.0f);
+                g_cfg.autoModeForeplayDurationSec = std::clamp(p.autoModeForeplayDurationSec, 4.0f, 90.0f);
+                g_cfg.autoModePullout             = p.autoModePullout;
+                g_cfg.autoModePulloutThreshold    = std::clamp(p.autoModePulloutThreshold, 50.0f, 98.0f);
+
+                // Audio
+                g_cfg.enableAudio                 = p.enableAudio;
+                g_cfg.audioVolume                 = std::clamp(p.audioVolume, 0.0f, 1.0f);
+                g_cfg.moanVolume                  = std::clamp(p.moanVolume, 0.0f, 1.0f);
+                g_cfg.sfxVolume                   = std::clamp(p.sfxVolume, 0.0f, 1.0f);
+                g_cfg.moanIntervalScale           = std::clamp(p.moanIntervalScale, 0.3f, 3.0f);
+                g_cfg.enableStrokeFoley           = p.enableStrokeFoley;
+
+                // Facial
+                g_cfg.enableFacial                = p.enableFacial;
+                g_cfg.useNativeMood               = p.useNativeMood;
+                g_cfg.facialIntensity             = std::clamp(p.facialIntensity, 0.2f, 1.5f);
+
+                // Camera
+                g_cfg.freeCamAutoOnStart          = p.freeCamAutoOnStart;
+                g_cfg.freeCamStartOrbit           = p.freeCamStartOrbit;
+                g_cfg.freeCamSpeed                = std::clamp(p.freeCamSpeed, 0.5f, 15.0f);
+                g_cfg.freeCamFov                  = std::clamp(p.freeCamFov, 25.0f, 100.0f);
+
+                // HUD
+                g_cfg.showExcitementBars          = p.showExcitementBars;
+                g_cfg.matchBarColorToGender       = p.matchBarColorToGender;
+                g_cfg.showKeyHints                = p.showKeyHints;
+
+                // Keybinds (KEYBINDS_MENU) — copy then refresh the lock-free atomics used by onKey/kb_filter
+                g_cfg.keyMenuStart  = p.keyMenuStart;
+                g_cfg.keyEndScene   = p.keyEndScene;
+                g_cfg.keyFreeCam    = p.keyFreeCam;
+                g_cfg.keySpeedDown  = p.keySpeedDown;
+                g_cfg.keySpeedUp    = p.keySpeedUp;
+                g_cfg.keyAlignMenu  = p.keyAlignMenu;
+                g_cfg.keySearchMenu = p.keySearchMenu;
+                g_cfg.keyAutoMode   = p.keyAutoMode;
+                g_cfg.keyPullout    = p.keyPullout;
+                g_cfg.keyToggleHud  = p.keyToggleHud;
+
+                applyAllConfigToEngines();
+
+                if (cmd.type == ui::UiCommandType::SAVE_CONFIG) {
+                    if (g_cfg.saveToIni()) {
+                        setBanner(i18n::tr(i18n::Str::MsgConfigSaved), 3000ULL, true);
+                    } else {
+                        setBanner(i18n::tr(i18n::Str::MsgConfigSaveErr), 3000ULL, true);
+                    }
+                }
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::DUMP_SKELETON:
+                dumpPlayerSkeleton();
+                break;
+
+            case ui::UiCommandType::SET_ACTOR_APPEARANCE: {
+                if (cmd.intValue >= 0) {
+                    if (g_thread.isActive() && cmd.intValue < g_thread.actorCount()) {
+                        const bool isFem = g_thread.actors()[static_cast<size_t>(cmd.intValue)].isFemale;
+                        g_thread.setActorAppearance(cmd.intValue, cmd.femApp, cmd.maleApp, true);
+                        if (g_cfg.rememberAppearance) {
+                            if (isFem) {
+                                g_cfg.defaultFemale = cmd.femApp;
+                                g_cfg.defaultFemale.clamp();
+                            } else {
+                                g_cfg.defaultMale = cmd.maleApp;
+                                g_cfg.defaultMale.clamp();
+                            }
+                            g_thread.applyConfig(g_cfg);
+                            g_cfg.saveToIni();
+                        }
+                    }
+                } else if (cmd.intValue == -1) {
+                    g_cfg.defaultFemale = cmd.femApp;
+                    g_cfg.defaultFemale.clamp();
+                    g_thread.applyConfig(g_cfg);
+                    if (g_cfg.rememberAppearance) {
+                        g_cfg.saveToIni();
+                    }
+                } else if (cmd.intValue == -2) {
+                    g_cfg.defaultMale = cmd.maleApp;
+                    g_cfg.defaultMale.clamp();
+                    g_thread.applyConfig(g_cfg);
+                    if (g_cfg.rememberAppearance) {
+                        g_cfg.saveToIni();
+                    }
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::APPLY_APPEARANCE_TO_GENDER: {
+                if (g_thread.isActive()) {
+                    const int updated = g_thread.applyAppearanceToGender(cmd.boolValue, cmd.femApp, cmd.maleApp, true);
+                    if (g_cfg.rememberAppearance) {
+                        if (cmd.boolValue) {
+                            g_cfg.defaultFemale = cmd.femApp;
+                            g_cfg.defaultFemale.clamp();
+                        } else {
+                            g_cfg.defaultMale = cmd.maleApp;
+                            g_cfg.defaultMale.clamp();
+                        }
+                        g_thread.applyConfig(g_cfg);
+                        g_cfg.saveToIni();
+                    }
+                    char msg[128];
+                    std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgAppAppliedAllFmt), updated);
+                    setBanner(msg, 2800ULL, false);
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::SET_REMEMBER_APPEARANCE: {
+                g_cfg.rememberAppearance = cmd.boolValue;
+                g_thread.applyConfig(g_cfg);
+                g_cfg.saveToIni();
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::APPLY_APPEARANCE_PRESET: {
+                const AppearancePreset* p = (cmd.intValue >= 0)
+                                                ? g_appearancePresets.get(static_cast<size_t>(cmd.intValue))
+                                                : nullptr;
+                if (p) {
+                    if (g_thread.isActive() && cmd.intValue2 >= 0 && cmd.intValue2 < g_thread.actorCount()) {
+                        const bool isFem = g_thread.actors()[static_cast<size_t>(cmd.intValue2)].isFemale;
+                        g_thread.setActorAppearance(cmd.intValue2, p->female, p->male, true);
+                        if (g_cfg.rememberAppearance) {
+                            if (isFem) g_cfg.defaultFemale = p->female;
+                            else       g_cfg.defaultMale   = p->male;
+                            g_cfg.defaultFemale.clamp();
+                            g_cfg.defaultMale.clamp();
+                            g_thread.applyConfig(g_cfg);
+                            g_cfg.saveToIni();
+                        }
+                    } else {
+                        if (cmd.intValue2 == -1) {
+                            g_cfg.defaultFemale = p->female;
+                        } else if (cmd.intValue2 == -2) {
+                            g_cfg.defaultMale = p->male;
+                        } else {
+                            g_cfg.defaultFemale = p->female;
+                            g_cfg.defaultMale   = p->male;
+                        }
+                        g_cfg.defaultFemale.clamp();
+                        g_cfg.defaultMale.clamp();
+                        g_thread.applyConfig(g_cfg);
+                        if (g_cfg.rememberAppearance) {
+                            g_cfg.saveToIni();
+                        }
+                    }
+                    const char* pLbl = p->name.c_str();
+                    if (p->builtin) {
+                        switch (p->builtinId) {
+                            case 0: pLbl = i18n::tr(i18n::Str::AppPresetDefault); break;
+                            case 1: pLbl = i18n::tr(i18n::Str::AppPresetSmooth);  break;
+                            case 2: pLbl = i18n::tr(i18n::Str::AppPresetNatural); break;
+                            case 3: pLbl = i18n::tr(i18n::Str::AppPresetFull);    break;
+                            default: break;
+                        }
+                    }
+                    char msg[128];
+                    std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgAppPresetAppliedFmt), pLbl);
+                    setBanner(msg, 2600ULL, false);
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::SAVE_NEW_APPEARANCE_PRESET: {
+                const int newIdx = g_appearancePresets.createUserPreset(cmd.femApp, cmd.maleApp);
+                if (const AppearancePreset* created = g_appearancePresets.get(static_cast<size_t>(newIdx))) {
+                    char msg[128];
+                    std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgAppPresetSavedFmt), created->name.c_str());
+                    setBanner(msg, 2800ULL, false);
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::OVERWRITE_APPEARANCE_PRESET: {
+                if (cmd.intValue >= 0) {
+                    const AppearancePreset* p = g_appearancePresets.get(static_cast<size_t>(cmd.intValue));
+                    if (p && !p->builtin) {
+                        const std::string pName = p->name;
+                        if (g_appearancePresets.overwriteUserPreset(static_cast<size_t>(cmd.intValue), cmd.femApp, cmd.maleApp)) {
+                            char msg[128];
+                            std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgAppPresetOverwrittenFmt), pName.c_str());
+                            setBanner(msg, 2800ULL, false);
+                        }
+                    }
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::DELETE_APPEARANCE_PRESET: {
+                if (cmd.intValue >= 0) {
+                    const AppearancePreset* p = g_appearancePresets.get(static_cast<size_t>(cmd.intValue));
+                    if (p && !p->builtin) {
+                        const std::string pName = p->name;
+                        if (g_appearancePresets.deleteUserPreset(static_cast<size_t>(cmd.intValue))) {
+                            char msg[128];
+                            std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgAppPresetDeletedFmt), pName.c_str());
+                            setBanner(msg, 2800ULL, false);
+                        }
+                    }
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::SAVE_ACTOR_CHARACTER: {
+                SavedCharacter sc{};
+                bool ok = false;
+                if (cmd.intValue >= 0 && g_thread.isActive()) {
+                    Ped ped{};
+                    bool isPlayer = false;
+                    bool isFemale = true;
+                    std::string name;
+                    FemaleAppearance femApp{};
+                    MaleAppearance   maleApp{};
+                    if (g_thread.getActorInfo(cmd.intValue, ped, isPlayer, isFemale, name, femApp, maleApp)) {
+                        ok = capturePedCharacter1to1(ped, femApp, maleApp, name, sc);
+                    }
+                } else {
+                    const Ped player = nat::playerPedId();
+                    if (nat::doesEntityExist(player)) {
+                        const std::string pName = nat::isPedMale(player) ? "Jason" : "Lucia";
+                        ok = capturePedCharacter1to1(player, g_cfg.defaultFemale, g_cfg.defaultMale, pName, sc);
+                    }
+                }
+                if (ok) {
+                    const int newIdx = g_savedChars.add(std::move(sc));
+                    const SavedCharacter* added = g_savedChars.get(static_cast<size_t>(newIdx));
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgCharSavedFmt),
+                                  added ? added->name.c_str() : "");
+                    setBanner(msg, 3000ULL, true);
+                } else {
+                    setBanner(i18n::tr(i18n::Str::MsgCharSaveErr), 3000ULL, true);
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::REPLACE_SCENE_ACTOR: {
+                if (!g_thread.isActive()) break;
+                const int slot = cmd.intValue;
+                if (slot < 0 || slot >= g_thread.actorCount() || cmd.intValue2 < 0) break;
+                const SavedCharacter* sc = g_savedChars.get(static_cast<size_t>(cmd.intValue2));
+                if (!sc) break;
+
+                Ped newPed{};
+                const Vector3 spawnPos = g_thread.anchorPos();
+                const float   heading  = g_thread.anchorHeadingRad();
+                if (!spawnSavedCharacter1to1(*sc, spawnPos, heading, newPed)) {
+                    setBanner(i18n::tr(i18n::Str::MsgCharSpawnErr), 3200ULL, true);
+                    publishUiViewState();
+                    g_viewDirty = false;
+                    break;
+                }
+
+                Ped     oldPed{};
+                bool    oldWasPlayer = false;
+                bool    oldSpawned   = false;
+                Vector3 oldPos{};
+                float   oldHead      = 0.0f;
+                const bool replaced = g_thread.replaceActor(
+                    slot, newPed, true, sc->name,
+                    &sc->femaleApp, &sc->maleApp, &sc->exprs,
+                    oldPed, oldWasPlayer, oldSpawned, oldPos, oldHead);
+                if (!replaced) {
+                    forgetSavedWardrobe(newPed);
+                    if (nat::doesEntityExist(newPed)) {
+                        nat::deletePed(&newPed);
+                    }
+                    setBanner(i18n::tr(i18n::Str::MsgCharSpawnErr), 3200ULL, true);
+                } else {
+                    if (oldWasPlayer) {
+                        hidePlayerAtSceneCenter(oldPed, oldPos, oldHead);
+                        setBanner(i18n::tr(i18n::Str::MsgPlayerHiddenCenter), 3200ULL, true);
+                    } else {
+                        if (!oldSpawned && nat::doesEntityExist(oldPed)) {
+                            trackHiddenSceneNpc(oldPed);
+                        }
+                        char msg[160];
+                        std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgCharReplacedFmt), sc->name.c_str());
+                        setBanner(msg, 3000ULL, true);
+                    }
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::ADD_SAVED_ACTOR_TO_SCENE: {
+                if (!g_thread.isActive() || g_thread.actorCount() >= OStimThread::kMaxActors || cmd.intValue < 0) break;
+                const SavedCharacter* sc = g_savedChars.get(static_cast<size_t>(cmd.intValue));
+                if (!sc) break;
+
+                std::vector<bool> sexes;
+                sexes.reserve(g_thread.actors().size() + 1);
+                for (const auto& a : g_thread.actors()) {
+                    sexes.push_back(a.isFemale);
+                }
+                sexes.push_back(sc->isFemale);
+
+                const SceneNode* nextNode = pickBestStartNodeBySexes(sexes, g_thread.furniture().type);
+                if (!nextNode) {
+                    setBanner(i18n::tr(i18n::Str::MsgNoCompatScene), 3200ULL, true);
+                    break;
+                }
+
+                Ped newPed{};
+                if (!spawnSavedCharacter1to1(*sc, g_thread.anchorPos(), g_thread.anchorHeadingRad(), newPed)) {
+                    setBanner(i18n::tr(i18n::Str::MsgCharSpawnErr), 3200ULL, true);
+                    publishUiViewState();
+                    g_viewDirty = false;
+                    break;
+                }
+
+                const bool added = g_thread.addActor(
+                    newPed, true, sc->name,
+                    &sc->femaleApp, &sc->maleApp, &sc->exprs, nextNode);
+                if (!added) {
+                    forgetSavedWardrobe(newPed);
+                    if (nat::doesEntityExist(newPed)) {
+                        nat::deletePed(&newPed);
+                    }
+                    setBanner(i18n::tr(i18n::Str::MsgCharSpawnErr), 3200ULL, true);
+                } else {
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgCharAddedFmt), sc->name.c_str());
+                    setBanner(msg, 3000ULL, true);
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::REMOVE_SCENE_ACTOR: {
+                if (!g_thread.isActive() || g_thread.actorCount() <= 1) break;
+                const int slot = cmd.intValue;
+                if (slot < 0 || slot >= g_thread.actorCount()) break;
+
+                const std::string removedName = g_thread.actors()[static_cast<size_t>(slot)].name;
+                std::vector<bool> sexes;
+                sexes.reserve(g_thread.actors().size() - 1);
+                for (int i = 0; i < g_thread.actorCount(); ++i) {
+                    if (i == slot) continue;
+                    sexes.push_back(g_thread.actors()[static_cast<size_t>(i)].isFemale);
+                }
+
+                const SceneNode* nextNode = pickBestStartNodeBySexes(sexes, g_thread.furniture().type);
+                if (!nextNode) {
+                    setBanner(i18n::tr(i18n::Str::MsgNoCompatScene), 3200ULL, true);
+                    break;
+                }
+
+                Ped     oldPed{};
+                bool    oldWasPlayer = false;
+                bool    oldSpawned   = false;
+                Vector3 oldPos{};
+                float   oldHead      = 0.0f;
+                if (g_thread.removeActor(slot, nextNode, oldPed, oldWasPlayer, oldSpawned, oldPos, oldHead)) {
+                    if (oldWasPlayer) {
+                        hidePlayerAtSceneCenter(oldPed, oldPos, oldHead);
+                        setBanner(i18n::tr(i18n::Str::MsgPlayerHiddenCenter), 3200ULL, true);
+                    } else {
+                        if (!oldSpawned && nat::doesEntityExist(oldPed)) {
+                            trackHiddenSceneNpc(oldPed);
+                        }
+                        char msg[160];
+                        std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgCharRemovedFmt), removedName.c_str());
+                        setBanner(msg, 3000ULL, true);
+                    }
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::RESTORE_PLAYER_TO_SCENE: {
+                if (!g_thread.isActive() || !g_playerHiddenForScene) break;
+                if (g_thread.actorCount() >= OStimThread::kMaxActors) break;
+                const Ped player = nat::playerPedId();
+                if (!safety::isAdultLivingHumanPed(player)) break;
+
+                std::vector<bool> sexes;
+                sexes.reserve(g_thread.actors().size() + 1);
+                for (const auto& a : g_thread.actors()) {
+                    sexes.push_back(a.isFemale);
+                }
+                sexes.push_back(!nat::isPedMale(player));
+
+                const SceneNode* nextNode = pickBestStartNodeBySexes(sexes, g_thread.furniture().type);
+                if (!nextNode) {
+                    setBanner(i18n::tr(i18n::Str::MsgNoCompatScene), 3200ULL, true);
+                    break;
+                }
+
+                nat::setEntityVisible(player, true);
+                g_playerHiddenForScene = false;
+                if (g_thread.addActor(player, false, "", nullptr, nullptr, nullptr, nextNode)) {
+                    setBanner(i18n::tr(i18n::Str::MsgPlayerReturned), 3000ULL, true);
+                } else {
+                    hidePlayerAtSceneCenter(player, g_hiddenPlayerSavedPos, g_hiddenPlayerSavedHeading);
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::RENAME_SAVED_CHARACTER: {
+                if (cmd.intValue >= 0 && g_savedChars.rename(static_cast<size_t>(cmd.intValue), cmd.strArg)) {
+                    const SavedCharacter* sc = g_savedChars.get(static_cast<size_t>(cmd.intValue));
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgCharRenamedFmt),
+                                  sc ? sc->name.c_str() : cmd.strArg.c_str());
+                    setBanner(msg, 2800ULL, false);
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::DELETE_SAVED_CHARACTER: {
+                if (cmd.intValue >= 0) {
+                    const SavedCharacter* sc = g_savedChars.get(static_cast<size_t>(cmd.intValue));
+                    if (sc) {
+                        const std::string delName = sc->name;
+                        if (g_savedChars.remove(static_cast<size_t>(cmd.intValue))) {
+                            char msg[160];
+                            std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgCharDeletedFmt), delName.c_str());
+                            setBanner(msg, 2800ULL, false);
+                        }
+                    }
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            default:
+                break;
+        }
+    }
+}
+
+// ============================================================================
+//  Build & Push Decoupled UiViewState Snapshot
+// ============================================================================
+static void publishUiViewState() {
+    ui::UiViewState v{};
+    v.dataDir          = g_cfg.dataDir;
+    v.engineReady      = g_engineReady;
+    v.poseHookActive   = g_poseHookInstalled;
+    v.loadedSceneCount = static_cast<int>(g_graph.playableSceneCount());
+
+    v.hasNearestNpc       = g_hasNearestNpc;
+    v.nearestNpcDist      = g_nearestNpcDist;
+    v.nearestNpcFemale    = g_nearestNpcFemale;
+    v.nearestNpcName      = g_hasNearestNpc
+                                ? i18n::tr(g_nearestNpcFemale ? i18n::Str::GenderFemale : i18n::Str::GenderMale)
+                                : "";
+    v.nearbyAdultNpcCount = g_nearbyAdultNpcCount;
+
+    v.freeCamActive    = g_freeCam.isActive();
+    v.hudVisible       = g_hudVisible.load(std::memory_order_relaxed);
+    v.settings         = g_cfg;
+    v.keyHints         = ui::KeyHintLabels::fromConfig(g_cfg);
+    v.allScenes        = g_sceneCatalog;
+    v.availablePacks   = g_availablePacks;
+
+    v.rememberAppearance = g_cfg.rememberAppearance;
+    v.defaultFemale      = g_cfg.defaultFemale;
+    v.defaultMale        = g_cfg.defaultMale;
+    v.appearancePresets  = g_appearancePresets.presets();
+
+    v.playerHiddenForScene = g_playerHiddenForScene;
+    v.savedChars.reserve(g_savedChars.count());
+    for (const SavedCharacter& sc : g_savedChars.entries()) {
+        ui::UiViewState::SavedCharSummary sum{};
+        sum.name        = sc.name;
+        sum.isFemale    = sc.isFemale;
+        sum.pieceCount  = static_cast<int>(sc.pieces.size());
+        sum.pubicStyle  = sc.isFemale ? sc.femaleApp.pubicStyle : sc.maleApp.pubicStyle;
+        sum.areolaStyle = sc.isFemale ? sc.femaleApp.areolaStyle : -1;
+        v.savedChars.push_back(std::move(sum));
+    }
+
+    v.statusBanner        = g_statusBanner;
+    v.statusBannerUntilMs = g_statusBannerUntilMs;
+
+    // Populate nearby furniture (skipping index 0 = Ground because FURNITURE_MENU adds Ground as Row 0)
+    for (size_t i = 0; i < g_scannedFurniture.size(); ++i) {
+        const FurnitureSpot& fs = g_scannedFurniture[i];
+        if (!fs.valid || fs.type == "none") continue;
+        ui::FurnitureSpotView fv{};
+        fv.spotIndex      = static_cast<int>(i);
+        fv.type           = fs.type;
+        fv.label          = translateFurnitureTypeLoc(fs.type);
+        fv.distanceMeters = fs.dist;
+        v.nearbyFurniture.push_back(std::move(fv));
+    }
+
+    const ThreadSnapshot snap = g_thread.getSnapshot();
+    v.sceneActive = snap.active;
+    if (snap.active) {
+        v.sceneId         = snap.sceneId;
+        v.sceneTitle      = snap.sceneName;
+        v.furnitureLabel  = translateFurnitureTypeLoc(snap.furnitureType);
+        v.actorCount      = static_cast<int>(snap.actors.size());
+        v.speedIndex      = snap.speedIndex;
+        v.speedCount      = snap.speedCount;
+        v.rolePermIndex   = snap.rolePermIndex;
+        v.rolePermTotal   = snap.rolePermTotal;
+        v.speedMultiplier = snap.playbackSpeed;
+        v.autoModeActive  = snap.autoMode;
+
+        bool anyUndressed = false;
+        v.actors.reserve(snap.actors.size());
+        v.alignSlots.reserve(snap.actors.size());
+        for (size_t i = 0; i < snap.actors.size(); ++i) {
+            const ActorSnapshot& as = snap.actors[i];
+            if (as.undressed) anyUndressed = true;
+
+            ui::ActorHudView hv{};
+            hv.slotIndex   = static_cast<int>(i);
+            hv.label       = as.name + " (" +
+                             i18n::tr(as.isFemale ? i18n::Str::GenderShortF : i18n::Str::GenderShortM) + ")";
+            hv.isPlayer    = as.isPlayer;
+            hv.isFemale    = as.isFemale;
+            hv.excitement  = as.excitement;
+            hv.isClimaxing = as.isClimaxing;
+            hv.isUndressed = as.undressed;
+            hv.femaleApp   = as.femaleApp;
+            hv.maleApp     = as.maleApp;
+            v.actors.push_back(std::move(hv));
+
+            ui::AlignSlotView av{};
+            av.label    = std::string(i18n::tr(i18n::Str::ActorLabel)) + " " +
+                          std::to_string(i) + " (" + as.name + ")";
+            av.offsetX  = as.align.x;
+            av.offsetY  = as.align.y;
+            av.offsetZ  = as.align.z;
+            av.rotation = as.align.rotDeg;
+            av.scale    = as.align.scale;
+            av.sosBend  = as.effectiveSosBend;
+            v.alignSlots.push_back(std::move(av));
+        }
+        v.actorsUndressed = anyUndressed;
+
+        v.navItems.reserve(snap.navigations.size());
+        for (const NavSnapshot& ns : snap.navigations) {
+            if (!ns.hasAnimation) continue;
+            ui::NavItemView nv{};
+            nv.destinationId = ns.destination;
+            nv.label         = ns.label;
+            nv.iconPath      = ns.icon;
+            nv.isTransition  = false;
+            v.navItems.push_back(std::move(nv));
+        }
+    }
+
+    g_ui.setViewState(std::move(v));
+}
+
+// ============================================================================
+//  Keyboard Handler (ViceHook script thread callback)
+// ============================================================================
+// Nav keys that should auto-repeat (scroll) while held in a menu.
+static inline bool isRepeatableNavKey(DWORD vk) {
+    return vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT ||
+           vk == VK_PRIOR || vk == VK_NEXT;
+}
+
+static inline bool isRepeatableSearchTypingKey(DWORD vk) {
+    return vk == VK_BACK || vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT;
+}
+
+// Drives our own accelerated menu auto-repeat. Called every frame from uiScriptMain while a menu is open.
+// Not a RAGE native call (GetAsyncKeyState + UI-state only), so it is safe on the render fiber.
+static void pollNavAutoRepeat() {
+    const DWORD rk = g_navRepeatKey.load(std::memory_order_relaxed);
+    if (rk == 0) return;
+    if (!g_ui.isMenuOpen()) { g_navRepeatKey.store(0, std::memory_order_relaxed); return; }
+    // Never repeat Backspace once text input mode has ended (prevents accidental menu close).
+    if (rk == VK_BACK && !g_ui.isTextInputActive()) {
+        g_navRepeatKey.store(0, std::memory_order_relaxed);
+        return;
+    }
+    // Key released (or we missed the key-up edge): stop repeating.
+    if ((GetAsyncKeyState(static_cast<int>(rk)) & 0x8000) == 0) {
+        g_navRepeatKey.store(0, std::memory_order_relaxed);
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (now < g_navRepeatNextMs.load(std::memory_order_relaxed)) return;
+
+    g_ui.handleMenuKey(rk, false);
+
+    // Accelerate: longer hold -> faster scrolling (initial delay already elapsed when we got here).
+    const ULONGLONG held = now - g_navRepeatStartMs.load(std::memory_order_relaxed);
+    const ULONGLONG iv   = (rk == VK_BACK)
+                               ? ((held < 500ULL) ? 75ULL : 42ULL)
+                               : ((held < 550ULL) ? 95ULL : (held < 1400ULL) ? 55ULL : 28ULL);
+    g_navRepeatNextMs.store(now + iv, std::memory_order_relaxed);
+}
+
+static void onKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExtended*/,
+                  BOOL isWithAlt, BOOL wasDownBefore, BOOL isUpNow) {
+    if (g_stopping.load(std::memory_order_relaxed)) return;
+
+    if (isUpNow && g_navRepeatKey.load(std::memory_order_relaxed) == key) {
+        g_navRepeatKey.store(0, std::memory_order_relaxed);
+    }
+
+    const bool inScene  = g_sceneActive.load(std::memory_order_relaxed);
+    const bool menuOpen = g_ui.isMenuOpen();
+
+    // ---- 0. Active Text-Input Mode (SEARCH_MENU typing or ACTORS_MENU rename: blocks ALL hotkeys) ----
+    if (menuOpen && g_ui.isTextInputActive()) {
+        if (isUpNow) return;
+        const bool rep = g_ui.isSearchTyping() ? isRepeatableSearchTypingKey(key) : (key == VK_BACK);
+        if (wasDownBefore) return;  // Swallow OS repeat; rep keys use pollNavAutoRepeat()
+        g_ui.handleMenuKey(key, false);
+        if (rep && g_ui.isTextInputActive()) {
+            const ULONGLONG now = GetTickCount64();
+            g_navRepeatKey.store(key, std::memory_order_relaxed);
+            g_navRepeatStartMs.store(now, std::memory_order_relaxed);
+            g_navRepeatNextMs.store(now + (key == VK_BACK ? 280ULL : 250ULL), std::memory_order_relaxed);
+        }
+        syncKbFilterMode();
+        return;
+    }
+
+    const DWORD kMenuStart  = g_keys.menuStart.load(std::memory_order_relaxed);
+    const DWORD kEndScene   = g_keys.endScene.load(std::memory_order_relaxed);
+    const DWORD kFreeCam    = g_keys.freeCam.load(std::memory_order_relaxed);
+    const DWORD kSpeedDown  = g_keys.speedDown.load(std::memory_order_relaxed);
+    const DWORD kSpeedUp    = g_keys.speedUp.load(std::memory_order_relaxed);
+    const DWORD kAlignMenu  = g_keys.alignMenu.load(std::memory_order_relaxed);
+    const DWORD kSearchMenu = g_keys.searchMenu.load(std::memory_order_relaxed);
+    const DWORD kAutoMode   = g_keys.autoMode.load(std::memory_order_relaxed);
+    const DWORD kPullout    = g_keys.pullout.load(std::memory_order_relaxed);
+    const DWORD kToggleHud  = g_keys.toggleHud.load(std::memory_order_relaxed);
+
+    // ---- 1. Primary Menu / Start / Solo-Hold / RAlt+Dump key (default ';') ----
+    if (kMenuStart != 0 && key == kMenuStart) {
+        if (isUpNow) {
+            const ULONGLONG downTick = g_menuKeyDownTick.exchange(0, std::memory_order_relaxed);
+            const bool holdFired     = g_menuKeyHoldFired.exchange(false, std::memory_order_relaxed);
+            if (downTick != 0 && !holdFired && !inScene && !g_ui.isMenuOpen()) {
+                g_sigOpenStartMenu.store(true, std::memory_order_relaxed);
+            }
+            return;
+        }
+        if (wasDownBefore) return;
+
+        // Right Alt + keyMenuStart -> Dump live player skeleton JSON
+        const bool rAltDown = (GetAsyncKeyState(VK_RMENU) & 0x8000) != 0;
+        if (isWithAlt || rAltDown) {
+            g_ui.pushCommand({ui::UiCommandType::DUMP_SKELETON});
+            return;
+        }
+
+        if (menuOpen || inScene) {
+            const bool wasOpen = menuOpen;
+            g_ui.toggleMainMenu();
+            if (!wasOpen && g_ui.isMenuOpen()) {
+                g_needLangRefresh.store(true, std::memory_order_release);
+            }
+            syncKbFilterMode();
+        } else {
+            // Start tap-vs-hold timer (1.0s hold -> immediate 1P Solo; release < 1.0s -> Start Menu)
+            g_menuKeyHoldFired.store(false, std::memory_order_relaxed);
+            g_menuKeyDownTick.store(GetTickCount64(), std::memory_order_relaxed);
+        }
+        return;
+    }
+
+    if (isUpNow) return;
+
+    // ---- 2. Active Menu Navigation (Arrows / Enter / Backspace / Esc / Gamepad) ----
+    if (menuOpen) {
+        // 2a. Keybind capture: while rebinding, the next fresh key press becomes the new bind.
+        const int capIdx = g_ui.rebindCaptureIndex();
+        if (capIdx >= 0) {
+            if (!wasDownBefore) {
+                if (key == VK_ESCAPE) {
+                    g_ui.cancelRebindCapture();
+                } else {
+                    g_ui.applyRebindCapture(key);
+                }
+            }
+            return;  // swallow all keys while capturing a bind
+        }
+
+        // 2b. OS auto-repeat of a nav key: swallow it; we generate our own accelerated repeat.
+        const bool navRepeatable = isRepeatableNavKey(key);
+        if (navRepeatable && wasDownBefore) return;
+
+        if (g_ui.handleMenuKey(key, false)) {
+            if (navRepeatable) {
+                const ULONGLONG now = GetTickCount64();
+                g_navRepeatKey.store(key, std::memory_order_relaxed);
+                g_navRepeatStartMs.store(now, std::memory_order_relaxed);
+                g_navRepeatNextMs.store(now + 250ULL, std::memory_order_relaxed);  // initial hold delay
+            }
+            syncKbFilterMode();
+            return;
+        }
+    }
+
+    // ---- 3. In-Scene Hotkeys (STRICTLY active only while a scene is running!) ----
+    if (!inScene) return;
+
+    if (kEndScene != 0 && key == kEndScene && !wasDownBefore) {
+        g_ui.pushCommand({ui::UiCommandType::END_SCENE});
+        return;
+    }
+    if (kFreeCam != 0 && key == kFreeCam && !wasDownBefore) {
+        g_ui.pushCommand({ui::UiCommandType::TOGGLE_FREECAM});
+        return;
+    }
+    if (kSpeedDown != 0 && key == kSpeedDown) {
+        g_ui.pushCommand({ui::UiCommandType::SPEED_DELTA, -1});
+        return;
+    }
+    if (kSpeedUp != 0 && key == kSpeedUp) {
+        g_ui.pushCommand({ui::UiCommandType::SPEED_DELTA, +1});
+        return;
+    }
+    if (kAlignMenu != 0 && key == kAlignMenu && !wasDownBefore) {
+        g_sigToggleAlignMenu.store(true, std::memory_order_relaxed);
+        return;
+    }
+    if (kSearchMenu != 0 && key == kSearchMenu && !wasDownBefore) {
+        g_sigToggleSearchMenu.store(true, std::memory_order_relaxed);
+        return;
+    }
+    if (kAutoMode != 0 && key == kAutoMode && !wasDownBefore) {
+        g_ui.pushCommand({ui::UiCommandType::TOGGLE_AUTOMODE});
+        return;
+    }
+    if (kPullout != 0 && key == kPullout && !wasDownBefore) {
+        g_ui.pushCommand({ui::UiCommandType::TRIGGER_PULLOUT});
+        return;
+    }
+    if (kToggleHud != 0 && key == kToggleHud && !wasDownBefore) {
+        g_hudVisible.store(!g_hudVisible.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        g_ui.toggleHud();
+        syncKbFilterMode();
+        return;
+    }
+
+    // ---- 4. FreeCam Extra Controls (ONLY when FreeCam ON and Menu CLOSED) ----
+    if (g_freeCamActive.load(std::memory_order_relaxed) && !menuOpen) {
+        if ((key == VK_TAB || key == 'O') && !wasDownBefore) {
+            g_sigToggleFreeCamOrbit.store(true, std::memory_order_relaxed);
+            return;
+        }
+        if (key == VK_OEM_4) {  // '[' -> zoom in (narrow FOV)
+            g_sigFreeCamFovStep.fetch_sub(1, std::memory_order_relaxed);
+            return;
+        }
+        if (key == VK_OEM_6) {  // ']' -> zoom out (widen FOV)
+            g_sigFreeCamFovStep.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+// Queries LOCALIZATION::GET_CURRENT_LANGUAGE() strictly on scriptMain (on startup and on menu open).
+static void refreshDetectedLanguageFromGame() {
+    uint32_t rawVal = 0u;
+    const bool ok = nat::getCurrentLanguageSafe(rawVal);
+    if (!g_hasLastGtaLang || rawVal != g_lastGtaLangVal) {
+        g_hasLastGtaLang = true;
+        g_lastGtaLangVal = rawVal;
+        const i18n::Lang det = i18n::initDetectedLanguage(rawVal, ok);
+        const i18n::Lang act = i18n::applyConfigLanguage(g_cfg.language);
+        logf("Localization: gtaVal=0x%08X (ok=%d) detected=%s cfg='%s' active=%s",
+             rawVal, ok ? 1 : 0, i18n::langCode(det), g_cfg.language, i18n::langCode(act));
+        g_viewDirty = true;
+    }
+}
+
+// ============================================================================
+//  Fiber 1: Core Game Logic, Native Calls & Simulation (scriptMain)
+// ============================================================================
+static void scriptMain() {
+    g_gameDir = dirOfModule(GetModuleHandleW(nullptr));
+    g_dllDir  = dirOfModule(g_module);
+
+    // 1. Load / auto-create OStimGTA.ini & resolve asset root
+    g_cfg.loadFromIni(g_dllDir, g_gameDir);
+
+    // 1b. Detect GTA VI language strictly on scriptMain fiber (fallback: Windows UI -> EN)
+    g_hasLastGtaLang = false;
+    g_lastGtaLangVal = 0u;
+    refreshDetectedLanguageFromGame();
+
+    applyAllConfigToEngines();
+
+    // 2. Initialize skeleton engine (validates 1.0.2.1 fingerprint & signatures; pose hook stays lazy!)
+    const uintptr_t gameBase = reinterpret_cast<uintptr_t>(getGameBase());
+    g_engineReady            = skel::init(gameBase);
+
+    // 3. Install persistent reload-safe IAT keyboard filter
+    const int kbHooked = hooks::kb_filter::install(g_cfg.keyMenuStart);
+    hooks::kb_filter::setCustomPredicate(&kbFilterCustomPred);
+    hooks::kb_filter::setMode(hooks::kb_filter::FilterMode::None);
+    setSceneActiveEnv(false);
+
+    // 4. Configure .oanim LRU cache
+    g_animCache.setBaseDirs(g_gameDir, g_dllDir);
+    if (!g_cfg.dataDir.empty()) {
+        g_animCache.addSearchDir(g_cfg.dataDir + "\\animations");
+    }
+
+    // 5. Load OStim scene graph, actions, translations & animation manifest
+    const bool graphOk = g_graph.load(g_cfg.dataDir);
+    buildSceneCatalog();
+
+    // 6. Load persistent per-(combo, scene, actor) alignment database & appearance presets
+    g_alignPath = (!g_cfg.dataDir.empty() ? (g_cfg.dataDir + "\\alignment.json")
+                                          : (g_dllDir + "\\OStimGTA_alignment.json"));
+    g_alignDB.load(g_alignPath);
+
+    const std::string presetsPath = (!g_cfg.dataDir.empty() ? (g_cfg.dataDir + "\\appearance_presets.ini")
+                                                            : (g_dllDir + "\\appearance_presets.ini"));
+    g_appearancePresets.loadPresets(presetsPath);
+
+    const std::string savedCharsPath = (!g_cfg.dataDir.empty() ? (g_cfg.dataDir + "\\saved_characters.ini")
+                                                               : (g_dllDir + "\\saved_characters.ini"));
+    g_savedChars.load(savedCharsPath);
+
+    // 7. Initialize zero-external-lib XAudio2 3D WAV engine & push full config to all engines
+    const bool audioOk = g_audio.init(g_cfg.dataDir);
+    applyAllConfigToEngines();
+
+    const auto& ls = g_graph.loadStats();
+    logf("OStimGTA v1.0 initialized: ver=%u base=0x%llX engineOk=%d kbFilter=%d dataDir='%s' "
+         "scenes=%zu(playable=%zu) actions=%zu anims=%zu(manifest=%zu disk=%zu missing=%zu) trans=%zu audio=%d(%zu wavs)",
+         getGameVersion(),
+         static_cast<unsigned long long>(gameBase),
+         g_engineReady ? 1 : 0,
+         kbHooked,
+         g_cfg.dataDir.c_str(),
+         g_graph.sceneCount(),
+         g_graph.playableSceneCount(),
+         g_graph.actionCount(),
+         g_graph.animCount(),
+         ls.manifestClips,
+         ls.diskOnlyClips,
+         ls.missingManifestClips,
+         g_graph.translationCount(),
+         audioOk ? 1 : 0,
+         g_audio.totalClipsLoaded());
+    logf("Graph startup timing: total=%.1fms (trans=%.1fms anim=%.1fms act=%.1fms scenes=%.1fms link=%.1fms)",
+         ls.totalMs, ls.translationsMs, ls.animManifestMs, ls.actionsMs, ls.scenesMs, ls.linkMs);
+    if (g_availablePacks && g_availablePacks->size() > 1) {
+        std::string packSummary;
+        packSummary.reserve(256);
+        for (size_t i = 1; i < g_availablePacks->size(); ++i) {
+            if (i > 1) packSummary += ", ";
+            packSummary += (*g_availablePacks)[i].label;
+            packSummary += "=";
+            packSummary += std::to_string((*g_availablePacks)[i].sceneCount);
+        }
+        const std::string line = "[OStimGTA] Packs (" +
+                                 std::to_string(g_availablePacks->size() - 1) + "): " + packSummary;
+        logLine(line.c_str());
+    }
+
+    if (g_engineReady && graphOk) {
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgLoadedFmt),
+                      g_graph.playableSceneCount(),
+                      OStimConfig::vkToShortLabel(g_cfg.keyMenuStart).c_str());
+        showNotification(msg);
+    } else if (!g_engineReady) {
+        showNotification(i18n::tr(i18n::Str::MsgEngineRequired));
+    } else {
+        showNotification(i18n::tr(i18n::Str::MsgAssetsNotFound));
+    }
+
+    publishUiViewState();
+
+    double    lastTickSec    = skel::math::qpcSeconds();
+    ULONGLONG lastNpcScanMs  = 0;
+    ULONGLONG lastUiPushMs   = 0;
+    ULONGLONG lastDiagLogMs  = 0;
+
+    while (!g_stopping.load(std::memory_order_relaxed)) {
+        WAIT(0);
+
+        const double    nowSec = skel::math::qpcSeconds();
+        const float     dtSec  = std::clamp(static_cast<float>(nowSec - lastTickSec), 0.0005f, 0.10f);
+        lastTickSec = nowSec;
+        const ULONGLONG nowMs  = GetTickCount64();
+
+        // ---- 0. On-demand GTA VI language refresh when menu opens (zero background polling) ----
+        if (g_needLangRefresh.exchange(false, std::memory_order_acq_rel)) {
+            refreshDetectedLanguageFromGame();
+        }
+
+        // ---- 1. Check hold >= 1.0s on keyMenuStart (';') for instant 1P Solo ----
+        const ULONGLONG downTick = g_menuKeyDownTick.load(std::memory_order_relaxed);
+        if (downTick != 0 && !g_menuKeyHoldFired.load(std::memory_order_relaxed)) {
+            if (!g_thread.isActive() && !g_ui.isMenuOpen() && (nowMs - downTick) >= 1000ULL) {
+                g_menuKeyHoldFired.store(true, std::memory_order_relaxed);
+                g_menuKeyDownTick.store(0, std::memory_order_relaxed);
+                start1PSolo(nullptr);
+            }
+        }
+
+        // ---- 2. Process lightweight hotkey signals ----
+        if (g_sigOpenStartMenu.exchange(false, std::memory_order_relaxed)) {
+            refreshDetectedLanguageFromGame();
+            refreshNearestAdultNpc(g_cfg.npcSearchRadius);
+            if (g_scannedFurniture.empty()) {
+                rescanFurniture(false);
+            }
+            g_ui.openPanel(ui::UiPanel::START_MENU);
+            syncKbFilterMode();
+            g_viewDirty = true;
+        }
+
+        if (g_sigToggleAlignMenu.exchange(false, std::memory_order_relaxed)) {
+            if (g_ui.currentPanel() == ui::UiPanel::ALIGN_MENU) {
+                g_ui.closeMenu();
+            } else {
+                refreshDetectedLanguageFromGame();
+                g_ui.openPanel(ui::UiPanel::ALIGN_MENU);
+            }
+            syncKbFilterMode();
+            g_viewDirty = true;
+        }
+
+        if (g_sigToggleSearchMenu.exchange(false, std::memory_order_relaxed)) {
+            if (g_ui.currentPanel() == ui::UiPanel::SEARCH_MENU) {
+                g_ui.closeMenu();
+            } else {
+                refreshDetectedLanguageFromGame();
+                g_ui.openPanel(ui::UiPanel::SEARCH_MENU);
+            }
+            syncKbFilterMode();
+            g_viewDirty = true;
+        }
+
+        if (g_sigToggleFreeCamOrbit.exchange(false, std::memory_order_relaxed)) {
+            if (g_freeCam.isActive()) {
+                g_freeCam.toggleOrbit();
+                setBanner(g_freeCam.isOrbit() ? "FreeCam: Orbit" : "FreeCam: FreeFly", 2000ULL, false);
+            }
+        }
+
+        const int fovSteps = g_sigFreeCamFovStep.exchange(0, std::memory_order_relaxed);
+        if (fovSteps != 0 && g_freeCam.isActive()) {
+            g_freeCam.adjustFov(static_cast<float>(fovSteps) * 5.0f);
+            char fb[48];
+            std::snprintf(fb, sizeof(fb), "FreeCam FOV: %.0f°", g_freeCam.getFov());
+            setBanner(fb, 1400ULL, false);
+        }
+
+        // ---- 3. Drain UI Commands FIRST (prevents overwriting fresh settings) ----
+        processUiCommands();
+
+        // ---- 4. Tick active OStim scene simulation + dynamic skeleton rebind + AFK cam guard ----
+        if (g_thread.isActive()) {
+            g_skelMgr.syncActorSkeletons();
+            if (nat::isCinematicIdleCamRendering() || nat::isCinematicCamRendering()) {
+                nat::triggerCinematicCamExit();
+            }
+            g_thread.tick(dtSec);
+            if (!g_thread.isActive()) {
+                // Scene stopped internally (e.g., an actor died/despawned)
+                stopActiveScene(g_cfg.redressOnEnd);
+            } else if (g_playerHiddenForScene) {
+                const Ped player = nat::playerPedId();
+                if (nat::doesEntityExist(player)) {
+                    nat::setEntityVisible(player, false);
+                    nat::freezeEntityPosition(player, true);
+                    nat::setEntityCollision(player, false, false, false);
+                    nat::setEntityCoords(player, g_thread.anchorPos(), false, false, false, false, -1.0f);
+                }
+            }
+        }
+
+        // ---- 4b. Lightweight CopyJob/FrameSync telemetry (every 5s while scene active) ----
+        if (g_thread.isActive() && (nowMs - lastDiagLogMs) >= 5000ULL) {
+            lastDiagLogMs = nowMs;
+            logf("FrameSync: wf0=%u wf1=%u copyTot=%u out=%u in=%u map=%u(hits=%u) otherSk=%u authQ=%u/%u pF=%d jF=%u",
+                 skel::g_frameSync[0].workFrameNext.load(std::memory_order_relaxed),
+                 skel::g_frameSync[1].workFrameNext.load(std::memory_order_relaxed),
+                 skel::g_copyJobTotal.load(std::memory_order_relaxed),
+                 skel::g_copyJobSynced.load(std::memory_order_relaxed),
+                 skel::g_copyJobSkippedIn.load(std::memory_order_relaxed),
+                 skel::g_copyJobMapped.load(std::memory_order_relaxed),
+                 skel::g_copyJobMappedHits.load(std::memory_order_relaxed),
+                 skel::g_otherSkelSameFrame.load(std::memory_order_relaxed),
+                 skel::g_frameAuthoredLast.load(std::memory_order_relaxed),
+                 skel::g_frameMappedLast.load(std::memory_order_relaxed),
+                 skel::g_poseFaults.load(std::memory_order_relaxed),
+                 skel::g_jobFaults.load(std::memory_order_relaxed));
+            const bool hasTmpl = (hair::g_diag.tmplCaptured.load(std::memory_order_acquire) == 2);
+            logf("HairFloor: calls=%u match=%u add=%u res=%d sp=%d cnt=%d faults=%u tmpl=(%.2f,%.2f,%.2f)",
+                 hair::g_diag.calls.load(std::memory_order_relaxed),
+                 hair::g_diag.matched.load(std::memory_order_relaxed),
+                 hair::g_diag.added.load(std::memory_order_relaxed),
+                 hair::g_diag.lastResult.load(std::memory_order_relaxed),
+                 hair::g_diag.lastSpaceMode.load(std::memory_order_relaxed),
+                 hair::g_diag.lastCount.load(std::memory_order_relaxed),
+                 hair::g_diag.faults.load(std::memory_order_relaxed),
+                 hasTmpl ? hair::g_diag.firstTmplPos[0] : 0.0f,
+                 hasTmpl ? hair::g_diag.firstTmplPos[1] : 0.0f,
+                 hasTmpl ? hair::g_diag.firstTmplPos[2] : 0.0f);
+            int expReady = 2;
+            if (skel::g_authDiag.ready.compare_exchange_strong(expReady, 3, std::memory_order_acq_rel)) {
+                std::string unauthStr;
+                for (int u = 0; u < skel::g_authDiag.unauthCount; ++u) {
+                    char ub[32];
+                    std::snprintf(ub, sizeof(ub), "b%d(s%u) ",
+                                  skel::g_authDiag.unauthBoneIdx[u],
+                                  static_cast<unsigned>(skel::g_authDiag.unauthSlot[u]));
+                    unauthStr += ub;
+                }
+                std::string evStr;
+                const int ec = std::min(skel::g_authDiag.evCount.load(std::memory_order_relaxed), 16);
+                for (int e = 0; e < ec; ++e) {
+                    char eb[24];
+                    std::snprintf(eb, sizeof(eb), "%c:%u ", skel::g_authDiag.evKind[e], skel::g_authDiag.evLim[e]);
+                    evStr += eb;
+                }
+                logf("FrameAuth[1]: root(T=%d,Q=%d) spRoot(T=%d,Q=%d) pelv(T=%d,Q=%d) sp0=%d sp1=%d sp6=%d head=%d unauth=[%s] ev=[%s]",
+                     skel::g_authDiag.rootTAuth, skel::g_authDiag.rootQAuth,
+                     skel::g_authDiag.spRootTAuth, skel::g_authDiag.spRootQAuth,
+                     skel::g_authDiag.pelvTAuth, skel::g_authDiag.pelvQAuth,
+                     skel::g_authDiag.sp0QAuth, skel::g_authDiag.sp1QAuth,
+                     skel::g_authDiag.sp6QAuth, skel::g_authDiag.headQAuth,
+                     unauthStr.c_str(), evStr.c_str());
+            }
+            int expM1584 = 2;
+            if (skel::g_authDiag.m1584Captured.compare_exchange_strong(expM1584, 3, std::memory_order_acq_rel)) {
+                logf("M1584[1]: v4=%u sc=%u fWf=%d tWf=%d p0=(%u->%u) p1=(%u->%u) p2=(%u->%u)",
+                     static_cast<unsigned>(skel::g_authDiag.m1584.v4Groups),
+                     static_cast<unsigned>(skel::g_authDiag.m1584.scGroups),
+                     skel::g_authDiag.m1584FromWf,
+                     skel::g_authDiag.m1584ToWf,
+                     static_cast<unsigned>(skel::g_authDiag.m1584.pSrc[0]),
+                     static_cast<unsigned>(skel::g_authDiag.m1584.pDst[0]),
+                     static_cast<unsigned>(skel::g_authDiag.m1584.pSrc[1]),
+                     static_cast<unsigned>(skel::g_authDiag.m1584.pDst[1]),
+                     static_cast<unsigned>(skel::g_authDiag.m1584.pSrc[2]),
+                     static_cast<unsigned>(skel::g_authDiag.m1584.pDst[2]));
+            }
+        }
+
+        // ---- 5. Tick FreeCam / Normal-Mode Scene Zoom Camera ----
+        const Vector3 camCenter = g_thread.isActive()
+                                      ? g_thread.anchorPos()
+                                      : nat::getEntityCoords(nat::playerPedId());
+        const ui::UiPanel curPanel = g_ui.currentPanel();
+        const bool menuOpen        = (curPanel != ui::UiPanel::NONE && curPanel != ui::UiPanel::HUD_ONLY);
+        const bool typingOrRebind  = g_ui.isTextInputActive() || (g_ui.rebindCaptureIndex() >= 0);
+        const int  wheelDelta      = hooks::kb_filter::consumeWheelDelta();
+        if (g_freeCam.isActive()) {
+            if (g_sceneZoomCam.isActive()) {
+                g_sceneZoomCam.disable();
+            }
+            if (wheelDelta != 0) {
+                g_freeCam.onWheelDelta(wheelDelta);
+            }
+            const bool allowQE = !menuOpen || (curPanel != ui::UiPanel::SEARCH_MENU &&
+                                               curPanel != ui::UiPanel::SETTINGS_MENU &&
+                                               curPanel != ui::UiPanel::APPEARANCE_MENU &&
+                                               curPanel != ui::UiPanel::ACTORS_MENU);
+            g_freeCam.tick(dtSec, camCenter, /*allowLookInput=*/true,
+                           /*allowMoveInput=*/!typingOrRebind,
+                           /*allowArrowLook=*/!menuOpen, allowQE);
+        } else {
+            if (!g_sceneZoomCam.isActive()) {
+                g_freeCam.learnRotationUnits();
+            }
+            if (g_thread.isActive()) {
+                if (wheelDelta != 0) {
+                    g_freeCam.ensureRotationUnits();
+                    g_sceneZoomCam.onWheelDelta(wheelDelta, camCenter, g_freeCam.rotIsDegrees());
+                }
+                if (g_sceneZoomCam.isActive()) {
+                    g_sceneZoomCam.tick(dtSec, camCenter, g_freeCam.rotIsDegrees(), /*allowLookInput=*/true);
+                }
+            } else if (g_sceneZoomCam.isActive()) {
+                g_sceneZoomCam.disable();
+            }
+        }
+        g_freeCamActive.store(g_freeCam.isActive(), std::memory_order_relaxed);
+
+        // ---- 5b. Update 3D -> 2D head pointer over currently highlighted actor ----
+        if (g_thread.isActive()) {
+            updateHeadMarker();
+        } else {
+            g_ui.setHeadMarker({});
+        }
+
+        // ---- 6. Keep keyboard filter mode synchronized ----
+        syncKbFilterMode();
+
+        // ---- 7. Maintain MetaPed donor pins if anatomy assets were streamed ----
+        tickDonorPins();
+
+        // ---- 8. Refresh nearby NPC distance & count while START_MENU is open ----
+        if (!g_thread.isActive() && g_ui.currentPanel() == ui::UiPanel::START_MENU &&
+            (nowMs - lastNpcScanMs) >= 500ULL) {
+            refreshNearestAdultNpc(g_cfg.npcSearchRadius);
+            lastNpcScanMs = nowMs;
+            g_viewDirty   = true;
+        }
+
+        // ---- 9. Publish thread-safe UiViewState to uiScriptMain (20 Hz active / 4 Hz idle) ----
+        const ULONGLONG uiInterval = (g_thread.isActive() || g_ui.isMenuOpen()) ? 50ULL : 250ULL;
+        if (g_viewDirty || (nowMs - lastUiPushMs) >= uiInterval) {
+            publishUiViewState();
+            lastUiPushMs = nowMs;
+            g_viewDirty  = false;
+        }
+    }
+
+    // Graceful fiber-side cleanup if loop exits before DLL_PROCESS_DETACH
+    stopActiveScene(g_cfg.redressOnEnd);
+    if (g_scriptedSceneCamMode) {
+        nat::setScriptedSceneMode(false);
+        g_scriptedSceneCamMode = false;
+    }
+    g_audio.stopAll();
+    g_audio.shutdown(false);
+}
+
+// ============================================================================
+//  Fiber 2: 2D Overlay Rendering ONLY (uiScriptMain — ZERO game native calls!)
+// ============================================================================
+static void uiScriptMain() {
+    bool active = true;
+    while (!g_stopping.load(std::memory_order_relaxed)) {
+        WAIT(active ? 0 : 25);
+        if (g_stopping.load(std::memory_order_relaxed)) break;
+        pollNavAutoRepeat();  // own accelerated menu scroll while a key is held
+        active = g_ui.renderFrame() || g_sceneActive.load(std::memory_order_relaxed);
+    }
+}
+
+}  // namespace
+
+// ============================================================================
+//  DLL Entry Point (Reload-Safe for ViceHook Insert Reload!)
+// ============================================================================
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hModule);
+        g_module = hModule;
+        g_stopping.store(false, std::memory_order_relaxed);
+        scriptRegister(hModule, scriptMain);
+        scriptRegister(hModule, uiScriptMain);
+        keyboardHandlerRegister(onKey);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        const bool processTerminating = (lpReserved != nullptr);
+        g_stopping.store(true, std::memory_order_release);
+
+        // Atomically detach persistent trampoline callbacks & wait for inFlight == 0
+        SetEnvironmentVariableA("__OSTIMGTA_MENU_OPEN", "0");
+        SetEnvironmentVariableA("__OSTIMGTA_SCENE_ACTIVE", "0");
+        ostim::skel::shutdown(processTerminating);
+        ostim::hooks::kb_filter::uninstall(!processTerminating);
+
+        // Do NOT call g_audio.shutdown() or touch XAudio2/COM under Loader Lock:
+        // PersistentXAudioCtx & activePcm live in process heap across ViceHook reloads.
+        // Also do NOT unpatch the intimate gate (0x03E49960) without suspending threads.
+        ostim::shutdownUndresser(processTerminating);
+
+        if (!processTerminating) {
+            keyboardHandlerUnregister(onKey);
+            scriptUnregister(hModule);
+        }
+    }
+    return TRUE;
+}

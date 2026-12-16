@@ -1,0 +1,1723 @@
+#!/usr/bin/env python3
+"""
+OStimGTA Standalone GUI Installer & Pack Manager (tkinter, dark OStim theme).
+
+Features:
+  - Bilingual RU / EN UI (auto-detected from Windows locale + instant toggle).
+  - Auto-detects VODKA / Larp / VIctory mods folder, ViceHook.dll, and OStimGTA.asi.
+  - 1-Click GitHub download + local .zip/.7z import for all 10 OStim animation packs
+    (+ automatic assorted_patches overlay for OARE and OSex).
+  - Persistent download & extract cache in %LOCALAPPDATA%\\OStimGTA_Installer\\cache\\
+    plus incremental .oanim manifest cache reuse in convert_ostim.py.
+  - Thread-safe live progress bar (MB/s download speed, extraction, clip conversion),
+    safe cancellation, and collapsible log panel.
+  - PyInstaller --onefile ready (multiprocessing.freeze_support()).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import glob
+import json
+import locale
+import multiprocessing
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+import zipfile
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Set, Tuple
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+try:
+    import requests  # type: ignore
+except ImportError:
+    requests = None
+
+# Ensure sibling tools/ modules can be imported in both dev and frozen modes
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+try:
+    import convert_ostim  # noqa: E402
+except ImportError:
+    from tools import convert_ostim  # type: ignore  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Constants, Palette & Verified Pack Catalog (all URLs live-verified HTTP 200)
+# ---------------------------------------------------------------------------
+
+APP_TITLE = "OStimGTA Installer"
+APP_VERSION = "1.0.0"
+VICEHOOK_RELEASES_URL = "https://github.com/0x000NULL/vicehook/releases"
+USER_AGENT = f"OStimGTA-Installer/{APP_VERSION}"
+
+# OStim Dark Palette
+BG_MAIN = "#13151C"
+BG_CARD = "#1C1F2B"
+BG_CARD_ALT = "#232738"
+BG_INPUT = "#0E1016"
+BORDER = "#2C3144"
+ACCENT = "#E93F8F"
+ACCENT_HOVER = "#FF58A6"
+ACCENT_DISABLED = "#582841"
+TEXT_PRIMARY = "#E6E8F0"
+TEXT_SECONDARY = "#949BA8"
+COLOR_GREEN = "#3AD186"
+COLOR_AMBER = "#F5B749"
+COLOR_RED = "#F05D6C"
+COLOR_CYAN = "#4FC3F7"
+COLOR_PURPLE = "#B58BFF"
+
+
+@dataclass(frozen=True)
+class DownloadItem:
+    key: str                               # unique cache filename stem
+    url: str                               # verified direct HTTP 200 URL (pinned fallback)
+    github_release_repo: Optional[str] = None
+    asset_substring: Optional[str] = None  # match release asset filename (case-insensitive)
+    extract_subdir: str = ""               # relative subdir under pack_dir (empty = pack_dir root)
+
+
+@dataclass(frozen=True)
+class PackInfo:
+    pack_id: str                           # canonical convert_ostim pack name
+    display_en: str
+    display_ru: str
+    scenes: int
+    approx_mb: int
+    cache_folder: str                      # folder name under cache/packs/ (or special "__base__")
+    page_url: str
+    downloads: Tuple[DownloadItem, ...]
+    required: bool = False
+    needs_assorted_patches: bool = False
+    manual_only: bool = False
+
+
+ASSORTED_PATCHES_ITEM = DownloadItem(
+    key="assorted_patches",
+    url="https://github.com/tetherball88/assorted-packs-patches/archive/refs/heads/master.zip",
+)
+
+PACK_CATALOG: List[PackInfo] = [
+    PackInfo(
+        pack_id="OStim",
+        display_en="OStimNG Base (Required)",
+        display_ru="OStimNG База (обязательно)",
+        scenes=374,
+        approx_mb=85,
+        cache_folder="__base__",
+        page_url="https://github.com/VersuchDrei/OStimNG",
+        downloads=(
+            DownloadItem(
+                key="ostimng_main",
+                url="https://github.com/VersuchDrei/OStimNG/archive/refs/heads/main.zip",
+            ),
+        ),
+        required=True,
+    ),
+    PackInfo(
+        pack_id="OARE",
+        display_en="OARE (Open Animations Romance & Erotica)",
+        display_ru="OARE (Романтика и эротика)",
+        scenes=289,
+        approx_mb=122,
+        cache_folder="oare",
+        page_url="https://github.com/acepleiades/OARE-for-OStim-SA",
+        downloads=(
+            DownloadItem(
+                key="oare_main",
+                url="https://github.com/acepleiades/OARE-for-OStim-SA/archive/refs/heads/main.zip",
+            ),
+        ),
+        needs_assorted_patches=True,
+    ),
+    PackInfo(
+        pack_id="Lovemaking",
+        display_en="Lovemaking Compendium",
+        display_ru="Lovemaking Compendium",
+        scenes=353,
+        approx_mb=48,
+        cache_folder="lovemaking",
+        page_url="https://github.com/MoonTheAtticLover/Lovemaking-Compendium-for-OStim-Standalone",
+        downloads=(
+            DownloadItem(
+                key="lovemaking_main",
+                url="https://github.com/MoonTheAtticLover/Lovemaking-Compendium-for-OStim-Standalone/archive/refs/heads/main.zip",
+            ),
+        ),
+    ),
+    PackInfo(
+        pack_id="Billyy",
+        display_en="Billyy's Animations (Adapted)",
+        display_ru="Billyy's Animations (Adapted)",
+        scenes=2027,
+        approx_mb=185,
+        cache_folder="billyys",
+        page_url="https://github.com/tetherball88/billyys-port-to-ostim-sa/releases",
+        downloads=(
+            DownloadItem(
+                key="billyys_release",
+                url="https://github.com/tetherball88/billyys-port-to-ostim-sa/releases/download/v4.3.0/Billyys_Animations_OStim_v4.3.0.zip",
+                github_release_repo="tetherball88/billyys-port-to-ostim-sa",
+                asset_substring=".zip",
+            ),
+        ),
+    ),
+    PackInfo(
+        pack_id="Anub",
+        display_en="Anub's Animations (Adapted)",
+        display_ru="Anub's Animations (Adapted)",
+        scenes=1114,
+        approx_mb=167,
+        cache_folder="anubs",
+        page_url="https://github.com/tetherball88/anubs-port-to-ostim-sa/releases",
+        downloads=(
+            DownloadItem(
+                key="anubs_release",
+                url="https://github.com/tetherball88/anubs-port-to-ostim-sa/releases/download/v3.2.0/Anubs_Animations_OStim_v3.2.0.zip",
+                github_release_repo="tetherball88/anubs-port-to-ostim-sa",
+                asset_substring=".zip",
+            ),
+        ),
+    ),
+    PackInfo(
+        pack_id="Leito",
+        display_en="Leito's Animations (Adapted)",
+        display_ru="Leito's Animations (Adapted)",
+        scenes=405,
+        approx_mb=24,
+        cache_folder="leitos",
+        page_url="https://github.com/tetherball88/leitos-port-to-ostim-sa/releases",
+        downloads=(
+            DownloadItem(
+                key="leitos_release",
+                url="https://github.com/tetherball88/leitos-port-to-ostim-sa/releases/download/v3.2.1/Leitos_Animations_OStim_v3.2.1.zip",
+                github_release_repo="tetherball88/leitos-port-to-ostim-sa",
+                asset_substring=".zip",
+            ),
+        ),
+    ),
+    PackInfo(
+        pack_id="Nibbles",
+        display_en="Nibbles' Animations (Adapted)",
+        display_ru="Nibbles' Animations (Adapted)",
+        scenes=348,
+        approx_mb=49,
+        cache_folder="nibbles",
+        page_url="https://github.com/tetherball88/nibbles-port-to-ostim-sa/releases",
+        downloads=(
+            DownloadItem(
+                key="nibbles_release",
+                url="https://github.com/tetherball88/nibbles-port-to-ostim-sa/releases/download/v3.2.0/Nibbles_Animations_OStim_v3.2.0.zip",
+                github_release_repo="tetherball88/nibbles-port-to-ostim-sa",
+                asset_substring=".zip",
+            ),
+        ),
+    ),
+    PackInfo(
+        pack_id="NCK30",
+        display_en="NCK30's Animations (Adapted)",
+        display_ru="NCK30's Animations (Adapted)",
+        scenes=172,
+        approx_mb=54,
+        cache_folder="nck30",
+        page_url="https://github.com/tetherball88/NCK30-s-Animations-for-Ostim-Standalone/releases",
+        downloads=(
+            DownloadItem(
+                key="nck30_fomod",
+                url="https://github.com/tetherball88/NCK30-s-Animations-for-Ostim-Standalone/releases/download/new/NCK30-fomod.zip",
+                github_release_repo="tetherball88/NCK30-s-Animations-for-Ostim-Standalone",
+                asset_substring="fomod",
+            ),
+        ),
+    ),
+    PackInfo(
+        pack_id="OSex",
+        display_en="OSex Port (Vanilla + Attire + DualWield)",
+        display_ru="OSex Port (Vanilla + Attire + DualWield)",
+        scenes=382,
+        approx_mb=51,
+        cache_folder="osex_port",
+        page_url="https://github.com/tetherball88/OStim-OSA-animations-port",
+        downloads=(
+            DownloadItem(
+                key="osex_port_osa",
+                url="https://github.com/tetherball88/OStim-OSA-animations-port/archive/refs/heads/master.zip",
+            ),
+            DownloadItem(
+                key="osex_port_se",
+                url="https://github.com/legendofceo/skyrim_osex_se/archive/refs/heads/master.zip",
+            ),
+            DownloadItem(
+                key="osex_port_dualwield",
+                url="https://github.com/legendofceo/skyrim_osex_se_plugin_dualwield/archive/refs/heads/master.zip",
+            ),
+        ),
+        needs_assorted_patches=True,
+    ),
+    PackInfo(
+        pack_id="Community",
+        display_en="OStim Community Resource",
+        display_ru="OStim Community Resource",
+        scenes=40,
+        approx_mb=323,
+        cache_folder="community_resource",
+        page_url="https://github.com/acepleiades/OStim-Community-Resource",
+        downloads=(
+            DownloadItem(
+                key="community_resource_main",
+                url="https://github.com/acepleiades/OStim-Community-Resource/archive/refs/heads/main.zip",
+            ),
+        ),
+    ),
+]
+
+PACK_BY_ID: Dict[str, PackInfo] = {p.pack_id: p for p in PACK_CATALOG}
+
+
+# ---------------------------------------------------------------------------
+# Bilingual Strings (RU / EN)
+# ---------------------------------------------------------------------------
+
+STRINGS: Dict[str, Dict[str, str]] = {
+    "ru": {
+        "subtitle": "Установщик и менеджер паков анимаций для GTA (VODKA / Larp / VIctory)",
+        "lang_btn": "EN",
+        "sec_mods": "1. Папка модов (VODKA / Larp / VIctory)",
+        "browse": "Обзор…",
+        "open_folder": "Открыть папку",
+        "vh_found": "ViceHook.dll найден",
+        "vh_missing": "ViceHook.dll не найден",
+        "vh_download": "Скачать ViceHook ↗",
+        "asi_install_cb": "Установить / обновить OStimGTA.asi в папку модов",
+        "asi_found_in_mods": "OStimGTA.asi уже в папке модов",
+        "asi_not_bundled": "OStimGTA.asi не найден рядом с лончером (скопируйте вручную в mods\\)",
+        "asi_bundled_ok": "OStimGTA.asi найден рядом с лончером",
+        "sec_packs": "2. Паки анимаций",
+        "preset_base": "База (1 клик, ~10 сек)",
+        "preset_rec": "Рекомендуемый",
+        "preset_all": "Выбрать все GitHub-паки",
+        "col_pack": "Пак",
+        "col_scenes": "Сцены",
+        "col_size": "Размер",
+        "col_source": "Источник",
+        "col_status": "Статус",
+        "badge_gh": "GitHub 1-Click",
+        "badge_local": "Локальный ZIP",
+        "badge_manual": "Nexus / ZIP",
+        "status_installed": "Установлен",
+        "status_not_installed": "Не установлен",
+        "btn_pick_zip": ".zip/.7z",
+        "btn_page": "↗",
+        "tip_pick_zip": "Указать локальный архив .zip / .7z",
+        "tip_page": "Открыть страницу мода",
+        "summary_fmt": "Выбрано паков: {n}  •  ~{scenes:,} сцен  •  ~{mb} МБ скачивания",
+        "sec_install": "3. Установка и прогресс",
+        "btn_install": "Установить / Обновить выбранное",
+        "btn_cancel": "Отмена",
+        "btn_clear_cache": "Очистить кэш ({size})",
+        "status_ready": "Готово к установке. Выберите паки и нажмите «Установить».",
+        "status_cancelling": "Отмена операции…",
+        "status_cancelled": "Установка отменена.",
+        "status_done": "Готово! Установлено сцен: {scenes:,} за {sec:.1f} сек.",
+        "status_error": "Ошибка: {err}",
+        "log_show": "Показать лог ▾",
+        "log_hide": "Скрыть лог ▴",
+        "confirm_clear_title": "Очистить кэш?",
+        "confirm_clear_body": "Удалить все скачанные и распакованные исходники паков из:\n{path}\n\nУже установленные моды в папке mods\\ затронуты не будут.",
+        "cache_cleared": "Кэш скачиваний очищен.",
+        "err_no_mods_dir": "Укажите корректную папку модов.",
+        "dl_status": "Скачивание {name}: {done:.1f} / {tot} ({speed:.1f} МБ/с)",
+        "dl_status_unk": "Скачивание {name}: {done:.1f} МБ ({speed:.1f} МБ/с)",
+        "extract_status": "Распаковка {name}: {cur} / {tot}",
+        "convert_status": "Конвертация: {msg}",
+        "select_archive_title": "Выберите архив .zip или .7z для пака {pack}",
+        "select_mods_title": "Выберите папку mods (VODKA / Larp / VIctory)",
+        "done_dialog_title": "Установка завершена",
+        "done_dialog_body": "OStimGTA успешно установлен!\n\nПапка: {out}\nСцен: {scenes:,}\nВремя: {sec:.1f} сек.",
+    },
+    "en": {
+        "subtitle": "Animation Pack Installer & Manager for GTA (VODKA / Larp / VIctory)",
+        "lang_btn": "RU",
+        "sec_mods": "1. Mods Folder (VODKA / Larp / VIctory)",
+        "browse": "Browse…",
+        "open_folder": "Open Folder",
+        "vh_found": "ViceHook.dll found",
+        "vh_missing": "ViceHook.dll not found",
+        "vh_download": "Download ViceHook ↗",
+        "asi_install_cb": "Install / update OStimGTA.asi into mods folder",
+        "asi_found_in_mods": "OStimGTA.asi is already in mods folder",
+        "asi_not_bundled": "OStimGTA.asi not found next to launcher (copy manually to mods\\)",
+        "asi_bundled_ok": "OStimGTA.asi found next to launcher",
+        "sec_packs": "2. Animation Packs",
+        "preset_base": "Base (1-Click, ~10s)",
+        "preset_rec": "Recommended",
+        "preset_all": "Select All GitHub Packs",
+        "col_pack": "Pack",
+        "col_scenes": "Scenes",
+        "col_size": "Size",
+        "col_source": "Source",
+        "col_status": "Status",
+        "badge_gh": "GitHub 1-Click",
+        "badge_local": "Local ZIP",
+        "badge_manual": "Nexus / ZIP",
+        "status_installed": "Installed",
+        "status_not_installed": "Not installed",
+        "btn_pick_zip": ".zip/.7z",
+        "btn_page": "↗",
+        "tip_pick_zip": "Pick a local .zip / .7z archive",
+        "tip_page": "Open mod page in browser",
+        "summary_fmt": "Selected packs: {n}  •  ~{scenes:,} scenes  •  ~{mb} MB download",
+        "sec_install": "3. Install & Progress",
+        "btn_install": "Install / Update Selected",
+        "btn_cancel": "Cancel",
+        "btn_clear_cache": "Clear Cache ({size})",
+        "status_ready": "Ready. Select packs and click Install / Update.",
+        "status_cancelling": "Cancelling…",
+        "status_cancelled": "Installation cancelled.",
+        "status_done": "Done! Installed {scenes:,} scenes in {sec:.1f}s.",
+        "status_error": "Error: {err}",
+        "log_show": "Show Log ▾",
+        "log_hide": "Hide Log ▴",
+        "confirm_clear_title": "Clear Download Cache?",
+        "confirm_clear_body": "Delete all cached downloads and extracted source archives from:\n{path}\n\nInstalled files in your mods\\ folder will NOT be touched.",
+        "cache_cleared": "Download cache cleared.",
+        "err_no_mods_dir": "Please specify a valid mods folder.",
+        "dl_status": "Downloading {name}: {done:.1f} / {tot} ({speed:.1f} MB/s)",
+        "dl_status_unk": "Downloading {name}: {done:.1f} MB ({speed:.1f} MB/s)",
+        "extract_status": "Extracting {name}: {cur} / {tot}",
+        "convert_status": "Converting: {msg}",
+        "select_archive_title": "Select .zip or .7z archive for {pack}",
+        "select_mods_title": "Select mods folder (VODKA / Larp / VIctory)",
+        "done_dialog_title": "Installation Complete",
+        "done_dialog_body": "OStimGTA installed successfully!\n\nFolder: {out}\nScenes: {scenes:,}\nTime: {sec:.1f}s",
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# System / Path / Cache / Archive Utilities
+# ---------------------------------------------------------------------------
+
+def detect_default_language() -> str:
+    """Auto-detect Russian vs English from Windows UI language / Python locale."""
+    if sys.platform == "win32":
+        try:
+            lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            # Primary language ID 0x19 = LANG_RUSSIAN
+            if (lang_id & 0x3FF) == 0x19:
+                return "ru"
+        except Exception:
+            pass
+    try:
+        loc = (locale.getlocale()[0] or "").lower()
+        if loc.startswith("ru"):
+            return "ru"
+    except Exception:
+        pass
+    return "en"
+
+
+def enable_windows_dpi_awareness() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def apply_dark_titlebar(root: tk.Tk) -> None:
+    """Enable Windows 10/11 dark window titlebar (best-effort)."""
+    if sys.platform != "win32":
+        return
+    try:
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        val = ctypes.c_int(1)
+        # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win11 / Win10 20H1+)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+    except Exception:
+        pass
+
+
+def get_app_dir() -> str:
+    """Directory containing the running .exe (frozen) or project root (dev)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def get_cache_root() -> str:
+    local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(local_app, "OStimGTA_Installer", "cache")
+
+
+def detect_default_mods_dir() -> str:
+    """Auto-detect VODKA / Larp / VIctory mods folder."""
+    larp_env = os.environ.get("LARP_MODS_DIR", "").strip()
+    if larp_env and os.path.isdir(larp_env):
+        return os.path.abspath(larp_env)
+
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    vodka_mods = os.path.join(local_app, "VODKA", "mods") if local_app else ""
+    if vodka_mods and os.path.isdir(vodka_mods):
+        return os.path.abspath(vodka_mods)
+
+    app_dir = get_app_dir()
+    for base in (app_dir, os.path.dirname(app_dir)):
+        cand = os.path.join(base, "mods")
+        if os.path.isdir(cand):
+            return os.path.abspath(cand)
+
+    return os.path.abspath(vodka_mods) if vodka_mods else os.path.join(app_dir, "mods")
+
+
+def find_app_icon() -> Optional[str]:
+    """Locate ostim_icon.ico in PyInstaller _MEIPASS bundle or next to launcher."""
+    candidates: List[str] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "ostim_icon.ico"))
+    candidates.append(os.path.join(get_app_dir(), "ostim_icon.ico"))
+    candidates.append(os.path.join(SCRIPT_DIR, "ostim_icon.ico"))
+    for c in candidates:
+        if os.path.isfile(c):
+            return os.path.abspath(c)
+    return None
+
+
+def find_bundled_asi() -> Optional[str]:
+    """Locate OStimGTA.asi next to the launcher .exe (or in repo dist/build)."""
+    app_dir = get_app_dir()
+    candidates = [
+        os.path.join(app_dir, "OStimGTA.asi"),
+        os.path.join(os.path.dirname(app_dir), "dist", "OStimGTA.asi"),
+        os.path.join(os.path.dirname(app_dir), "build", "Release", "OStimGTA.asi"),
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return os.path.abspath(c)
+    return None
+
+
+def compute_dir_size(path: str) -> int:
+    total = 0
+    if not os.path.isdir(path):
+        return 0
+    for root_d, _, files in os.walk(path):
+        for fn in files:
+            try:
+                total += os.path.getsize(os.path.join(root_d, fn))
+            except OSError:
+                pass
+    return total
+
+
+def format_size(num_bytes: int) -> str:
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.0f} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.0f} MB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
+def is_pack_installed(mods_dir: str, pack_id: str) -> bool:
+    scene_dir = os.path.join(mods_dir, "OStimGTA", "data", "scenes", pack_id)
+    if not os.path.isdir(scene_dir):
+        return False
+    for _, _, files in os.walk(scene_dir):
+        for fn in files:
+            if fn.lower().endswith(".json"):
+                return True
+    return False
+
+
+def resolve_github_release_url(item: DownloadItem, log_cb: Callable[[str], None]) -> str:
+    """Query GitHub latest release API for the newest asset URL; fallback to verified pinned URL."""
+    if not item.github_release_repo:
+        return item.url
+    api_url = f"https://api.github.com/repos/{item.github_release_repo}/releases/latest"
+    try:
+        if requests is not None:
+            r = requests.get(api_url, headers={"User-Agent": USER_AGENT}, timeout=8)
+            if r.status_code == 200:
+                data = r.json()
+                for asset in data.get("assets", []):
+                    name = str(asset.get("name", ""))
+                    if not name.lower().endswith(".zip"):
+                        continue
+                    if item.asset_substring and item.asset_substring.lower() not in name.lower():
+                        continue
+                    dl_url = asset.get("browser_download_url")
+                    if dl_url:
+                        return str(dl_url)
+        else:
+            req = urllib.request.Request(api_url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    for asset in data.get("assets", []):
+                        name = str(asset.get("name", ""))
+                        if not name.lower().endswith(".zip"):
+                            continue
+                        if item.asset_substring and item.asset_substring.lower() not in name.lower():
+                            continue
+                        dl_url = asset.get("browser_download_url")
+                        if dl_url:
+                            return str(dl_url)
+    except Exception as exc:
+        log_cb(f"  [Info] GitHub API lookup skipped ({exc}); using verified release URL.")
+    return item.url
+
+
+def download_file_stream(
+    url: str,
+    dst_path: str,
+    progress_cb: Callable[[int, Optional[int], float], None],
+    cancel_event: threading.Event,
+) -> None:
+    """Download URL to dst_path atomically via .part file with live speed & cancel support."""
+    os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+    part_path = dst_path + ".part"
+    if os.path.exists(part_path):
+        try:
+            os.remove(part_path)
+        except OSError:
+            pass
+
+    t0 = time.perf_counter()
+    downloaded = 0
+    total_size: Optional[int] = None
+    last_cb = 0.0
+
+    try:
+        if requests is not None:
+            with requests.get(
+                url,
+                headers={"User-Agent": USER_AGENT},
+                stream=True,
+                allow_redirects=True,
+                timeout=(15, 60),
+            ) as resp:
+                resp.raise_for_status()
+                cl = resp.headers.get("Content-Length")
+                if cl and cl.isdigit():
+                    total_size = int(cl)
+                with open(part_path, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=131072):
+                        if cancel_event.is_set():
+                            raise convert_ostim.ConversionCancelled("Download cancelled")
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        now = time.perf_counter()
+                        if now - last_cb >= 0.12:
+                            last_cb = now
+                            speed_mbs = (downloaded / (1024 * 1024)) / max(now - t0, 0.01)
+                            progress_cb(downloaded, total_size, speed_mbs)
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                cl = resp.headers.get("Content-Length")
+                if cl and cl.isdigit():
+                    total_size = int(cl)
+                with open(part_path, "wb") as f:
+                    while True:
+                        if cancel_event.is_set():
+                            raise convert_ostim.ConversionCancelled("Download cancelled")
+                        chunk = resp.read(131072)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        now = time.perf_counter()
+                        if now - last_cb >= 0.12:
+                            last_cb = now
+                            speed_mbs = (downloaded / (1024 * 1024)) / max(now - t0, 0.01)
+                            progress_cb(downloaded, total_size, speed_mbs)
+
+        speed_mbs = (downloaded / (1024 * 1024)) / max(time.perf_counter() - t0, 0.01)
+        progress_cb(downloaded, total_size, speed_mbs)
+        os.replace(part_path, dst_path)
+    except Exception:
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        raise
+
+
+def find_7z_executable() -> Optional[str]:
+    found = shutil.which("7z") or shutil.which("7za")
+    if found:
+        return found
+    for cand in (
+        r"C:\Program Files\7-Zip\7z.exe",
+        r"C:\Program Files (x86)\7-Zip\7z.exe",
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def extract_archive(
+    archive_path: str,
+    dest_dir: str,
+    progress_cb: Callable[[int, int], None],
+    cancel_event: threading.Event,
+) -> None:
+    """Extract .zip (stdlib zipfile) or .7z (py7zr -> 7z.exe fallback) safely."""
+    os.makedirs(dest_dir, exist_ok=True)
+    ext = os.path.splitext(archive_path)[1].lower()
+
+    if ext == ".zip":
+        dest_abs = os.path.abspath(dest_dir)
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            infos = zf.infolist()
+            total = max(1, len(infos))
+            last_cb = 0.0
+            for idx, info in enumerate(infos, 1):
+                if cancel_event.is_set():
+                    raise convert_ostim.ConversionCancelled("Extraction cancelled")
+                # Zip-slip protection
+                target_path = os.path.abspath(os.path.join(dest_abs, info.filename))
+                if not target_path.startswith(dest_abs + os.sep) and target_path != dest_abs:
+                    continue
+                zf.extract(info, dest_abs)
+                now = time.perf_counter()
+                if now - last_cb >= 0.12 or idx == total:
+                    last_cb = now
+                    progress_cb(idx, total)
+        return
+
+    if ext == ".7z":
+        try:
+            import py7zr  # type: ignore
+
+            progress_cb(0, 1)
+            with py7zr.SevenZipFile(archive_path, mode="r") as z7:
+                z7.extractall(path=dest_dir)
+            progress_cb(1, 1)
+            return
+        except ImportError:
+            pass
+
+        seven_z = find_7z_executable()
+        if seven_z:
+            progress_cb(0, 1)
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                [seven_z, "x", "-y", f"-o{dest_dir}", archive_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                creationflags=creationflags,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"7z.exe failed (code {res.returncode}): {res.stdout[-400:]}")
+            progress_cb(1, 1)
+            return
+
+        raise RuntimeError(
+            "Cannot extract .7z archive: install 7-Zip (7z.exe) or py7zr, or re-pack as .zip."
+        )
+
+    raise RuntimeError(f"Unsupported archive format: {ext} (expected .zip or .7z)")
+
+
+def find_ostimng_data_dir(base_cache_dir: str) -> Optional[str]:
+    """Locate OStimNG/data containing meshes/actors/character/animations/OStim."""
+    marker = os.path.join("meshes", "actors", "character", "animations", "OStim")
+    candidates = [
+        os.path.join(base_cache_dir, "OStimNG-main", "data"),
+        os.path.join(base_cache_dir, "data"),
+        base_cache_dir,
+    ]
+    if os.path.isdir(base_cache_dir):
+        for entry in sorted(os.listdir(base_cache_dir)):
+            sub = os.path.join(base_cache_dir, entry)
+            if os.path.isdir(sub):
+                candidates.append(os.path.join(sub, "data"))
+                candidates.append(sub)
+    for c in candidates:
+        if os.path.isdir(os.path.join(c, marker)):
+            return c
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Tkinter Tooltip Helper
+# ---------------------------------------------------------------------------
+
+class ToolTip:
+    def __init__(self, widget: tk.Widget, text_fn: Callable[[], str]) -> None:
+        self.widget = widget
+        self.text_fn = text_fn
+        self.tip_win: Optional[tk.Toplevel] = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+
+    def _show(self, _event=None) -> None:
+        txt = self.text_fn()
+        if not txt or self.tip_win is not None:
+            return
+        x = self.widget.winfo_rootx() + 12
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        lbl = tk.Label(
+            tw,
+            text=txt,
+            background=BG_CARD_ALT,
+            foreground=TEXT_PRIMARY,
+            relief="solid",
+            borderwidth=1,
+            padx=8,
+            pady=4,
+            font=("Segoe UI", 9),
+        )
+        lbl.pack()
+        self.tip_win = tw
+
+    def _hide(self, _event=None) -> None:
+        if self.tip_win is not None:
+            self.tip_win.destroy()
+            self.tip_win = None
+
+
+# ---------------------------------------------------------------------------
+# Main GUI Application
+# ---------------------------------------------------------------------------
+
+class OStimLauncherApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.lang = detect_default_language()
+        self.cache_root = get_cache_root()
+        self.bundled_asi = find_bundled_asi()
+
+        self.is_running = False
+        self.cancel_event = threading.Event()
+        self.ui_queue: "queue.Queue[Tuple[str, object]]" = queue.Queue()
+        self.log_visible = False
+
+        # Pack state
+        self.pack_vars: Dict[str, tk.BooleanVar] = {}
+        self.local_archives: Dict[str, str] = {}   # pack_id -> custom .zip/.7z path
+        self.pack_row_widgets: Dict[str, Dict[str, tk.Widget]] = {}
+
+        self.mods_dir_var = tk.StringVar(value=detect_default_mods_dir())
+        self.install_asi_var = tk.BooleanVar(value=bool(self.bundled_asi))
+        self.status_var = tk.StringVar(value="")
+        self.progress_var = tk.DoubleVar(value=0.0)
+
+        self._setup_window()
+        self._setup_styles()
+        self._build_ui()
+        self._apply_preset("recommended")
+        self._refresh_texts()
+        self._refresh_env_indicators()
+        self._refresh_pack_statuses()
+        self._refresh_cache_button()
+
+        self.mods_dir_var.trace_add("write", lambda *_: self._on_mods_dir_changed())
+        self.root.after(80, self._poll_ui_queue)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def tr(self, key: str, **kwargs) -> str:
+        s = STRINGS[self.lang].get(key, key)
+        return s.format(**kwargs) if kwargs else s
+
+    def _setup_window(self) -> None:
+        self.root.title(f"{APP_TITLE} v{APP_VERSION}")
+        self.root.configure(bg=BG_MAIN)
+        self.root.geometry("940x740")
+        self.root.minsize(840, 620)
+        icon_path = find_app_icon()
+        if icon_path:
+            try:
+                self.root.iconbitmap(default=icon_path)
+            except Exception:
+                pass
+        apply_dark_titlebar(self.root)
+
+    def _setup_styles(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+
+        style.configure("Dark.TFrame", background=BG_MAIN)
+        style.configure("Card.TFrame", background=BG_CARD)
+        style.configure(
+            "OStim.Horizontal.TProgressbar",
+            troughcolor=BG_INPUT,
+            background=ACCENT,
+            bordercolor=BORDER,
+            lightcolor=ACCENT,
+            darkcolor=ACCENT,
+            thickness=12,
+        )
+        style.configure(
+            "Dark.Vertical.TScrollbar",
+            background=BG_CARD_ALT,
+            troughcolor=BG_MAIN,
+            bordercolor=BG_MAIN,
+            arrowcolor=TEXT_SECONDARY,
+        )
+
+    def _make_btn(
+        self,
+        parent: tk.Widget,
+        text: str,
+        command: Callable[[], None],
+        accent: bool = False,
+        small: bool = False,
+        fg: Optional[str] = None,
+    ) -> tk.Button:
+        bg = ACCENT if accent else BG_CARD_ALT
+        bg_hover = ACCENT_HOVER if accent else "#30364D"
+        fg_col = "#FFFFFF" if accent else (fg or TEXT_PRIMARY)
+        pad_x = 16 if accent else (8 if small else 12)
+        pad_y = 9 if accent else (3 if small else 5)
+        font = ("Segoe UI Semibold", 10) if accent else ("Segoe UI", 9 if small else 9)
+
+        btn = tk.Button(
+            parent,
+            text=text,
+            command=command,
+            bg=bg,
+            fg=fg_col,
+            activebackground=bg_hover,
+            activeforeground="#FFFFFF",
+            disabledforeground=TEXT_SECONDARY,
+            relief="flat",
+            bd=0,
+            padx=pad_x,
+            pady=pad_y,
+            cursor="hand2",
+            font=font,
+        )
+
+        def on_enter(_e):
+            if btn["state"] != "disabled":
+                btn.configure(bg=bg_hover)
+
+        def on_leave(_e):
+            if btn["state"] != "disabled":
+                btn.configure(bg=bg)
+
+        btn.bind("<Enter>", on_enter, add="+")
+        btn.bind("<Leave>", on_leave, add="+")
+        return btn
+
+    def _build_ui(self) -> None:
+        outer = tk.Frame(self.root, bg=BG_MAIN, padx=18, pady=14)
+        outer.pack(fill="both", expand=True)
+
+        # ---- Header ----
+        hdr = tk.Frame(outer, bg=BG_MAIN)
+        hdr.pack(fill="x", pady=(0, 12))
+
+        title_box = tk.Frame(hdr, bg=BG_MAIN)
+        title_box.pack(side="left", fill="x", expand=True)
+
+        title_row = tk.Frame(title_box, bg=BG_MAIN)
+        title_row.pack(anchor="w")
+        tk.Label(
+            title_row,
+            text="OStim",
+            bg=BG_MAIN,
+            fg=ACCENT,
+            font=("Segoe UI", 18, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            title_row,
+            text="GTA",
+            bg=BG_MAIN,
+            fg=TEXT_PRIMARY,
+            font=("Segoe UI", 18, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            title_row,
+            text=f"  v{APP_VERSION}",
+            bg=BG_MAIN,
+            fg=TEXT_SECONDARY,
+            font=("Segoe UI", 10),
+        ).pack(side="left", pady=(6, 0))
+
+        self.lbl_subtitle = tk.Label(
+            title_box,
+            text="",
+            bg=BG_MAIN,
+            fg=TEXT_SECONDARY,
+            font=("Segoe UI", 9),
+        )
+        self.lbl_subtitle.pack(anchor="w")
+
+        self.btn_lang = self._make_btn(hdr, "EN", self._toggle_lang, small=True)
+        self.btn_lang.pack(side="right", anchor="n", pady=4)
+
+        # ---- Section 1: Mods Folder ----
+        card1 = tk.Frame(outer, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=10)
+        card1.pack(fill="x", pady=(0, 10))
+
+        self.lbl_sec1 = tk.Label(card1, text="", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Segoe UI Semibold", 10))
+        self.lbl_sec1.pack(anchor="w", pady=(0, 6))
+
+        path_row = tk.Frame(card1, bg=BG_CARD)
+        path_row.pack(fill="x")
+
+        self.ent_mods = tk.Entry(
+            path_row,
+            textvariable=self.mods_dir_var,
+            bg=BG_INPUT,
+            fg=TEXT_PRIMARY,
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            highlightbackground=BORDER,
+            highlightcolor=ACCENT,
+            highlightthickness=1,
+            font=("Segoe UI", 10),
+        )
+        self.ent_mods.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+
+        self.btn_browse = self._make_btn(path_row, "", self._browse_mods_dir)
+        self.btn_browse.pack(side="left", padx=(0, 6))
+
+        self.btn_open_mods = self._make_btn(path_row, "", self._open_mods_dir)
+        self.btn_open_mods.pack(side="left")
+
+        # Indicators row (ViceHook + OStimGTA.asi)
+        ind_row = tk.Frame(card1, bg=BG_CARD)
+        ind_row.pack(fill="x", pady=(8, 0))
+
+        self.lbl_vh_dot = tk.Label(ind_row, text="●", bg=BG_CARD, fg=COLOR_AMBER, font=("Segoe UI", 10))
+        self.lbl_vh_dot.pack(side="left")
+        self.lbl_vh_text = tk.Label(ind_row, text="", bg=BG_CARD, fg=TEXT_SECONDARY, font=("Segoe UI", 9))
+        self.lbl_vh_text.pack(side="left", padx=(4, 8))
+
+        self.lbl_vh_link = tk.Label(
+            ind_row,
+            text="",
+            bg=BG_CARD,
+            fg=COLOR_CYAN,
+            cursor="hand2",
+            font=("Segoe UI", 9, "underline"),
+        )
+        self.lbl_vh_link.bind("<Button-1>", lambda _e: webbrowser.open(VICEHOOK_RELEASES_URL))
+        self.lbl_vh_link.pack(side="left", padx=(0, 18))
+
+        # ASI checkbox / status
+        self.chk_asi = tk.Checkbutton(
+            ind_row,
+            text="",
+            variable=self.install_asi_var,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=("Segoe UI", 9),
+        )
+        self.lbl_asi_status = tk.Label(ind_row, text="", bg=BG_CARD, fg=TEXT_SECONDARY, font=("Segoe UI", 9))
+        if self.bundled_asi:
+            self.chk_asi.pack(side="right")
+        else:
+            self.lbl_asi_status.pack(side="right")
+
+        # ---- Section 2: Animation Packs ----
+        card2 = tk.Frame(outer, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=10)
+        card2.pack(fill="both", expand=True, pady=(0, 10))
+
+        sec2_top = tk.Frame(card2, bg=BG_CARD)
+        sec2_top.pack(fill="x", pady=(0, 8))
+
+        self.lbl_sec2 = tk.Label(sec2_top, text="", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Segoe UI Semibold", 10))
+        self.lbl_sec2.pack(side="left")
+
+        preset_box = tk.Frame(sec2_top, bg=BG_CARD)
+        preset_box.pack(side="right")
+        self.btn_preset_base = self._make_btn(preset_box, "", lambda: self._apply_preset("base"), small=True)
+        self.btn_preset_base.pack(side="left", padx=(0, 6))
+        self.btn_preset_rec = self._make_btn(preset_box, "", lambda: self._apply_preset("recommended"), small=True)
+        self.btn_preset_rec.pack(side="left", padx=(0, 6))
+        self.btn_preset_all = self._make_btn(preset_box, "", lambda: self._apply_preset("all"), small=True)
+        self.btn_preset_all.pack(side="left")
+
+        # Scrollable list container
+        list_wrap = tk.Frame(card2, bg=BG_INPUT, highlightbackground=BORDER, highlightthickness=1)
+        list_wrap.pack(fill="both", expand=True)
+
+        self.pack_canvas = tk.Canvas(list_wrap, bg=BG_INPUT, highlightthickness=0, bd=0)
+        self.pack_scroll = ttk.Scrollbar(
+            list_wrap, orient="vertical", command=self.pack_canvas.yview, style="Dark.Vertical.TScrollbar"
+        )
+        self.pack_inner = tk.Frame(self.pack_canvas, bg=BG_INPUT)
+
+        self.pack_inner.bind(
+            "<Configure>",
+            lambda _e: self.pack_canvas.configure(scrollregion=self.pack_canvas.bbox("all")),
+        )
+        self.pack_canvas_win = self.pack_canvas.create_window((0, 0), window=self.pack_inner, anchor="nw")
+        self.pack_canvas.configure(yscrollcommand=self.pack_scroll.set)
+        self.pack_canvas.bind(
+            "<Configure>",
+            lambda e: self.pack_canvas.itemconfigure(self.pack_canvas_win, width=e.width),
+        )
+        self.pack_canvas.pack(side="left", fill="both", expand=True)
+        self.pack_scroll.pack(side="right", fill="y")
+
+        # Mouse wheel scrolling inside pack list
+        def _on_mousewheel(event):
+            self.pack_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        self.pack_canvas.bind("<Enter>", lambda _e: self.root.bind_all("<MouseWheel>", _on_mousewheel))
+        self.pack_canvas.bind("<Leave>", lambda _e: self.root.unbind_all("<MouseWheel>"))
+
+        # Populate pack rows
+        for idx, pk in enumerate(PACK_CATALOG):
+            row_bg = BG_INPUT if idx % 2 == 0 else "#151822"
+            row = tk.Frame(self.pack_inner, bg=row_bg, padx=8, pady=5)
+            row.pack(fill="x")
+
+            var = tk.BooleanVar(value=pk.required)
+            self.pack_vars[pk.pack_id] = var
+
+            cb = tk.Checkbutton(
+                row,
+                variable=var,
+                command=self._update_summary,
+                bg=row_bg,
+                fg=TEXT_PRIMARY,
+                selectcolor=BG_CARD_ALT,
+                activebackground=row_bg,
+                activeforeground=TEXT_PRIMARY,
+                disabledforeground=TEXT_SECONDARY,
+                state="disabled" if pk.required else "normal",
+                cursor="arrow" if pk.required else "hand2",
+            )
+            cb.pack(side="left")
+
+            lbl_name = tk.Label(
+                row,
+                text=pk.display_en,
+                bg=row_bg,
+                fg=TEXT_PRIMARY,
+                font=("Segoe UI Semibold" if pk.required else "Segoe UI", 9),
+                anchor="w",
+                width=36,
+            )
+            lbl_name.pack(side="left", fill="x", expand=True)
+
+            lbl_meta = tk.Label(
+                row,
+                text=f"{pk.scenes:,}  •  ~{pk.approx_mb} MB",
+                bg=row_bg,
+                fg=TEXT_SECONDARY,
+                font=("Segoe UI", 9),
+                width=18,
+                anchor="e",
+            )
+            lbl_meta.pack(side="left", padx=(4, 10))
+
+            lbl_src = tk.Label(
+                row,
+                text="GitHub 1-Click",
+                bg="#162836",
+                fg=COLOR_CYAN,
+                font=("Segoe UI", 8, "bold"),
+                padx=7,
+                pady=2,
+                width=13,
+            )
+            lbl_src.pack(side="left", padx=(0, 8))
+
+            lbl_status = tk.Label(
+                row,
+                text="",
+                bg=row_bg,
+                fg=TEXT_SECONDARY,
+                font=("Segoe UI", 8, "bold"),
+                width=13,
+                anchor="center",
+            )
+            lbl_status.pack(side="left", padx=(0, 8))
+
+            btn_zip = self._make_btn(
+                row, ".zip/.7z", lambda pid=pk.pack_id: self._pick_local_archive(pid), small=True
+            )
+            btn_zip.pack(side="left", padx=(0, 4))
+            ToolTip(btn_zip, lambda: self.tr("tip_pick_zip"))
+
+            btn_page = self._make_btn(
+                row, "↗", lambda url=pk.page_url: webbrowser.open(url), small=True, fg=COLOR_CYAN
+            )
+            btn_page.pack(side="left")
+            ToolTip(btn_page, lambda: self.tr("tip_page"))
+
+            self.pack_row_widgets[pk.pack_id] = {
+                "cb": cb,
+                "name": lbl_name,
+                "meta": lbl_meta,
+                "src": lbl_src,
+                "status": lbl_status,
+                "btn_zip": btn_zip,
+                "btn_page": btn_page,
+            }
+
+        self.lbl_summary = tk.Label(
+            card2, text="", bg=BG_CARD, fg=TEXT_SECONDARY, font=("Segoe UI", 9), anchor="w"
+        )
+        self.lbl_summary.pack(fill="x", pady=(6, 0))
+
+        # ---- Section 3: Install, Progress & Collapsible Log ----
+        card3 = tk.Frame(outer, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=10)
+        card3.pack(fill="x")
+
+        act_row = tk.Frame(card3, bg=BG_CARD)
+        act_row.pack(fill="x")
+
+        self.btn_install = self._make_btn(act_row, "", self._start_install, accent=True)
+        self.btn_install.pack(side="left", padx=(0, 8))
+
+        self.btn_cancel = self._make_btn(act_row, "", self._cancel_install, fg=COLOR_RED)
+        self.btn_cancel.configure(state="disabled")
+        self.btn_cancel.pack(side="left", padx=(0, 8))
+
+        self.btn_toggle_log = self._make_btn(act_row, "", self._toggle_log, small=True)
+        self.btn_toggle_log.pack(side="right")
+
+        self.btn_clear_cache = self._make_btn(act_row, "", self._clear_cache, small=True)
+        self.btn_clear_cache.pack(side="right", padx=(0, 8))
+
+        self.pbar = ttk.Progressbar(
+            card3,
+            variable=self.progress_var,
+            maximum=100.0,
+            mode="determinate",
+            style="OStim.Horizontal.TProgressbar",
+        )
+        self.pbar.pack(fill="x", pady=(10, 4))
+
+        self.lbl_status = tk.Label(
+            card3,
+            textvariable=self.status_var,
+            bg=BG_CARD,
+            fg=TEXT_SECONDARY,
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.lbl_status.pack(fill="x")
+
+        # Collapsible log frame
+        self.log_frame = tk.Frame(card3, bg=BG_INPUT, highlightbackground=BORDER, highlightthickness=1)
+        self.txt_log = tk.Text(
+            self.log_frame,
+            height=9,
+            bg=BG_INPUT,
+            fg="#C9D1D9",
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            font=("Consolas", 8),
+            wrap="word",
+            state="disabled",
+        )
+        log_sb = ttk.Scrollbar(
+            self.log_frame, orient="vertical", command=self.txt_log.yview, style="Dark.Vertical.TScrollbar"
+        )
+        self.txt_log.configure(yscrollcommand=log_sb.set)
+        self.txt_log.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+        log_sb.pack(side="right", fill="y")
+
+    # -----------------------------------------------------------------------
+    # UI State & Localization
+    # -----------------------------------------------------------------------
+
+    def _toggle_lang(self) -> None:
+        self.lang = "en" if self.lang == "ru" else "ru"
+        self._refresh_texts()
+        self._refresh_env_indicators()
+        self._refresh_pack_statuses()
+        self._refresh_cache_button()
+
+    def _refresh_texts(self) -> None:
+        self.lbl_subtitle.configure(text=self.tr("subtitle"))
+        self.btn_lang.configure(text=self.tr("lang_btn"))
+        self.lbl_sec1.configure(text=self.tr("sec_mods"))
+        self.btn_browse.configure(text=self.tr("browse"))
+        self.btn_open_mods.configure(text=self.tr("open_folder"))
+        self.lbl_vh_link.configure(text=self.tr("vh_download"))
+        self.chk_asi.configure(text=self.tr("asi_install_cb"))
+        self.lbl_sec2.configure(text=self.tr("sec_packs"))
+        self.btn_preset_base.configure(text=self.tr("preset_base"))
+        self.btn_preset_rec.configure(text=self.tr("preset_rec"))
+        self.btn_preset_all.configure(text=self.tr("preset_all"))
+        self.btn_install.configure(text=self.tr("btn_install"))
+        self.btn_cancel.configure(text=self.tr("btn_cancel"))
+        self.btn_toggle_log.configure(text=self.tr("log_hide") if self.log_visible else self.tr("log_show"))
+
+        for pk in PACK_CATALOG:
+            w = self.pack_row_widgets[pk.pack_id]
+            w["name"].configure(text=pk.display_ru if self.lang == "ru" else pk.display_en)
+            w["btn_zip"].configure(text=self.tr("btn_pick_zip"))
+            w["btn_page"].configure(text=self.tr("btn_page"))
+
+        if not self.is_running and not self.status_var.get():
+            self.status_var.set(self.tr("status_ready"))
+        self._update_summary()
+
+    def _on_mods_dir_changed(self) -> None:
+        self._refresh_env_indicators()
+        self._refresh_pack_statuses()
+
+    def _refresh_env_indicators(self) -> None:
+        mods_dir = self.mods_dir_var.get().strip()
+        vh_exists = bool(mods_dir) and (
+            os.path.isfile(os.path.join(mods_dir, "ViceHook.dll"))
+            or os.path.isfile(os.path.join(os.path.dirname(mods_dir), "ViceHook.dll"))
+        )
+        if vh_exists:
+            self.lbl_vh_dot.configure(fg=COLOR_GREEN)
+            self.lbl_vh_text.configure(text=self.tr("vh_found"), fg=COLOR_GREEN)
+            self.lbl_vh_link.pack_forget()
+        else:
+            self.lbl_vh_dot.configure(fg=COLOR_AMBER)
+            self.lbl_vh_text.configure(text=self.tr("vh_missing"), fg=COLOR_AMBER)
+            if not self.lbl_vh_link.winfo_ismapped():
+                self.lbl_vh_link.pack(side="left", padx=(0, 18))
+
+        if not self.bundled_asi:
+            asi_in_mods = bool(mods_dir) and os.path.isfile(os.path.join(mods_dir, "OStimGTA.asi"))
+            if asi_in_mods:
+                self.lbl_asi_status.configure(text=self.tr("asi_found_in_mods"), fg=COLOR_GREEN)
+            else:
+                self.lbl_asi_status.configure(text=self.tr("asi_not_bundled"), fg=COLOR_AMBER)
+
+    def _refresh_pack_statuses(self) -> None:
+        mods_dir = self.mods_dir_var.get().strip()
+        for pk in PACK_CATALOG:
+            w = self.pack_row_widgets[pk.pack_id]
+            installed = bool(mods_dir) and is_pack_installed(mods_dir, pk.pack_id)
+            if installed:
+                w["status"].configure(text=self.tr("status_installed"), fg=COLOR_GREEN)
+            else:
+                w["status"].configure(text=self.tr("status_not_installed"), fg=TEXT_SECONDARY)
+
+            if pk.pack_id in self.local_archives:
+                w["src"].configure(text=self.tr("badge_local"), bg="#261B38", fg=COLOR_PURPLE)
+            elif pk.manual_only:
+                w["src"].configure(text=self.tr("badge_manual"), bg="#332614", fg=COLOR_AMBER)
+            else:
+                w["src"].configure(text=self.tr("badge_gh"), bg="#162836", fg=COLOR_CYAN)
+
+    def _refresh_cache_button(self) -> None:
+        sz = compute_dir_size(self.cache_root)
+        self.btn_clear_cache.configure(text=self.tr("btn_clear_cache", size=format_size(sz)))
+
+    def _apply_preset(self, preset: str) -> None:
+        if self.is_running:
+            return
+        if preset == "base":
+            selected = {"OStim"}
+        elif preset == "recommended":
+            selected = {"OStim", "OARE", "Lovemaking"}
+        else:
+            selected = {p.pack_id for p in PACK_CATALOG if not p.manual_only}
+        for pk in PACK_CATALOG:
+            self.pack_vars[pk.pack_id].set(pk.required or pk.pack_id in selected)
+        self._update_summary()
+
+    def _update_summary(self) -> None:
+        sel = [p for p in PACK_CATALOG if self.pack_vars[p.pack_id].get()]
+        total_scenes = sum(p.scenes for p in sel)
+        total_mb = sum(0 if p.pack_id in self.local_archives else p.approx_mb for p in sel)
+        if any(p.needs_assorted_patches for p in sel):
+            total_mb += 7
+        self.lbl_summary.configure(
+            text=self.tr("summary_fmt", n=len(sel), scenes=total_scenes, mb=total_mb)
+        )
+
+    def _browse_mods_dir(self) -> None:
+        cur = self.mods_dir_var.get().strip()
+        initial = cur if os.path.isdir(cur) else os.path.expanduser("~")
+        chosen = filedialog.askdirectory(title=self.tr("select_mods_title"), initialdir=initial)
+        if chosen:
+            self.mods_dir_var.set(os.path.normpath(chosen))
+
+    def _open_mods_dir(self) -> None:
+        p = self.mods_dir_var.get().strip()
+        if not p:
+            return
+        if not os.path.isdir(p):
+            try:
+                os.makedirs(p, exist_ok=True)
+            except OSError as exc:
+                messagebox.showerror(APP_TITLE, str(exc))
+                return
+        if sys.platform == "win32":
+            os.startfile(p)
+        else:
+            webbrowser.open(f"file://{p}")
+
+    def _pick_local_archive(self, pack_id: str) -> None:
+        if self.is_running:
+            return
+        chosen = filedialog.askopenfilename(
+            title=self.tr("select_archive_title", pack=pack_id),
+            filetypes=[("Archives (*.zip, *.7z)", "*.zip *.7z"), ("All files", "*.*")],
+        )
+        if chosen:
+            self.local_archives[pack_id] = os.path.abspath(chosen)
+            self.pack_vars[pack_id].set(True)
+            self._refresh_pack_statuses()
+            self._update_summary()
+            self._append_log(f"[Local Archive] {pack_id} -> {chosen}")
+
+    def _toggle_log(self) -> None:
+        self.log_visible = not self.log_visible
+        if self.log_visible:
+            self.log_frame.pack(fill="both", expand=True, pady=(8, 0))
+        else:
+            self.log_frame.pack_forget()
+        self.btn_toggle_log.configure(text=self.tr("log_hide") if self.log_visible else self.tr("log_show"))
+
+    def _clear_cache(self) -> None:
+        if self.is_running:
+            return
+        if not os.path.isdir(self.cache_root):
+            self._refresh_cache_button()
+            return
+        if not messagebox.askyesno(
+            self.tr("confirm_clear_title"),
+            self.tr("confirm_clear_body", path=self.cache_root),
+        ):
+            return
+        try:
+            shutil.rmtree(self.cache_root)
+            self._append_log(self.tr("cache_cleared"))
+            self.status_var.set(self.tr("cache_cleared"))
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+        self._refresh_cache_button()
+
+    def _append_log(self, line: str) -> None:
+        self.txt_log.configure(state="normal")
+        self.txt_log.insert("end", line + "\n")
+        self.txt_log.see("end")
+        self.txt_log.configure(state="disabled")
+
+    def _set_controls_busy(self, busy: bool) -> None:
+        self.is_running = busy
+        state = "disabled" if busy else "normal"
+        self.btn_install.configure(state=state, bg=ACCENT_DISABLED if busy else ACCENT)
+        self.btn_cancel.configure(state="normal" if busy else "disabled")
+        self.btn_browse.configure(state=state)
+        self.btn_clear_cache.configure(state=state)
+        self.btn_preset_base.configure(state=state)
+        self.btn_preset_rec.configure(state=state)
+        self.btn_preset_all.configure(state=state)
+        self.ent_mods.configure(state=state)
+        if self.bundled_asi:
+            self.chk_asi.configure(state=state)
+        for pk in PACK_CATALOG:
+            w = self.pack_row_widgets[pk.pack_id]
+            w["cb"].configure(state="disabled" if (busy or pk.required) else "normal")
+            w["btn_zip"].configure(state=state)
+
+    # -----------------------------------------------------------------------
+    # Installation Worker Pipeline
+    # -----------------------------------------------------------------------
+
+    def _start_install(self) -> None:
+        if self.is_running:
+            return
+        mods_dir = self.mods_dir_var.get().strip()
+        if not mods_dir:
+            messagebox.showwarning(APP_TITLE, self.tr("err_no_mods_dir"))
+            return
+
+        selected_ids = [p.pack_id for p in PACK_CATALOG if self.pack_vars[p.pack_id].get()]
+        if "OStim" not in selected_ids:
+            selected_ids.insert(0, "OStim")
+
+        self.cancel_event.clear()
+        self._set_controls_busy(True)
+        self.progress_var.set(0.0)
+        if not self.log_visible:
+            self._toggle_log()
+
+        worker = threading.Thread(
+            target=self._install_worker,
+            args=(mods_dir, selected_ids, dict(self.local_archives), bool(self.install_asi_var.get())),
+            daemon=True,
+        )
+        worker.start()
+
+    def _cancel_install(self) -> None:
+        if not self.is_running:
+            return
+        self.cancel_event.set()
+        self.status_var.set(self.tr("status_cancelling"))
+        self.btn_cancel.configure(state="disabled")
+
+    def _emit(self, kind: str, payload: object) -> None:
+        self.ui_queue.put((kind, payload))
+
+    def _ensure_download_and_extract(
+        self,
+        item: DownloadItem,
+        dest_dir: str,
+        display_name: str,
+        zips_dir: str,
+        p_start: float,
+        p_end: float,
+        override_archive: Optional[str] = None,
+    ) -> None:
+        marker_path = os.path.join(dest_dir, f".ready_{item.key}.json")
+        if override_archive is None and os.path.isfile(marker_path):
+            self._emit("log", f"[Cache] {display_name} ({item.key}) already unpacked — skipping download.")
+            self._emit("progress", (p_end, f"Cached: {display_name}"))
+            return
+
+        if override_archive is not None:
+            archive_path = override_archive
+            self._emit("log", f"[Local] Using archive: {archive_path}")
+        else:
+            archive_path = os.path.join(zips_dir, f"{item.key}.zip")
+            if not os.path.isfile(archive_path):
+                url = resolve_github_release_url(item, lambda m: self._emit("log", m))
+                self._emit("log", f"[Download] {display_name} <- {url}")
+                p_mid = p_start + (p_end - p_start) * 0.75
+
+                def on_dl(done_b: int, tot_b: Optional[int], speed: float) -> None:
+                    done_mb = done_b / (1024 * 1024)
+                    if tot_b and tot_b > 0:
+                        frac = min(1.0, done_b / tot_b)
+                        tot_str = f"{tot_b / (1024 * 1024):.1f} MB"
+                        msg = self.tr("dl_status", name=display_name, done=done_mb, tot=tot_str, speed=speed)
+                    else:
+                        frac = 0.5
+                        msg = self.tr("dl_status_unk", name=display_name, done=done_mb, speed=speed)
+                    self._emit("progress", (p_start + frac * (p_mid - p_start), msg))
+
+                download_file_stream(url, archive_path, on_dl, self.cancel_event)
+            else:
+                self._emit("log", f"[Cache] ZIP found: {os.path.basename(archive_path)}")
+
+        # Extract archive
+        extract_target = os.path.join(dest_dir, item.extract_subdir) if item.extract_subdir else dest_dir
+        self._emit("log", f"[Extract] {os.path.basename(archive_path)} -> {extract_target}")
+        p_ext_start = p_start + (p_end - p_start) * 0.75
+
+        def on_ext(cur: int, tot: int) -> None:
+            frac = min(1.0, cur / max(1, tot))
+            msg = self.tr("extract_status", name=display_name, cur=cur, tot=tot)
+            self._emit("progress", (p_ext_start + frac * (p_end - p_ext_start), msg))
+
+        extract_archive(archive_path, extract_target, on_ext, self.cancel_event)
+
+        if override_archive is None:
+            with open(marker_path, "w", encoding="utf-8") as mf:
+                json.dump({"key": item.key, "ts": time.time()}, mf)
+        self._emit("progress", (p_end, f"Ready: {display_name}"))
+
+    def _install_worker(
+        self,
+        mods_dir: str,
+        selected_ids: List[str],
+        local_archives: Dict[str, str],
+        copy_asi: bool,
+    ) -> None:
+        try:
+            os.makedirs(mods_dir, exist_ok=True)
+            out_dir = os.path.join(mods_dir, "OStimGTA")
+            zips_dir = os.path.join(self.cache_root, "zips")
+            base_cache = os.path.join(self.cache_root, "OStimNG")
+            packs_cache = os.path.join(self.cache_root, "packs")
+            os.makedirs(zips_dir, exist_ok=True)
+            os.makedirs(packs_cache, exist_ok=True)
+
+            # Copy OStimGTA.asi if requested & available
+            if copy_asi and self.bundled_asi and os.path.isfile(self.bundled_asi):
+                dst_asi = os.path.join(mods_dir, "OStimGTA.asi")
+                shutil.copy2(self.bundled_asi, dst_asi)
+                self._emit("log", f"[ASI] Installed OStimGTA.asi -> {dst_asi}")
+
+            # Build download/extract queue (0% -> 45% of progress bar)
+            jobs: List[Tuple[DownloadItem, str, str, Optional[str]]] = []
+            need_ap = False
+            for pid in selected_ids:
+                pk = PACK_BY_ID[pid]
+                if pk.needs_assorted_patches:
+                    need_ap = True
+                dest = base_cache if pk.cache_folder == "__base__" else os.path.join(packs_cache, pk.cache_folder)
+                if pid in local_archives:
+                    jobs.append((pk.downloads[0], dest, pk.pack_id, local_archives[pid]))
+                else:
+                    for dl_item in pk.downloads:
+                        jobs.append((dl_item, dest, pk.pack_id, None))
+
+            if need_ap:
+                jobs.append((
+                    ASSORTED_PATCHES_ITEM,
+                    os.path.join(packs_cache, "assorted_patches"),
+                    "assorted_patches",
+                    None,
+                ))
+
+            total_jobs = max(1, len(jobs))
+            for idx, (dl_item, dest_dir, label, local_arc) in enumerate(jobs):
+                if self.cancel_event.is_set():
+                    raise convert_ostim.ConversionCancelled("Cancelled")
+                p0 = (idx / total_jobs) * 45.0
+                p1 = ((idx + 1) / total_jobs) * 45.0
+                self._ensure_download_and_extract(dl_item, dest_dir, label, zips_dir, p0, p1, local_arc)
+
+            ref_data = find_ostimng_data_dir(base_cache)
+            if not ref_data:
+                raise RuntimeError(f"Could not locate OStimNG data/ folder under {base_cache}")
+
+            # Run conversion (45% -> 100% of progress bar)
+            stage_ranges = {
+                "bind_pose": (45.0, 47.0),
+                "discover": (47.0, 50.0),
+                "convert": (50.0, 84.0),
+                "verify": (84.0, 90.0),
+                "scenes": (90.0, 94.0),
+                "icons": (94.0, 97.0),
+                "assets": (97.0, 99.0),
+                "crosscheck": (99.0, 100.0),
+                "done": (100.0, 100.0),
+            }
+
+            def on_conv_progress(stage: str, cur: int, tot: int, msg: str) -> None:
+                s0, s1 = stage_ranges.get(stage, (50.0, 95.0))
+                frac = min(1.0, cur / max(1, tot))
+                pct = s0 + frac * (s1 - s0)
+                self._emit("progress", (pct, self.tr("convert_status", msg=msg)))
+
+            result = convert_ostim.run_conversion(
+                ref_data=ref_data,
+                packs_dir=packs_cache,
+                out_dir=out_dir,
+                enabled_packs=set(selected_ids),
+                progress_cb=on_conv_progress,
+                log_cb=lambda line: self._emit("log", line),
+                cancel_event=self.cancel_event,
+            )
+            self._emit("done", (out_dir, result))
+
+        except convert_ostim.ConversionCancelled:
+            self._emit("cancelled", None)
+        except Exception as exc:
+            self._emit("error", str(exc))
+
+    def _poll_ui_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self.ui_queue.get_nowait()
+                if kind == "log":
+                    self._append_log(str(payload))
+                elif kind == "progress":
+                    pct, msg = payload  # type: ignore
+                    self.progress_var.set(float(pct))
+                    self.status_var.set(str(msg))
+                elif kind == "done":
+                    out_dir, result = payload  # type: ignore
+                    self.progress_var.set(100.0)
+                    scenes = int(result.get("total_playable", 0))
+                    sec = float(result.get("elapsed", 0.0))
+                    self.status_var.set(self.tr("status_done", scenes=scenes, sec=sec))
+                    self._set_controls_busy(False)
+                    self._refresh_env_indicators()
+                    self._refresh_pack_statuses()
+                    self._refresh_cache_button()
+                    messagebox.showinfo(
+                        self.tr("done_dialog_title"),
+                        self.tr("done_dialog_body", out=out_dir, scenes=scenes, sec=sec),
+                    )
+                elif kind == "cancelled":
+                    self.status_var.set(self.tr("status_cancelled"))
+                    self._append_log("--- CANCELLED ---")
+                    self._set_controls_busy(False)
+                    self._refresh_cache_button()
+                elif kind == "error":
+                    err_s = str(payload)
+                    self.status_var.set(self.tr("status_error", err=err_s))
+                    self._append_log(f"[ERROR] {err_s}")
+                    self._set_controls_busy(False)
+                    self._refresh_cache_button()
+                    messagebox.showerror(APP_TITLE, err_s)
+        except queue.Empty:
+            pass
+        self.root.after(80, self._poll_ui_queue)
+
+    def _on_close(self) -> None:
+        if self.is_running:
+            self.cancel_event.set()
+        self.root.destroy()
+
+
+def _run_self_test_convert(ref_data: str, out_dir: str) -> int:
+    """Hidden CLI self-test: run base OStim conversion (verifies frozen ProcessPoolExecutor)."""
+    def safe_log(line: str) -> None:
+        if sys.stdout is not None:
+            try:
+                sys.stdout.write(str(line) + "\n")
+                sys.stdout.flush()
+            except Exception:
+                pass
+
+    try:
+        res = convert_ostim.run_conversion(
+            ref_data=ref_data,
+            packs_dir=None,
+            out_dir=out_dir,
+            enabled_packs={"OStim"},
+            log_cb=safe_log,
+        )
+        safe_log(f"[SELF-TEST OK] scenes={res.get('total_playable', 0)} elapsed={res.get('elapsed', 0.0):.2f}s")
+        return 0
+    except Exception as exc:
+        if sys.stderr is not None:
+            try:
+                sys.stderr.write(f"[SELF-TEST FAIL] {exc}\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+        return 1
+
+
+def main() -> None:
+    if len(sys.argv) >= 4 and sys.argv[1] == "--self-test-convert":
+        sys.exit(_run_self_test_convert(sys.argv[2], sys.argv[3]))
+
+    enable_windows_dpi_awareness()
+    root = tk.Tk()
+    OStimLauncherApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    main()

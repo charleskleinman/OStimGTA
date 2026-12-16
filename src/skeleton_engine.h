@@ -1,0 +1,5348 @@
+// src/skeleton_engine.h — GTA VI (1.0.2.1) crSkeleton inspector, JSON dumper, auto-calibrating
+// character basis retargeter, and lock-free triple-buffered multi-actor pose playback engine.
+#pragma once
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <new>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+#include "hair_floor_collider.h"
+#include "hook_stub.h"
+#include "natives.h"
+#include "oanim.h"
+
+namespace ostim::skel {
+
+// ============================================================================
+//  Verified GTA VI 1.0.2.1 (VODKA) Engine RVAs & Build Fingerprint
+// ============================================================================
+static constexpr uint32_t kBuildStamp       = 1794606036u;
+static constexpr uint32_t kImageSize        = 0x0B06D000u;
+
+static constexpr uint32_t kResolvePedRva    = 0x0526E340u;
+static constexpr uint32_t kBoneIndexRva     = 0x000746E0u;
+static constexpr uint32_t kSkelPoseRva      = 0x04DA5740u;
+static constexpr uint32_t kSkelUpdateRva    = 0x04DA4DB0u;
+static constexpr uint32_t kWorldPosRva      = 0x04FB4F10u;
+static constexpr uint32_t kWorldRotRva      = 0x05129280u;
+
+static constexpr int      kMaxActors        = 8;
+static constexpr int      kMaxMappedBones   = 96;
+static constexpr int      kMaxSkelParts     = 48;
+static constexpr int      kMaxSkelBones     = 4096;
+
+struct SigSpec {
+    uint32_t rva;
+    uint8_t  len;
+    uint8_t  bytes[20];
+};
+
+static constexpr SigSpec kResolvePedSig = {
+    kResolvePedRva, 6, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8}
+};
+static constexpr SigSpec kBoneIndexSig = {
+    kBoneIndexRva, 16, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                        0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38}
+};
+static constexpr SigSpec kSkelUpdateSig = {
+    kSkelUpdateRva, 16, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x81,
+                         0xD4, 0x01, 0x00, 0x00, 0x85, 0xC0, 0x7E, 0x4A}
+};
+static constexpr SigSpec kWorldPosSig = {
+    kWorldPosRva, 16, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x68, 0xC5, 0xF8,
+                       0x29, 0x74, 0x24, 0x50, 0x41, 0x83, 0xF8, 0xFF}
+};
+static constexpr SigSpec kWorldRotSig = {
+    kWorldRotRva, 16, {0x56, 0x57, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00,
+                       0x00, 0xC5, 0x78, 0x29, 0x8C, 0x24, 0x80, 0x00}
+};
+
+// ============================================================================
+//  Pure-C SEH Wrappers (NO C++ objects with destructors inside __try!)
+// ============================================================================
+inline uintptr_t         g_base          = 0;
+inline int               g_initState     = 0;  // 0=uninitialized, 1=ok, -1=failed
+inline std::atomic<int>  g_poseFaults{0};
+inline std::atomic<bool> g_enableContactIK{true};
+
+inline bool inImage(uintptr_t a) {
+    return g_base != 0 && a >= g_base && a < g_base + kImageSize;
+}
+
+template <class T>
+inline bool rd(uintptr_t addr, T& out) {
+    return hooks::guardedPeek(addr, &out, sizeof(T));
+}
+
+inline bool sigMatches(const SigSpec& s) {
+    uint8_t cur[20] = {};
+    return g_base != 0 && hooks::guardedPeek(g_base + s.rva, cur, s.len) &&
+           std::memcmp(cur, s.bytes, s.len) == 0;
+}
+
+inline bool guardedReadCString(uintptr_t ptr, char* out, size_t maxLen) {
+    if (!out || maxLen == 0) return false;
+    out[0] = '\0';
+    if (ptr < 0x10000) return false;
+    __try {
+        const char* src = reinterpret_cast<const char*>(ptr);
+        size_t i = 0;
+        for (; i + 1 < maxLen; ++i) {
+            const char c = src[i];
+            out[i] = c;
+            if (c == '\0') return true;
+            if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) > 0x7E) {
+                out[0] = '\0';
+                return false;
+            }
+        }
+        out[maxLen - 1] = '\0';
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out[0] = '\0';
+        return false;
+    }
+}
+
+inline bool guardedWriteFloat(uintptr_t addr, float val) {
+    if (addr < 0x10000 || (addr & 3u) != 0) return false;
+    __try {
+        *reinterpret_cast<float*>(addr) = val;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline uintptr_t guardedResolvePed(const Entity* ent) {
+    if (!g_base || !ent) return 0;
+    __try {
+        return reinterpret_cast<uintptr_t(__fastcall*)(const void*)>(g_base + kResolvePedRva)(ent);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+inline uintptr_t guardedVtableGetSkel(uintptr_t fn, uintptr_t cped) {
+    if (!fn || !cped) return 0;
+    __try {
+        return reinterpret_cast<uintptr_t(__fastcall*)(uintptr_t)>(fn)(cped);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+inline int guardedBoneIndex(uintptr_t skelObj, uint32_t hash) {
+    if (!g_base || skelObj < 0x10000) return -1;
+    int idx = -1;
+    __try {
+        if (!reinterpret_cast<bool(__fastcall*)(uintptr_t, uint32_t, int*)>(
+                g_base + kBoneIndexRva)(skelObj, hash, &idx)) {
+            idx = -1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        idx = -1;
+    }
+    return idx;
+}
+
+inline void guardedSkelUpdate(uintptr_t skelObj) {
+    if (!g_base || skelObj < 0x10000) return;
+    __try {
+        reinterpret_cast<void(__fastcall*)(uintptr_t)>(g_base + kSkelUpdateRva)(skelObj);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_poseFaults.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+struct alignas(16) Vec4Aligned { float x = 0, y = 0, z = 0, w = 0; };
+
+inline bool guardedWorldPos(uintptr_t skelObj, int boneIdx, float out[3]) {
+    if (!g_base || skelObj < 0x10000 || boneIdx < 0) return false;
+    Vec4Aligned v{};
+    __try {
+        reinterpret_cast<void(__fastcall*)(uintptr_t, Vec4Aligned*, int)>(
+            g_base + kWorldPosRva)(skelObj, &v, boneIdx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!std::isfinite(v.x + v.y + v.z)) return false;
+    out[0] = v.x; out[1] = v.y; out[2] = v.z;
+    return true;
+}
+
+inline bool guardedWorldRot(uintptr_t skelObj, int boneIdx, float out[4]) {
+    if (!g_base || skelObj < 0x10000 || boneIdx < 0) return false;
+    Vec4Aligned v{};
+    __try {
+        reinterpret_cast<void(__fastcall*)(uintptr_t, Vec4Aligned*, int)>(
+            g_base + kWorldRotRva)(skelObj, &v, boneIdx);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!std::isfinite(v.x + v.y + v.z + v.w)) return false;
+    out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+    return true;
+}
+
+inline bool guardedWriteFrameBone(uintptr_t frame,
+                                  uintptr_t map,
+                                  int boneIdx,
+                                  int maxBones,
+                                  size_t frameLimitBytes,
+                                  const float* localQ,
+                                  const float* localT,
+                                  int* outWroteQ = nullptr,
+                                  int* outWroteT = nullptr,
+                                  uint16_t* outSrcWordQ = nullptr,
+                                  uint16_t* outSrcWordT = nullptr) {
+    if (frame < 0x10000 || map < 0x10000 || (frame & 15u) != 0) return false;
+    if (boneIdx < 0 || boneIdx >= maxBones) return false;
+    __try {
+        const uint16_t* m = reinterpret_cast<const uint16_t*>(map + static_cast<size_t>(boneIdx) * 12);
+        const uint16_t tOff = m[0];
+        const uint16_t rOff = m[1];
+        // NEVER overwrite 0xFFFFFFFF sentinel slots (shared across all unauthored bones in crFrame!)
+        if (localT && tOff != 0xFFFFu) {
+            const uint16_t ti = static_cast<uint16_t>(tOff & 0x7FFFu);
+            const size_t byteOff = static_cast<size_t>(ti) * 4;
+            if (byteOff < 0x10000u && (frameLimitBytes == 0 || byteOff + 16 <= frameLimitBytes)) {
+                uint32_t* ft = reinterpret_cast<uint32_t*>(frame + byteOff);
+                if (ft[0] != 0xFFFFFFFFu) {
+                    std::memcpy(ft, localT, 12);
+                    if (outWroteT) *outWroteT = 1;
+                    if (outSrcWordT) *outSrcWordT = ti;
+                }
+            }
+        }
+        if (localQ && rOff != 0xFFFFu) {
+            const uint16_t ri = static_cast<uint16_t>(rOff & 0x7FFFu);
+            const size_t byteOff = static_cast<size_t>(ri) * 4;
+            if (byteOff < 0x10000u && (frameLimitBytes == 0 || byteOff + 16 <= frameLimitBytes)) {
+                uint32_t* fq = reinterpret_cast<uint32_t*>(frame + byteOff);
+                if (fq[0] != 0xFFFFFFFFu) {
+                    std::memcpy(fq, localQ, 16);
+                    if (outWroteQ) *outWroteQ = 1;
+                    if (outSrcWordQ) *outSrcWordQ = ri;
+                }
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Pure-C SEH helper to patch a mapped subset CopyJob destination frame (plain == 0, e.g. M:1584
+// hair/lashes/cloth frame) using the exact pair table format verified in 0x04F180ED..0x04F1815D:
+//   uint16_t vec4Groups; followed by vec4Groups * 4 pairs of { uint16_t srcWordIdx, uint16_t dstWordIdx }.
+struct FrameOverrideEntry {
+    uint16_t srcWordIdx;
+    uint8_t  isQuat;  // 1 = 16B quat, 0 = 12B trans
+    uint8_t  pad;
+    float    val[4];
+};
+
+struct MappedCopyDiag {
+    uint16_t v4Groups = 0;
+    uint16_t scGroups = 0;
+    uint16_t pSrc[3]  = {};
+    uint16_t pDst[3]  = {};
+};
+
+inline int guardedPatchMappedCopyFrame(uintptr_t toFrame,
+                                       size_t toLimBytes,
+                                       uintptr_t pairMapPtr,
+                                       const FrameOverrideEntry* ov,
+                                       int ovCount,
+                                       MappedCopyDiag* outDiag = nullptr) {
+    if (toFrame < 0x10000 || pairMapPtr < 0x10000 || (toFrame & 15u) != 0 || toLimBytes < 16) return 0;
+    if (!ov || ovCount <= 0) return 0;
+    int hits = 0;
+    __try {
+        const uint16_t* p = reinterpret_cast<const uint16_t*>(pairMapPtr);
+        const uint16_t vec4Groups = *p++;
+        if (outDiag) outDiag->v4Groups = vec4Groups;
+        if (vec4Groups > 512) return 0;
+        const int totalPairs = static_cast<int>(vec4Groups) * 4;
+        for (int idx = 0; idx < totalPairs; ++idx) {
+            const uint16_t srcIdx = p[0];
+            const uint16_t dstIdx = p[1];
+            p += 2;
+            if (outDiag && idx < 3) {
+                outDiag->pSrc[idx] = srcIdx;
+                outDiag->pDst[idx] = dstIdx;
+            }
+            const size_t dstOff = static_cast<size_t>(dstIdx) * 4;
+            if (dstOff + 16 > toLimBytes) continue;
+            for (int k = 0; k < ovCount; ++k) {
+                if (ov[k].srcWordIdx == srcIdx) {
+                    uint32_t* dst = reinterpret_cast<uint32_t*>(toFrame + dstOff);
+                    if (dst[0] != 0xFFFFFFFFu) {
+                        std::memcpy(dst, ov[k].val, ov[k].isQuat ? 16 : 12);
+                        ++hits;
+                    }
+                    break;
+                }
+            }
+        }
+        if (outDiag) outDiag->scGroups = *p;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return hits;
+    }
+    return hits;
+}
+
+// ============================================================================
+//  Vector & Quaternion Math Helpers
+// ============================================================================
+namespace math {
+
+inline void qconj(const float q[4], float out[4]) {
+    out[0] = -q[0]; out[1] = -q[1]; out[2] = -q[2]; out[3] = q[3];
+}
+
+inline void qmul(const float a[4], const float b[4], float out[4]) {
+    const float x = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    const float y = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    const float z = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    const float w = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+    out[0] = x; out[1] = y; out[2] = z; out[3] = w;
+}
+
+inline void qrot(const float q[4], const float v[3], float out[3]) {
+    const float tx = 2.0f * (q[1] * v[2] - q[2] * v[1]);
+    const float ty = 2.0f * (q[2] * v[0] - q[0] * v[2]);
+    const float tz = 2.0f * (q[0] * v[1] - q[1] * v[0]);
+    out[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+    out[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+    out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+}
+
+inline float vdot(const float a[3], const float b[3]) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+inline void vcross(const float a[3], const float b[3], float out[3]) {
+    const float x = a[1] * b[2] - a[2] * b[1];
+    const float y = a[2] * b[0] - a[0] * b[2];
+    const float z = a[0] * b[1] - a[1] * b[0];
+    out[0] = x; out[1] = y; out[2] = z;
+}
+
+inline float vlen(const float v[3]) {
+    return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+inline bool vnorm(float v[3]) {
+    const float l = vlen(v);
+    if (l < 1e-6f || !std::isfinite(l)) return false;
+    const float inv = 1.0f / l;
+    v[0] *= inv; v[1] *= inv; v[2] *= inv;
+    return true;
+}
+
+// Shortest-arc unit quaternion rotating direction `fromDir` onto `toDir`.
+inline void shortestArcQuat(const float fromDir[3], const float toDir[3], float outQ[4]) {
+    float a[3] = {fromDir[0], fromDir[1], fromDir[2]};
+    float b[3] = {toDir[0], toDir[1], toDir[2]};
+    if (!vnorm(a) || !vnorm(b)) {
+        outQ[0] = 0.0f; outQ[1] = 0.0f; outQ[2] = 0.0f; outQ[3] = 1.0f;
+        return;
+    }
+    const float d = vdot(a, b);
+    if (d > 0.999999f) {
+        outQ[0] = 0.0f; outQ[1] = 0.0f; outQ[2] = 0.0f; outQ[3] = 1.0f;
+        return;
+    }
+    if (d < -0.999999f) {
+        float ortho[3] = {1.0f, 0.0f, 0.0f};
+        if (std::fabs(a[0]) > 0.9f) { ortho[0] = 0.0f; ortho[1] = 1.0f; ortho[2] = 0.0f; }
+        float ax[3];
+        vcross(a, ortho, ax);
+        vnorm(ax);
+        outQ[0] = ax[0]; outQ[1] = ax[1]; outQ[2] = ax[2]; outQ[3] = 0.0f;
+        return;
+    }
+    float c[3];
+    vcross(a, b, c);
+    outQ[0] = c[0];
+    outQ[1] = c[1];
+    outQ[2] = c[2];
+    outQ[3] = 1.0f + d;
+    qmath::normalize(outQ);
+}
+
+// Converts an orthonormal 3x3 basis with columns [R, F, U] into unit quaternion xyzw.
+inline void basisColsToQuat(const float R[3], const float F[3], const float U[3], float q[4]) {
+    const float m00 = R[0], m01 = F[0], m02 = U[0];
+    const float m10 = R[1], m11 = F[1], m12 = U[1];
+    const float m20 = R[2], m21 = F[2], m22 = U[2];
+    const float trace = m00 + m11 + m22;
+    if (trace > 0.0f) {
+        const float s = std::sqrt(trace + 1.0f) * 2.0f;
+        q[3] = 0.25f * s;
+        q[0] = (m21 - m12) / s;
+        q[1] = (m02 - m20) / s;
+        q[2] = (m10 - m01) / s;
+    } else if (m00 > m11 && m00 > m22) {
+        const float s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+        q[3] = (m21 - m12) / s;
+        q[0] = 0.25f * s;
+        q[1] = (m01 + m10) / s;
+        q[2] = (m02 + m20) / s;
+    } else if (m11 > m22) {
+        const float s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+        q[3] = (m02 - m20) / s;
+        q[0] = (m01 + m10) / s;
+        q[1] = 0.25f * s;
+        q[2] = (m12 + m21) / s;
+    } else {
+        const float s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+        q[3] = (m10 - m01) / s;
+        q[0] = (m02 + m20) / s;
+        q[1] = (m12 + m21) / s;
+        q[2] = 0.25f * s;
+    }
+    qmath::normalize(q);
+}
+
+// Computes unit quaternion rotating orthonormal basis (srcFwd, srcSide) onto (dstFwd, dstSide)
+// via R = D * S^T -> basisColsToQuat, falling back to shortestArcQuat if degenerate.
+inline void twoVecAlignQuat(const float srcFwd[3], const float srcSide[3],
+                            const float dstFwd[3], const float dstSide[3],
+                            float outQ[4]) {
+    float sx[3] = {srcFwd[0], srcFwd[1], srcFwd[2]};
+    float dx[3] = {dstFwd[0], dstFwd[1], dstFwd[2]};
+    if (!vnorm(sx) || !vnorm(dx)) {
+        shortestArcQuat(srcFwd, dstFwd, outQ);
+        return;
+    }
+    const float sDot = vdot(srcSide, sx);
+    float sy[3] = {
+        srcSide[0] - sDot * sx[0],
+        srcSide[1] - sDot * sx[1],
+        srcSide[2] - sDot * sx[2],
+    };
+    const float dDot = vdot(dstSide, dx);
+    float dy[3] = {
+        dstSide[0] - dDot * dx[0],
+        dstSide[1] - dDot * dx[1],
+        dstSide[2] - dDot * dx[2],
+    };
+    if (!vnorm(sy) || !vnorm(dy)) {
+        shortestArcQuat(srcFwd, dstFwd, outQ);
+        return;
+    }
+    float sz[3], dz[3];
+    vcross(sx, sy, sz);
+    vcross(dx, dy, dz);
+    if (!vnorm(sz) || !vnorm(dz)) {
+        shortestArcQuat(srcFwd, dstFwd, outQ);
+        return;
+    }
+    // Columns of R = D * S^T: R_col_j[i] = dx[i]*sx[j] + dy[i]*sy[j] + dz[i]*sz[j]
+    float R0[3], R1[3], R2[3];
+    for (int i = 0; i < 3; ++i) {
+        R0[i] = dx[i] * sx[0] + dy[i] * sy[0] + dz[i] * sz[0];
+        R1[i] = dx[i] * sx[1] + dy[i] * sy[1] + dz[i] * sz[1];
+        R2[i] = dx[i] * sx[2] + dy[i] * sy[2] + dz[i] * sz[2];
+    }
+    basisColsToQuat(R0, R1, R2, outQ);
+}
+
+inline float smoothstep(float e0, float e1, float x) {
+    const float denom = e1 - e0;
+    const float t = (std::fabs(denom) > 1e-8f) ? std::clamp((x - e0) / denom, 0.0f, 1.0f) : 0.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline void closestPointOnSegment(const float p[3],
+                                  const float a[3],
+                                  const float b[3],
+                                  float outCp[3],
+                                  float& outT) {
+    const float ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+    const float l2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    if (l2 < 1e-10f) {
+        outCp[0] = a[0]; outCp[1] = a[1]; outCp[2] = a[2];
+        outT = 0.0f;
+        return;
+    }
+    const float ap[3] = {p[0] - a[0], p[1] - a[1], p[2] - a[2]};
+    const float t = std::clamp((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / l2, 0.0f, 1.0f);
+    outT = t;
+    outCp[0] = a[0] + t * ab[0];
+    outCp[1] = a[1] + t * ab[1];
+    outCp[2] = a[2] + t * ab[2];
+}
+
+// Exact minimum distance & closest points between segments [p1,q1] and [p2,q2] (Ericson RTCD).
+inline float segSegClosest(const float p1[3], const float q1[3],
+                           const float p2[3], const float q2[3],
+                           float& outS, float& outT,
+                           float outC1[3], float outC2[3]) {
+    const float d1[3] = {q1[0] - p1[0], q1[1] - p1[1], q1[2] - p1[2]};
+    const float d2[3] = {q2[0] - p2[0], q2[1] - p2[1], q2[2] - p2[2]};
+    const float r[3]  = {p1[0] - p2[0], p1[1] - p2[1], p1[2] - p2[2]};
+    const float a = vdot(d1, d1);
+    const float e = vdot(d2, d2);
+    const float f = vdot(d2, r);
+    constexpr float kEps = 1e-10f;
+
+    float s = 0.0f;
+    float t = 0.0f;
+    if (a <= kEps && e <= kEps) {
+        s = 0.0f;
+        t = 0.0f;
+    } else if (a <= kEps) {
+        s = 0.0f;
+        t = std::clamp(f / e, 0.0f, 1.0f);
+    } else {
+        const float c = vdot(d1, r);
+        if (e <= kEps) {
+            t = 0.0f;
+            s = std::clamp(-c / a, 0.0f, 1.0f);
+        } else {
+            const float b = vdot(d1, d2);
+            const float denom = a * e - b * b;
+            if (denom > 1e-12f) {
+                s = std::clamp((b * f - c * e) / denom, 0.0f, 1.0f);
+            } else {
+                s = 0.0f;
+            }
+            t = (b * s + f) / e;
+            if (t < 0.0f) {
+                t = 0.0f;
+                s = std::clamp(-c / a, 0.0f, 1.0f);
+            } else if (t > 1.0f) {
+                t = 1.0f;
+                s = std::clamp((b - c) / a, 0.0f, 1.0f);
+            }
+        }
+    }
+    outS = s;
+    outT = t;
+    outC1[0] = p1[0] + s * d1[0];
+    outC1[1] = p1[1] + s * d1[1];
+    outC1[2] = p1[2] + s * d1[2];
+    outC2[0] = p2[0] + t * d2[0];
+    outC2[1] = p2[1] + t * d2[1];
+    outC2[2] = p2[2] + t * d2[2];
+    const float diff[3] = {outC1[0] - outC2[0], outC1[1] - outC2[1], outC1[2] - outC2[2]};
+    return vlen(diff);
+}
+
+inline double qpcSeconds() {
+    static double invFreq = 0.0;
+    if (invFreq == 0.0) {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        invFreq = (f.QuadPart > 0) ? (1.0 / static_cast<double>(f.QuadPart)) : 0.0;
+    }
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return static_cast<double>(now.QuadPart) * invFreq;
+}
+
+}  // namespace math
+
+// ============================================================================
+//  crSkeleton & crSkeletonData Inspector
+// ============================================================================
+struct SkelView {
+    uintptr_t obj        = 0;
+    uintptr_t buf        = 0;
+    uint32_t  partCount  = 0;
+    uint32_t  n0         = 0;
+    uint32_t  totalBones = 0;
+    int32_t   n          = 0;  // posed slots
+
+    uintptr_t slotTab() const { return buf + static_cast<size_t>(2 * n + 1) * 48; }
+};
+
+struct RawBoneData {
+    float    defRot[4];      // +0x00
+    float    defTrans[3];    // +0x10
+    uint32_t boneId;         // +0x1C
+    float    defScale[3];    // +0x20
+    uint32_t pad2C;          // +0x2C
+    uintptr_t namePtr;       // +0x30
+    uint64_t pad38;          // +0x38
+    uint32_t dofs;           // +0x40
+    uint16_t pad44;          // +0x44
+    int16_t  parentIndex;    // +0x46
+    uint16_t index;          // +0x48
+    uint8_t  pad4A[6];       // +0x4A..0x4F
+};
+static_assert(sizeof(RawBoneData) == 0x50, "crBoneData stride must be 0x50 (80 bytes)");
+
+struct BoneInfo {
+    int         globalIndex = -1;
+    int         partIndex   = 0;
+    int         slotIndex   = -1;
+    int         parentIndex = -1;
+    uint32_t    boneId      = 0;
+    uint32_t    nameJoaat   = 0;
+    uint32_t    dofs        = 0;
+    std::string name;
+    float       defRot[4]   = {0.0f, 0.0f, 0.0f, 1.0f};
+    float       defTrans[3] = {0.0f, 0.0f, 0.0f};
+    float       defScale[3] = {1.0f, 1.0f, 1.0f};
+    float       bindObjRot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float       bindObjPos[3] = {0.0f, 0.0f, 0.0f};
+};
+
+struct CalibratedBasis {
+    float right[3]         = {1.0f, 0.0f, 0.0f};
+    float forward[3]       = {0.0f, 1.0f, 0.0f};
+    float up[3]            = {0.0f, 0.0f, 1.0f};
+    float qBasis[4]        = {0.0f, 0.0f, 0.0f, 1.0f};
+    float qBasisInv[4]     = {0.0f, 0.0f, 0.0f, 1.0f};
+    float gtaPelvisHeight  = 0.95f;
+    float hipToPelvChar[3] = {0.0f, 0.0f, 0.0f};
+    float hipToSole        = 0.96f;
+    float bindHeadHeight   = 1.6487f;
+    float bindMouthHeight  = 1.6340f;
+    float sceneScale       = 0.96f;
+    float alignScale       = 1.0f;
+    float toeForwardDot    = 0.0f;
+    bool  calibrated       = false;
+};
+
+inline bool init(uintptr_t gameBase) {
+    if (g_initState != 0) return g_initState > 0;
+    g_initState = -1;
+    g_base      = gameBase;
+    uint32_t pe = 0, stamp = 0, imgSize = 0;
+    if (!g_base || !rd(g_base + 0x3C, pe) || pe < 0x40 || pe > 0x1000 ||
+        !rd(g_base + pe + 8, stamp) || !rd(g_base + pe + 0x18 + 0x38, imgSize)) {
+        return false;
+    }
+    if (stamp != kBuildStamp || imgSize != kImageSize) return false;
+    if (!sigMatches(kResolvePedSig) || !sigMatches(kBoneIndexSig) ||
+        !sigMatches(kSkelUpdateSig) || !sigMatches(kWorldPosSig) || !sigMatches(kWorldRotSig)) {
+        return false;
+    }
+    g_initState = 1;
+    return true;
+}
+
+inline bool isReady() { return g_initState > 0; }
+
+inline uintptr_t resolvePed(Ped ped) {
+    if (!isReady() || !ped.valid()) return 0;
+    return guardedResolvePed(&ped);
+}
+
+// ============================================================================
+//  GTA VI Uniform Entity Body Size (CPed + 0x40 & 3 Owned Matrices)
+// ============================================================================
+inline float readPedBodySize(uintptr_t cped) {
+    if (cped < 0x10000) return 0.0f;
+    float m[16] = {};
+    if (!hooks::guardedPeek(cped + 0x40, m, sizeof(m))) return 0.0f;
+    const float w1 = m[7];
+    const float w2 = m[11];
+    if (!std::isfinite(w1) || !std::isfinite(w2) ||
+        std::fabs(w1) > 0.30f || std::fabs(w2) > 0.30f ||
+        std::fabs(w1 - w2) > 1e-4f) {
+        return 0.0f;
+    }
+    return 1.0f + w1;
+}
+
+inline bool writePedBodySize(uintptr_t cped, float targetScale) {
+    if (cped < 0x10000 || !std::isfinite(targetScale)) return false;
+    const float clamped = std::clamp(targetScale, 0.80f, 1.25f);
+    const float want    = clamped - 1.0f;
+
+    float pm[16] = {};
+    if (!hooks::guardedPeek(cped + 0x40, pm, sizeof(pm))) return false;
+    const float pw1 = pm[7];
+    const float pw2 = pm[11];
+    if (!std::isfinite(pw1) || !std::isfinite(pw2) ||
+        std::fabs(pw1) > 0.30f || std::fabs(pw2) > 0.30f ||
+        std::fabs(pw1 - pw2) > 1e-4f) {
+        return false;
+    }
+
+    uintptr_t oa = 0, ob = 0;
+    rd(cped + 0x28, oa);
+    rd(cped + 0x38, ob);
+    const uintptr_t mats[4] = {
+        cped + 0x40,
+        (oa > 0x10000) ? (oa + 0x160) : 0,
+        (oa > 0x10000) ? (oa + 0x1E0) : 0,
+        (ob > 0x10000) ? (ob + 0x50)  : 0,
+    };
+
+    for (int k = 0; k < 4; ++k) {
+        const uintptr_t addr = mats[k];
+        if (addr <= 0x10000) continue;
+        float m[16] = {};
+        if (k == 0) {
+            std::memcpy(m, pm, sizeof(m));
+        } else {
+            // guardedPeek is already SEH-protected (__try/__except); avoid VirtualQuery syscalls on hot tick!
+            if (!hooks::guardedPeek(addr, m, sizeof(m))) continue;
+            const float w1 = m[7];
+            const float w2 = m[11];
+            if (!std::isfinite(w1) || !std::isfinite(w2) ||
+                std::fabs(w1) > 0.30f || std::fabs(w2) > 0.30f ||
+                std::fabs(w1 - w2) > 1e-4f) {
+                continue;
+            }
+            if (std::fabs(m[12] - pm[12]) > 1.0f ||
+                std::fabs(m[13] - pm[13]) > 1.0f ||
+                std::fabs(m[14] - pm[14]) > 1.0f) {
+                continue;
+            }
+        }
+        if (std::fabs(m[7] - want) >= 1e-5f || std::fabs(m[11] - want) >= 1e-5f) {
+            guardedWriteFloat(addr + 0x1C, want);
+            guardedWriteFloat(addr + 0x2C, want);
+        }
+    }
+    return true;
+}
+
+// Reload-safe pure-SEH backup of original body sizes for active scene peds (restored on DLL reload)
+struct BodySizeBackupSlot {
+    std::atomic<uintptr_t> cped{0};
+    std::atomic<float>     origSize{1.0f};
+    std::atomic<float>     appliedScale{1.0f};
+};
+inline BodySizeBackupSlot g_bodySizeBackup[kMaxActors];
+
+inline void clearAllOrigBodySizeForReload() {
+    for (int i = 0; i < kMaxActors; ++i) {
+        g_bodySizeBackup[i].cped.store(0, std::memory_order_release);
+    }
+}
+
+inline void restoreAllOrigBodySizesOnUnload() {
+    for (int i = 0; i < kMaxActors; ++i) {
+        const uintptr_t cped = g_bodySizeBackup[i].cped.exchange(0, std::memory_order_acq_rel);
+        if (cped > 0x10000) {
+            const float orig    = g_bodySizeBackup[i].origSize.load(std::memory_order_relaxed);
+            const float applied = g_bodySizeBackup[i].appliedScale.load(std::memory_order_relaxed);
+            if (std::isfinite(orig) && orig >= 0.70f && orig <= 1.30f &&
+                std::isfinite(applied) && applied >= 0.70f && applied <= 1.30f) {
+                // Verify cped memory still holds our scaled ped (guards against freed/reused heap)
+                const float curScale = readPedBodySize(cped);
+                if (curScale > 0.0f && std::fabs(curScale - applied) < 0.005f) {
+                    writePedBodySize(cped, orig);
+                }
+            }
+        }
+    }
+}
+
+inline float readPedBodySizeByHandle(Ped ped) {
+    const uintptr_t cped = resolvePed(ped);
+    return (cped != 0) ? readPedBodySize(cped) : 0.0f;
+}
+
+inline bool writePedBodySizeByHandle(Ped ped, float targetScale) {
+    const uintptr_t cped = resolvePed(ped);
+    if (cped <= 0x10000 || !std::isfinite(targetScale)) return false;
+
+    const float clamped = std::clamp(targetScale, 0.80f, 1.25f);
+    int foundIdx = -1;
+    int freeIdx  = -1;
+    for (int i = 0; i < kMaxActors; ++i) {
+        const uintptr_t cur = g_bodySizeBackup[i].cped.load(std::memory_order_relaxed);
+        if (cur == cped) {
+            foundIdx = i;
+            break;
+        }
+        if (cur == 0 && freeIdx < 0) freeIdx = i;
+    }
+
+    float capturedOrig = 0.0f;
+    if (foundIdx < 0 && freeIdx >= 0) {
+        const float curSize = readPedBodySize(cped);
+        if (curSize >= 0.70f && curSize <= 1.30f && std::fabs(clamped - curSize) > 1e-4f) {
+            capturedOrig = curSize;
+        }
+    }
+
+    const bool ok = writePedBodySize(cped, clamped);
+    if (ok) {
+        if (foundIdx >= 0) {
+            const float orig = g_bodySizeBackup[foundIdx].origSize.load(std::memory_order_relaxed);
+            if (std::fabs(clamped - orig) <= 1e-4f) {
+                g_bodySizeBackup[foundIdx].cped.store(0, std::memory_order_release);
+            } else {
+                g_bodySizeBackup[foundIdx].appliedScale.store(clamped, std::memory_order_release);
+            }
+        } else if (freeIdx >= 0 && capturedOrig > 0.0f) {
+            g_bodySizeBackup[freeIdx].origSize.store(capturedOrig, std::memory_order_relaxed);
+            g_bodySizeBackup[freeIdx].appliedScale.store(clamped, std::memory_order_relaxed);
+            g_bodySizeBackup[freeIdx].cped.store(cped, std::memory_order_release);
+        }
+    }
+    return ok;
+}
+
+inline bool openSkeletonFromCPed(uintptr_t cped, SkelView& s) {
+    s = {};
+    if (!isReady() || cped < 0x10000) return false;
+    uintptr_t vt = 0, fn = 0;
+    if (!rd(cped, vt) || !inImage(vt) || !rd(vt + 0xA8, fn) || !inImage(fn)) return false;
+    const uintptr_t obj = guardedVtableGetSkel(fn, cped);
+    if (obj < 0x10000) return false;
+
+    if (!rd(obj + 0x00, s.buf) || !rd(obj + 0x14, s.partCount) ||
+        !rd(obj + 0x1D0, s.n0) || !rd(obj + 0x1D4, s.totalBones) || !rd(obj + 0x1D8, s.n)) {
+        return false;
+    }
+    if (s.n <= 0 || s.n > 2048 || s.totalBones == 0 || s.totalBones > kMaxSkelBones ||
+        s.partCount == 0 || s.partCount > kMaxSkelParts || s.n0 > s.totalBones) {
+        return false;
+    }
+    const size_t minBufBytes = static_cast<size_t>(2 * s.n + 1) * 48 + static_cast<size_t>(s.totalBones) * 2;
+    if (!hooks::isReadable(s.buf, minBufBytes)) return false;
+    s.obj = obj;
+    return true;
+}
+
+inline bool openSkeleton(Ped ped, SkelView& s) {
+    const uintptr_t cped = resolvePed(ped);
+    return cped != 0 && openSkeletonFromCPed(cped, s);
+}
+
+inline int boneIndexByName(uintptr_t skelObj, const char* name) {
+    if (!isReady() || !name || !*name) return -1;
+    return guardedBoneIndex(skelObj, joaat(name));
+}
+
+inline int slotOfBone(const SkelView& s, int boneIdx) {
+    if (boneIdx < 0 || boneIdx >= static_cast<int>(s.totalBones)) return -1;
+    int16_t slot = -1;
+    if (!rd(s.slotTab() + static_cast<size_t>(boneIdx) * 2, slot)) return -1;
+    if (slot < 0 || slot >= s.n) return -1;
+    return static_cast<int>(slot);
+}
+
+inline int parentOfBone(const SkelView& s, int boneIdx) {
+    if (boneIdx < 0 || boneIdx >= static_cast<int>(s.totalBones)) return -1;
+    int16_t par = -1;
+    if (boneIdx < static_cast<int>(s.n0)) {
+        uintptr_t sd = 0, parTab = 0;
+        if (rd(s.obj + 0x18, sd) && sd > 0x10000 && rd(sd + 0x40, parTab) && parTab > 0x10000) {
+            rd(parTab + static_cast<size_t>(boneIdx) * 2, par);
+        }
+    } else {
+        uintptr_t extraPar = 0;
+        if (rd(s.obj + 0x198, extraPar) && extraPar > 0x10000) {
+            rd(extraPar + static_cast<size_t>(boneIdx - static_cast<int>(s.n0)) * 2, par);
+        }
+    }
+    return static_cast<int>(par);
+}
+
+// Reads all bones across all crSkeletonData parts and computes object-space bind pose transforms.
+inline bool readFullBindPose(const SkelView& s, std::vector<BoneInfo>& outBones) {
+    outBones.clear();
+    outBones.resize(s.totalBones);
+
+    uint32_t cursor = 0;
+    for (uint32_t part = 0; part < s.partCount && cursor < s.totalBones; ++part) {
+        uintptr_t sd = 0;
+        if (!rd(s.obj + 0x18 + static_cast<size_t>(part) * 8, sd) || sd < 0x10000) continue;
+        uintptr_t bonesPtr = 0;
+        uint16_t  numBones = 0;
+        if (!rd(sd + 0x28, bonesPtr) || bonesPtr < 0x10000 || !rd(sd + 0x6C, numBones)) continue;
+        if (numBones == 0 || numBones > kMaxSkelBones) continue;
+
+        for (uint16_t bi = 0; bi < numBones && cursor < s.totalBones; ++bi, ++cursor) {
+            RawBoneData raw{};
+            if (!rd(bonesPtr + static_cast<size_t>(bi) * sizeof(RawBoneData), raw)) continue;
+
+            BoneInfo& b = outBones[cursor];
+            b.globalIndex = static_cast<int>(cursor);
+            b.partIndex   = static_cast<int>(part);
+            b.slotIndex   = slotOfBone(s, static_cast<int>(cursor));
+            b.parentIndex = parentOfBone(s, static_cast<int>(cursor));
+            b.boneId      = raw.boneId;
+            b.dofs        = raw.dofs;
+
+            char nameBuf[128] = {};
+            if (guardedReadCString(raw.namePtr, nameBuf, sizeof(nameBuf)) && nameBuf[0] != '\0') {
+                b.name      = nameBuf;
+                b.nameJoaat = joaat(nameBuf);
+            }
+
+            for (int k = 0; k < 4; ++k) b.defRot[k]   = std::isfinite(raw.defRot[k]) ? raw.defRot[k] : (k == 3 ? 1.0f : 0.0f);
+            for (int k = 0; k < 3; ++k) b.defTrans[k] = std::isfinite(raw.defTrans[k]) ? raw.defTrans[k] : 0.0f;
+            for (int k = 0; k < 3; ++k) b.defScale[k] = std::isfinite(raw.defScale[k]) ? raw.defScale[k] : 1.0f;
+            qmath::normalize(b.defRot);
+        }
+    }
+
+    if (cursor == 0) return false;
+
+    // Memoized DFS to compute object-space bind rotations & positions cleanly regardless of parent order.
+    std::vector<uint8_t> state(s.totalBones, 0);  // 0=unvisited, 1=visiting, 2=done
+    auto computeObj = [&](auto&& self, int idx, int depth) -> void {
+        if (idx < 0 || idx >= static_cast<int>(s.totalBones)) return;
+        if (state[idx] == 2 || state[idx] == 1 || depth > 64) return;
+        state[idx] = 1;
+        BoneInfo& b = outBones[idx];
+        const int p = b.parentIndex;
+        if (p < 0 || p >= static_cast<int>(s.totalBones) || p == idx) {
+            std::memcpy(b.bindObjRot, b.defRot, 16);
+            std::memcpy(b.bindObjPos, b.defTrans, 12);
+        } else {
+            self(self, p, depth + 1);
+            const BoneInfo& par = outBones[p];
+            math::qmul(par.bindObjRot, b.defRot, b.bindObjRot);
+            qmath::normalize(b.bindObjRot);
+            float rotatedT[3];
+            math::qrot(par.bindObjRot, b.defTrans, rotatedT);
+            b.bindObjPos[0] = par.bindObjPos[0] + rotatedT[0];
+            b.bindObjPos[1] = par.bindObjPos[1] + rotatedT[1];
+            b.bindObjPos[2] = par.bindObjPos[2] + rotatedT[2];
+        }
+        state[idx] = 2;
+    };
+
+    for (uint32_t i = 0; i < s.totalBones; ++i) {
+        computeObj(computeObj, static_cast<int>(i), 0);
+    }
+    return true;
+}
+
+// Auto-calibrates GTA VI character basis C ([Right, Forward, Up]) & measures pelvisHeight from live bind pose.
+inline CalibratedBasis calibrateCharacterBasis(const SkelView& s, const std::vector<BoneInfo>& bones) {
+    CalibratedBasis cb{};
+
+    auto findBone = [&](const char* name) -> int {
+        const int ix = boneIndexByName(s.obj, name);
+        if (ix >= 0 && ix < static_cast<int>(bones.size())) return ix;
+        const uint32_t h = joaat(name);
+        for (const BoneInfo& b : bones) {
+            if (b.nameJoaat == h) return b.globalIndex;
+        }
+        return -1;
+    };
+
+    const int iPelvis = findBone("skel_pelvis");
+    const int iHead   = findBone("skel_head");
+    const int iLThigh = findBone("skel_l_thigh");
+    const int iRThigh = findBone("skel_r_thigh");
+    const int iLArm   = findBone("skel_l_upperarm");
+    const int iRArm   = findBone("skel_r_upperarm");
+    const int iLFoot  = findBone("skel_l_foot");
+    const int iRFoot  = findBone("skel_r_foot");
+    int iLToe = findBone("skel_l_toe0");
+    if (iLToe < 0) iLToe = findBone("skel_l_toe");
+    int iRToe = findBone("skel_r_toe0");
+    if (iRToe < 0) iRToe = findBone("skel_r_toe");
+
+    // 1. Up vector: snap to exact cardinal vertical (0,0,±1) to eliminate spine-lean pitch tilt
+    float U[3] = {0.0f, 0.0f, 1.0f};
+    if (iPelvis >= 0 && iHead >= 0) {
+        const float dz = bones[iHead].bindObjPos[2] - bones[iPelvis].bindObjPos[2];
+        if (dz < -0.05f) U[2] = -1.0f;
+    }
+
+    // 2. Right vector: L_thigh -> R_thigh (fallback: L_upperarm -> R_upperarm), projected horizontal
+    float R[3] = {1.0f, 0.0f, 0.0f};
+    if (iLThigh >= 0 && iRThigh >= 0) {
+        for (int k = 0; k < 3; ++k) R[k] = bones[iRThigh].bindObjPos[k] - bones[iLThigh].bindObjPos[k];
+    } else if (iLArm >= 0 && iRArm >= 0) {
+        for (int k = 0; k < 3; ++k) R[k] = bones[iRArm].bindObjPos[k] - bones[iLArm].bindObjPos[k];
+    }
+    const float rProj = math::vdot(R, U);
+    for (int k = 0; k < 3; ++k) R[k] -= U[k] * rProj;
+    if (!math::vnorm(R)) {
+        R[0] = 1.0f; R[1] = 0.0f; R[2] = 0.0f;
+    }
+
+    // 3. Forward = Up x Right (right-handed: X=Right, Y=Forward, Z=Up => Z x X = Y)
+    float F[3] = {0.0f, 1.0f, 0.0f};
+    math::vcross(U, R, F);
+    if (!math::vnorm(F)) {
+        F[0] = 0.0f; F[1] = 1.0f; F[2] = 0.0f;
+    }
+
+    // Cross-check Forward against foot -> toe vector
+    float toeDir[3] = {0.0f, 0.0f, 0.0f};
+    int toeCount = 0;
+    if (iLFoot >= 0 && iLToe >= 0) {
+        for (int k = 0; k < 3; ++k) toeDir[k] += bones[iLToe].bindObjPos[k] - bones[iLFoot].bindObjPos[k];
+        ++toeCount;
+    }
+    if (iRFoot >= 0 && iRToe >= 0) {
+        for (int k = 0; k < 3; ++k) toeDir[k] += bones[iRToe].bindObjPos[k] - bones[iRFoot].bindObjPos[k];
+        ++toeCount;
+    }
+    if (toeCount > 0 && math::vnorm(toeDir)) {
+        cb.toeForwardDot = math::vdot(F, toeDir);
+        if (cb.toeForwardDot < -0.15f) {
+            // Flip F and R together to maintain right-handed determinant +1
+            for (int k = 0; k < 3; ++k) { F[k] = -F[k]; R[k] = -R[k]; }
+            cb.toeForwardDot = -cb.toeForwardDot;
+        }
+    }
+
+    // Final re-orthogonalization: R = F x U
+    math::vcross(F, U, R);
+    math::vnorm(R);
+
+    std::memcpy(cb.right, R, 12);
+    std::memcpy(cb.forward, F, 12);
+    std::memcpy(cb.up, U, 12);
+    math::basisColsToQuat(R, F, U, cb.qBasis);
+    math::qconj(cb.qBasis, cb.qBasisInv);
+
+    // Measure GTA VI pelvis height & hip-mid pivot above true ground plane (sole):
+    // Prefer IK_L/R_Foot (sits directly on ground z=-1.00m), else Toe0 - 0.036m, else Foot - 0.098m.
+    const int iLIkFoot = findBone("ik_l_foot");
+    const int iRIkFoot = findBone("ik_r_foot");
+    if (iPelvis >= 0) {
+        const float pU = math::vdot(bones[iPelvis].bindObjPos, U);
+        float hipMid[3] = {
+            bones[iPelvis].bindObjPos[0],
+            bones[iPelvis].bindObjPos[1],
+            bones[iPelvis].bindObjPos[2],
+        };
+        if (iLThigh >= 0 && iRThigh >= 0) {
+            for (int k = 0; k < 3; ++k) {
+                hipMid[k] = 0.5f * (bones[iLThigh].bindObjPos[k] + bones[iRThigh].bindObjPos[k]);
+            }
+        }
+        const float hipToPelvObj[3] = {
+            bones[iPelvis].bindObjPos[0] - hipMid[0],
+            bones[iPelvis].bindObjPos[1] - hipMid[1],
+            bones[iPelvis].bindObjPos[2] - hipMid[2],
+        };
+        math::qrot(cb.qBasisInv, hipToPelvObj, cb.hipToPelvChar);
+
+        float groundU  = pU - 1.00f;
+        bool  hasGnd   = false;
+        if (iLIkFoot >= 0 && iRIkFoot >= 0) {
+            groundU = std::min(math::vdot(bones[iLIkFoot].bindObjPos, U),
+                               math::vdot(bones[iRIkFoot].bindObjPos, U));
+            hasGnd = true;
+        } else if (iLIkFoot >= 0) {
+            groundU = math::vdot(bones[iLIkFoot].bindObjPos, U);
+            hasGnd = true;
+        } else if (iRIkFoot >= 0) {
+            groundU = math::vdot(bones[iRIkFoot].bindObjPos, U);
+            hasGnd = true;
+        } else if (iLToe >= 0 || iRToe >= 0) {
+            float tu = (iLToe >= 0 && iRToe >= 0)
+                           ? std::min(math::vdot(bones[iLToe].bindObjPos, U),
+                                      math::vdot(bones[iRToe].bindObjPos, U))
+                           : math::vdot(bones[(iLToe >= 0) ? iLToe : iRToe].bindObjPos, U);
+            groundU = tu - 0.036f;
+            hasGnd = true;
+        } else if (iLFoot >= 0 || iRFoot >= 0) {
+            float fu = (iLFoot >= 0 && iRFoot >= 0)
+                           ? std::min(math::vdot(bones[iLFoot].bindObjPos, U),
+                                      math::vdot(bones[iRFoot].bindObjPos, U))
+                           : math::vdot(bones[(iLFoot >= 0) ? iLFoot : iRFoot].bindObjPos, U);
+            groundU = fu - 0.098f;
+            hasGnd = true;
+        }
+        if (hasGnd) {
+            const float h = pU - groundU;
+            if (std::isfinite(h) && h > 0.40f && h < 1.65f) {
+                cb.gtaPelvisHeight = h;
+            }
+            const float hs = math::vdot(hipMid, U) - groundU;
+            if (std::isfinite(hs) && hs >= 0.40f && hs <= 1.60f) {
+                cb.hipToSole = hs;
+            } else {
+                cb.hipToSole = cb.gtaPelvisHeight;
+            }
+        } else {
+            cb.hipToSole = cb.gtaPelvisHeight;
+        }
+
+        // Measure unscaled bind head & mouth heights above sole for Skyrim height normalization
+        if (iHead >= 0) {
+            const float hh = math::vdot(bones[iHead].bindObjPos, U) - groundU;
+            if (std::isfinite(hh) && hh >= 1.10f && hh <= 2.20f) {
+                cb.bindHeadHeight = hh;
+            }
+        }
+        int iLipUp = findBone("fb_retargeting_c_lipupper");
+        if (iLipUp < 0) iLipUp = findBone("fb_c_lipupper");
+        int iLipLo = findBone("fb_retargeting_c_liplower");
+        if (iLipLo < 0) iLipLo = findBone("fb_c_liplower");
+        if (iLipUp >= 0 && iLipLo >= 0) {
+            const float mh = 0.5f * (math::vdot(bones[iLipUp].bindObjPos, U) +
+                                     math::vdot(bones[iLipLo].bindObjPos, U)) - groundU;
+            if (std::isfinite(mh) && mh >= 1.05f && mh <= 2.15f) {
+                cb.bindMouthHeight = mh;
+            } else {
+                cb.bindMouthHeight = cb.bindHeadHeight - 0.015f;
+            }
+        } else {
+            cb.bindMouthHeight = cb.bindHeadHeight - 0.015f;
+        }
+    }
+    cb.calibrated = (iPelvis >= 0 && iHead >= 0);
+    return cb;
+}
+
+// ============================================================================
+//  Runtime Skeleton JSON Dumper
+// ============================================================================
+inline std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (static_cast<unsigned char>(c) >= 0x20) out.push_back(c);
+    }
+    return out;
+}
+
+inline bool dumpSkeletonToJson(Ped ped, const std::string& outPath, int* outBoneCount = nullptr) {
+    if (outBoneCount) *outBoneCount = 0;
+    SkelView sv{};
+    if (!openSkeleton(ped, sv)) return false;
+
+    std::vector<BoneInfo> bones;
+    if (!readFullBindPose(sv, bones)) return false;
+
+    const CalibratedBasis basis = calibrateCharacterBasis(sv, bones);
+    const uint64_t modelKey     = nat::getEntityModel(ped);
+    const bool isMale           = nat::isPedMale(ped);
+
+    std::ofstream f(outPath, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+
+    char line[512];
+    f << "{\n";
+    std::snprintf(line, sizeof(line),
+                  "  \"modelKey\": \"0x%016llX\",\n"
+                  "  \"isMale\": %s,\n"
+                  "  \"partCount\": %u,\n"
+                  "  \"n0\": %u,\n"
+                  "  \"totalBones\": %u,\n"
+                  "  \"posedSlots\": %d,\n",
+                  static_cast<unsigned long long>(modelKey),
+                  isMale ? "true" : "false",
+                  sv.partCount, sv.n0, sv.totalBones, sv.n);
+    f << line;
+
+    std::snprintf(line, sizeof(line),
+                  "  \"basis\": {\n"
+                  "    \"calibrated\": %s,\n"
+                  "    \"gtaPelvisHeight\": %.6f,\n"
+                  "    \"toeForwardDot\": %.6f,\n"
+                  "    \"right\": [%.6f, %.6f, %.6f],\n"
+                  "    \"forward\": [%.6f, %.6f, %.6f],\n"
+                  "    \"up\": [%.6f, %.6f, %.6f],\n"
+                  "    \"qBasis\": [%.6f, %.6f, %.6f, %.6f]\n"
+                  "  },\n",
+                  basis.calibrated ? "true" : "false",
+                  basis.gtaPelvisHeight, basis.toeForwardDot,
+                  basis.right[0], basis.right[1], basis.right[2],
+                  basis.forward[0], basis.forward[1], basis.forward[2],
+                  basis.up[0], basis.up[1], basis.up[2],
+                  basis.qBasis[0], basis.qBasis[1], basis.qBasis[2], basis.qBasis[3]);
+    f << line;
+
+    f << "  \"bones\": [\n";
+    for (size_t i = 0; i < bones.size(); ++i) {
+        const BoneInfo& b = bones[i];
+        std::snprintf(line, sizeof(line),
+                      "    {\"index\": %d, \"part\": %d, \"slot\": %d, \"parent\": %d, "
+                      "\"name\": \"%s\", \"joaat\": \"0x%08X\", \"boneId\": %u, \"dofs\": %u, "
+                      "\"defQ\": [%.6f, %.6f, %.6f, %.6f], "
+                      "\"defT\": [%.6f, %.6f, %.6f], "
+                      "\"defS\": [%.6f, %.6f, %.6f], "
+                      "\"bindObjQ\": [%.6f, %.6f, %.6f, %.6f], "
+                      "\"bindObjP\": [%.6f, %.6f, %.6f]}%s\n",
+                      b.globalIndex, b.partIndex, b.slotIndex, b.parentIndex,
+                      jsonEscape(b.name).c_str(), b.nameJoaat, b.boneId, b.dofs,
+                      b.defRot[0], b.defRot[1], b.defRot[2], b.defRot[3],
+                      b.defTrans[0], b.defTrans[1], b.defTrans[2],
+                      b.defScale[0], b.defScale[1], b.defScale[2],
+                      b.bindObjRot[0], b.bindObjRot[1], b.bindObjRot[2], b.bindObjRot[3],
+                      b.bindObjPos[0], b.bindObjPos[1], b.bindObjPos[2],
+                      (i + 1 < bones.size()) ? "," : "");
+        f << line;
+    }
+    f << "  ]\n}\n";
+    f.flush();
+
+    if (outBoneCount) *outBoneCount = static_cast<int>(bones.size());
+    return f.good();
+}
+
+// ============================================================================
+//  Lock-Free Triple-Buffered Multi-Actor Pose Playback Engine (up to 8 Actors)
+// ============================================================================
+struct MappedBoneEntry {
+    int16_t boneIdx                  = -1;
+    int16_t slotIdx                  = -1;
+    int16_t parentBoneIdx            = -1;
+    int16_t parentSlotIdx            = -1;
+    int16_t mappedAncestorEntry      = -1;  // nearest mapped ancestor in ActorPoseSlot::bones[], or -1
+    int16_t depth                    = 0;
+    uint8_t oanimSlotA               = 0;
+    uint8_t oanimSlotB               = 0;
+    float   blendT                   = 0.0f;
+    float   qBindObj[4]              = {0.0f, 0.0f, 0.0f, 1.0f};  // effective bind obj rot (incl. arm rest-align)
+    float   qParentBindObj[4]        = {0.0f, 0.0f, 0.0f, 1.0f};
+    float   qRelFromAncestorBind[4]  = {0.0f, 0.0f, 0.0f, 1.0f};  // inv(ancestor.bindObjRot) * parent.bindObjRot
+};
+
+struct FacialControlState {
+    float jawOpen       = 0.0f;  // 0..1
+    float eyeYaw        = 0.0f;  // -1..1 (radians scaled inside pose callback)
+    float eyePitch      = 0.0f;  // -1..1
+    float blink         = 0.0f;  // 0..1
+    float brow          = 0.0f;  // -1..1
+    float tongueOut     = 0.0f;  // 0..1 (protruded only when moodDrivesJaw == true)
+    bool  moodDrivesJaw = false;
+};
+
+struct PenisRig {
+    static constexpr int kBoneCount = 6;
+    int16_t boneIdx[kBoneCount]   = {-1, -1, -1, -1, -1, -1};
+    int16_t slotIdx[kBoneCount]   = {-1, -1, -1, -1, -1, -1};
+    float   defAngleZ[kBoneCount] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float   defRot[kBoneCount][4] = {
+        {0.0f, 0.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, 0.0f, 1.0f},
+    };
+    int16_t scrotumBoneIdx  = -1;
+    int16_t scrotumSlot     = -1;
+    float   scrotumDefQ[4]  = {0.0f, 0.0f, 0.0f, 1.0f};
+    float   scrotumDefT[3]  = {0.0f, 0.0f, 0.0f};
+    bool    hasPenis = false;
+    int     sosBend  = 0;      // -10 = flaccid, -9..+9 = erect (pitch = sosBend * 8 + 5 deg)
+    bool    isMale   = false;
+};
+
+static constexpr int kContactNodeCount  = 30;
+static constexpr int kContactJointCount = 25;
+
+enum ContactJoint : uint8_t {
+    CJOINT_L_PALM   = 22,
+    CJOINT_R_PALM   = 23,
+    CJOINT_HEAD_TOP = 24,
+};
+
+struct ContactNode {
+    int8_t  parNode        = -1;
+    uint8_t slotA          = 0;
+    uint8_t slotB          = 0;
+    bool    isSpineRoot    = false;
+    bool    isPelvis       = false;
+    bool    validBone      = false;
+    float   blendT         = 0.0f;
+    float   defT[3]        = {0.0f, 0.0f, 0.0f};
+    float   qEffBindObj[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+};
+
+struct ContactSpineLerp {
+    int8_t nodeA = -1;  // -1 = HipMid (0.5*(nodeP[22]+nodeP[26])), else ContactNode index [3..12]
+    int8_t nodeB = -1;
+    float  alpha = 0.0f;
+};
+
+struct ContactRigCache {
+    ContactNode      nodes[kContactNodeCount];
+    ContactSpineLerp spineMap[4] = {
+        { 3,  3, 0.0f},  // SLOT_SPINE0
+        { 6,  6, 0.0f},  // SLOT_SPINE1
+        { 9,  9, 0.0f},  // SLOT_SPINE2
+        {12, 12, 0.0f},  // SLOT_NECK
+    };
+    float       lPalmDefT[3]    = {0.0f, 0.0f, 0.0f};
+    float       rPalmDefT[3]    = {0.0f, 0.0f, 0.0f};
+    float       armLenL[2]      = {0.0f, 0.0f};
+    float       armLenR[2]      = {0.0f, 0.0f};
+    float       headCrownOffset = 0.14f;
+    bool        valid           = false;
+};
+
+// Canonical Skyrim spine height fractions along [HipMid -> Neck] (0.0 -> 0.6296m):
+// Spine0 = 8.55%, Spine1 = 27.94%, Spine2 = 50.24%, Neck = 100.0%
+static constexpr float kSkySpineFracs[4]   = {0.0855f, 0.2794f, 0.5024f, 1.0000f};
+// Canonical Skyrim shoulder positions relative to HipMid (meters at Skyrim scale 1.0)
+static constexpr float kSkyLShldrRelHip[3] = {-0.1858f, -0.1118f, +0.5342f};
+static constexpr float kSkyRShldrRelHip[3] = {+0.1858f, -0.1118f, +0.5342f};
+static constexpr float kClavTargetBlendW   = 0.85f;
+
+// Fix #2 helper: height-proportional spine blend weights for SKEL_Spine0..6
+inline void computeSpineHeightBlend(float boneCharZ,
+                                    float hipCharZ,
+                                    float neckCharZ,
+                                    size_t spineIdx,
+                                    size_t spineCount,
+                                    uint8_t& outSlotA,
+                                    uint8_t& outSlotB,
+                                    float& outBlendT) {
+    const float torsoH = neckCharZ - hipCharZ;
+    if (std::isfinite(torsoH) && torsoH > 0.05f) {
+        const float hf = (boneCharZ - hipCharZ) / torsoH;
+        if (hf <= kSkySpineFracs[0]) {
+            outSlotA  = static_cast<uint8_t>(SLOT_SPINE0);
+            outSlotB  = static_cast<uint8_t>(SLOT_SPINE0);
+            outBlendT = 0.0f;
+        } else if (hf <= kSkySpineFracs[1]) {
+            outSlotA  = static_cast<uint8_t>(SLOT_SPINE0);
+            outSlotB  = static_cast<uint8_t>(SLOT_SPINE1);
+            outBlendT = (hf - kSkySpineFracs[0]) / (kSkySpineFracs[1] - kSkySpineFracs[0]);
+        } else if (hf <= kSkySpineFracs[2]) {
+            outSlotA  = static_cast<uint8_t>(SLOT_SPINE1);
+            outSlotB  = static_cast<uint8_t>(SLOT_SPINE2);
+            outBlendT = (hf - kSkySpineFracs[1]) / (kSkySpineFracs[2] - kSkySpineFracs[1]);
+        } else {
+            outSlotA  = static_cast<uint8_t>(SLOT_SPINE2);
+            outSlotB  = static_cast<uint8_t>(SLOT_SPINE2);
+            outBlendT = 0.0f;
+        }
+        return;
+    }
+    const float u = (spineCount > 1) ? (static_cast<float>(spineIdx) / static_cast<float>(spineCount - 1)) : 0.0f;
+    if (u <= 0.5f) {
+        outSlotA  = static_cast<uint8_t>(SLOT_SPINE0);
+        outSlotB  = static_cast<uint8_t>(SLOT_SPINE1);
+        outBlendT = u * 2.0f;
+    } else {
+        outSlotA  = static_cast<uint8_t>(SLOT_SPINE1);
+        outSlotB  = static_cast<uint8_t>(SLOT_SPINE2);
+        outBlendT = (u - 0.5f) * 2.0f;
+    }
+}
+
+// Fix #3 helper: target-shoulder clavicle rest alignment (post-spine align, scale-invariant)
+inline bool computeTargetClavicleAlignGta(const float qBasis[4],
+                                         const float qBasisInv[4],
+                                         const float qAlignSpineGta[4],
+                                         const float spinePivotObj[3],
+                                         const float hipMidObj[3],
+                                         const float clavBindObj[3],
+                                         const float uarmBindObj[3],
+                                         const float skyShldrRelHip[3],
+                                         float normH,
+                                         float blendW,
+                                         float outQ[4]) {
+    outQ[0] = 0.0f; outQ[1] = 0.0f; outQ[2] = 0.0f; outQ[3] = 1.0f;
+    if (!std::isfinite(normH) || normH < 0.25f) return false;
+
+    float vRawObj[3] = {
+        uarmBindObj[0] - clavBindObj[0],
+        uarmBindObj[1] - clavBindObj[1],
+        uarmBindObj[2] - clavBindObj[2],
+    };
+    if (!math::vnorm(vRawObj)) return false;
+    float vRawChar[3];
+    math::qrot(qBasisInv, vRawObj, vRawChar);
+
+    // Clavicle root position after qAlignSpineGta pivots SKEL_Spine0..6 around spinePivotObj
+    const float dClavObj[3] = {
+        clavBindObj[0] - spinePivotObj[0],
+        clavBindObj[1] - spinePivotObj[1],
+        clavBindObj[2] - spinePivotObj[2],
+    };
+    float rotDClavObj[3];
+    math::qrot(qAlignSpineGta, dClavObj, rotDClavObj);
+    const float clavRelObj[3] = {
+        (spinePivotObj[0] + rotDClavObj[0]) - hipMidObj[0],
+        (spinePivotObj[1] + rotDClavObj[1]) - hipMidObj[1],
+        (spinePivotObj[2] + rotDClavObj[2]) - hipMidObj[2],
+    };
+    float clavRelChar[3];
+    math::qrot(qBasisInv, clavRelObj, clavRelChar);
+
+    float vTgtChar[3] = {
+        skyShldrRelHip[0] * normH - clavRelChar[0],
+        skyShldrRelHip[1] * normH - clavRelChar[1],
+        skyShldrRelHip[2] * normH - clavRelChar[2],
+    };
+    if (!math::vnorm(vTgtChar)) return false;
+
+    const float idQ[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float qFull[4], qBl[4], tmp[4];
+    math::shortestArcQuat(vRawChar, vTgtChar, qFull);
+    qmath::slerp(idQ, qFull, std::clamp(blendW, 0.0f, 1.0f), qBl);
+    math::qmul(qBasis, qBl, tmp);
+    math::qmul(tmp, qBasisInv, outQ);
+    qmath::normalize(outQ);
+    return true;
+}
+
+// Fix #1 helper: build 0-bias height-matched spine lerp table for ContactRigCache
+inline void buildContactSpineMap(const int8_t* chainNodes,
+                                 const float* chainFracs,
+                                 int chainCount,
+                                 ContactSpineLerp outMap[4]) {
+    if (!chainNodes || !chainFracs || chainCount < 2) {
+        outMap[0] = { 3,  3, 0.0f};
+        outMap[1] = { 6,  6, 0.0f};
+        outMap[2] = { 9,  9, 0.0f};
+        outMap[3] = {12, 12, 0.0f};
+        return;
+    }
+    for (int si = 0; si < 4; ++si) {
+        const float targetFrac = kSkySpineFracs[si];
+        bool placed = false;
+        for (int idx = 0; idx < chainCount - 1; ++idx) {
+            const float z0 = chainFracs[idx];
+            const float z1 = chainFracs[idx + 1];
+            if (z1 >= targetFrac - 1e-6f) {
+                const float denom = z1 - z0;
+                const float alpha = (denom > 1e-6f)
+                                        ? std::clamp((targetFrac - z0) / denom, 0.0f, 1.0f)
+                                        : 0.0f;
+                outMap[si] = {chainNodes[idx], chainNodes[idx + 1], alpha};
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            outMap[si] = {chainNodes[chainCount - 1], chainNodes[chainCount - 1], 0.0f};
+        }
+    }
+}
+
+struct ActorPoseSlot {
+    bool      active           = false;
+    uintptr_t skelObj          = 0;
+    int       posedSlots       = 0;
+    int       totalBones       = 0;
+
+    // Calibrated character basis, hip pivot & height scale
+    float     qBasis[4]        = {0.0f, 0.0f, 0.0f, 1.0f};
+    float     qBasisInv[4]     = {0.0f, 0.0f, 0.0f, 1.0f};
+    float     gtaPelvisHeight  = 1.02f;
+    float     hipToPelvChar[3] = {0.0f, 0.0f, 0.0f};
+    float     hipToSole        = 0.96f;
+    float     bindHeadHeight   = 1.6487f;
+    float     bindMouthHeight  = 1.6340f;
+    float     entityScale      = 1.0f;   // active GTA VI Body Size S_ent applied to CPed
+    float     actorScale       = 1.0f;   // Skyrim SceneActorDef::scale (e.g. 1.03 M, 1.00 F)
+    float     sceneScale       = 0.96f;  // shared isotropic scene scale
+    float     alignScale       = 1.0f;
+
+    // Root hierarchy (SKEL_Pelvis and SKEL_Spine_Root are siblings under SKEL_ROOT in GTA VI!)
+    int16_t   rootBoneIdx        = -1;
+    int16_t   rootSlot           = -1;
+    float     rootBindT[3]       = {0.0f, 0.0f, 0.0f};
+    float     rootBindRot[4]     = {0.0f, 0.0f, 0.0f, 1.0f};
+
+    int16_t   spineRootBoneIdx       = -1;
+    int16_t   spineRootSlot          = -1;
+    float     spineRootBindT[3]      = {0.0f, 0.0f, 0.0f};
+    float     spineRootBindRot[4]    = {0.0f, 0.0f, 0.0f, 1.0f};
+    float     spineRootBindObjQ[4]   = {0.0f, 0.0f, 0.0f, 1.0f};
+    float     spineRootParBindObjQ[4]= {0.0f, 0.0f, 0.0f, 1.0f};
+
+    int16_t   pelvisBoneIdx      = -1;
+    int16_t   pelvisSlot         = -1;
+    float     pelvisBindT[3]     = {0.0f, 0.0f, 0.0f};
+
+    // Watch_Root [534] is a direct child of SKEL_ROOT driven by pre-pose expressions;
+    // re-attach it to left wrist after SkeletonUpdate so watches stay on the wrist!
+    int16_t   watchRootBoneIdx   = -1;
+    int16_t   watchRootSlot      = -1;
+    int16_t   lWristSlot         = -1;
+
+    // Mapped bone chain (sorted topologically parent-before-child)
+    int             boneCount  = 0;
+    MappedBoneEntry bones[kMaxMappedBones];
+
+    // Facial bone slots & indices for additive expressions (+ crFrame writeback)
+    int16_t   retargetJawBoneIdx = -1;
+    int16_t   retargetJawSlot    = -1;
+    int16_t   lEyeBoneIdx        = -1;
+    int16_t   lEyeSlot           = -1;
+    int16_t   rEyeBoneIdx        = -1;
+    int16_t   rEyeSlot           = -1;
+    int16_t   lLidBoneIdx        = -1;
+    int16_t   lLidUpperSlot      = -1;
+    int16_t   rLidBoneIdx        = -1;
+    int16_t   rLidUpperSlot      = -1;
+    bool      lidIsRetarget      = false;  // FB_Retargeting_* uses local +Y up; fb_l_lid_upper uses +Z
+    float     lLidBindT[3]       = {0.0f, 0.0f, 0.0f};
+    float     rLidBindT[3]       = {0.0f, 0.0f, 0.0f};
+    int16_t   lBrowBoneIdx       = -1;
+    int16_t   lBrowSlot          = -1;
+    int16_t   rBrowBoneIdx       = -1;
+    int16_t   rBrowSlot          = -1;
+    float     lBrowBindT[3]      = {0.0f, 0.0f, 0.0f};
+    float     rBrowBindT[3]      = {0.0f, 0.0f, 0.0f};
+    int16_t   tongueBoneIdx[3]   = {-1, -1, -1};
+    int16_t   tongueSlot[3]      = {-1, -1, -1};
+    float     tongueDefT[3][3]   = {
+        {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+    };
+    float     tongueDefQ[3][4]   = {
+        {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f},
+    };
+
+    // Active clip & crossfade source (raw pointers kept alive by ActivePoseState::keepAlive[])
+    const OAnimClip* clip      = nullptr;
+    const OAnimClip* prevClip  = nullptr;
+
+    // Continuous playback clock (anchor-based so pose thread evaluates at full render FPS)
+    double    anchorQpcSec     = 0.0;
+    float     anchorClipTime   = 0.0f;
+    float     prevClipTime     = 0.0f;
+    double    fadeStartQpcSec  = 0.0;
+    float     fadeDurationSec  = 0.0f;
+    float     speed            = 1.0f;
+    bool      looping          = true;
+    bool      playing          = true;
+
+    // Per-actor alignment offsets & entity-anchored root tracking (shared 1:1 world space across all actors)
+    float     offsetX            = 0.0f;
+    float     offsetY            = 0.0f;
+    float     heightOffset       = 0.0f;
+    bool      useEntityRootPos   = false;
+    float     entityRootChar[3]  = {0.0f, 0.0f, 0.98f};  // static mean target pelvis in canonical char space (scaled + hip-pivot)
+
+    // Scene-local offset & yaw relative to sceneOrigin/sceneRad (actor.offset + live Alignment Editor)
+    float     sceneLocalOff[3]   = {0.0f, 0.0f, 0.0f};
+    float     sceneLocalYawRad   = 0.0f;
+
+    FacialControlState facial{};
+    PenisRig           penis{};
+    ContactRigCache    contactRig{};
+
+    // Soft-tissue & garment-morph bones (SEC_*, BM_*, MH_*, RB_*, GM_* — excluding penis/scrotum):
+    //   - SEC_*/BM_*/MH_*/RB_* (isGarment=0): lock rot+trans to bind pose + EMA damp scale (tau=0.40s)
+    //   - GM_* (isGarment=1): EMA damp runtime rot+trans+scale (tau=0.40s) to preserve sleeve/fit offsets!
+    static constexpr int kMaxSoftBones = 600;
+    int16_t   softBoneCount                    = 0;
+    int16_t   softBoneSlot[kMaxSoftBones]      = {};
+    uint8_t   softBoneIsGarment[kMaxSoftBones] = {};
+    float     softBoneDefQ[kMaxSoftBones][4]   = {};
+    float     softBoneDefT[kMaxSoftBones][3]   = {};
+};
+static_assert(std::is_trivially_destructible_v<ActorPoseSlot>,
+              "ActorPoseSlot must be trivially destructible for in-place reset");
+
+inline void computeTargetPelvChar(const ActorPoseSlot& a,
+                                  const float rootPos[3],
+                                  const float rootRotDelta[4],
+                                  float out[3]) {
+    const float S       = (a.entityScale > 0.25f) ? a.entityScale : 1.0f;
+    const float worldSc = a.sceneScale * a.actorScale * a.alignScale;
+    const float scaledHtp[3] = {
+        a.hipToPelvChar[0] * S,
+        a.hipToPelvChar[1] * S,
+        a.hipToPelvChar[2] * S,
+    };
+    float pivChar[3];
+    math::qrot(rootRotDelta, scaledHtp, pivChar);
+    out[0] = rootPos[0] * worldSc + pivChar[0];
+    out[1] = rootPos[1] * worldSc + pivChar[1];
+    out[2] = rootPos[2] * worldSc + pivChar[2];
+}
+
+struct ActivePoseState {
+    uint32_t      publishGen = 0;
+    int           actorCount = 0;
+    ActorPoseSlot actors[kMaxActors];
+    // Retains ownership of all referenced OAnimClip objects for this buffer's lifetime
+    std::shared_ptr<const OAnimClip> keepAlive[kMaxActors * 2];
+};
+
+inline ActivePoseState*              g_ring[3]    = {nullptr, nullptr, nullptr};
+inline std::atomic<ActivePoseState*> g_liveState{nullptr};
+inline std::atomic<uint32_t>         g_publishGen{0};
+inline int                           g_nextRing   = 0;
+
+inline ActivePoseState* acquireWriteBuffer() {
+    if (!g_ring[0]) {
+        for (int i = 0; i < 3; ++i) g_ring[i] = new ActivePoseState();
+    }
+    ActivePoseState* buf = g_ring[g_nextRing];
+    g_nextRing = (g_nextRing + 1) % 3;
+    return buf;
+}
+
+inline void publishState(ActivePoseState* buf) {
+    buf->publishGen = g_publishGen.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    g_liveState.store(buf, std::memory_order_release);
+}
+
+inline void clearAllActors() {
+    ActivePoseState* buf = acquireWriteBuffer();
+    buf->actorCount = 0;
+    for (int i = 0; i < kMaxActors; ++i) {
+        buf->actors[i].active = false;
+        buf->actors[i].skelObj = 0;
+        buf->actors[i].clip = nullptr;
+        buf->actors[i].prevClip = nullptr;
+    }
+    for (auto& sp : buf->keepAlive) sp.reset();
+    publishState(buf);
+}
+
+// Evaluates current playback time of an ActorPoseSlot at QPC timestamp `nowSec`.
+inline float evalActorClipTime(const ActorPoseSlot& a, double nowSec) {
+    if (!a.clip) return 0.0f;
+    const float dur = a.clip->duration();
+    float t = a.anchorClipTime;
+    if (a.playing) {
+        t += static_cast<float>(nowSec - a.anchorQpcSec) * a.speed;
+    }
+    if (a.looping && dur > 1e-4f) {
+        t = std::fmod(t, dur);
+        if (t < 0.0f) t += dur;
+    } else {
+        t = std::clamp(t, 0.0f, dur);
+    }
+    return t;
+}
+
+// ============================================================================
+//  Bone Mapping Builder (binds a Ped's live crSkeleton to an ActorPoseSlot)
+// ============================================================================
+struct DirectSlotMap {
+    OAnimSlot   slot;
+    const char* primary;
+    const char* fallback;
+};
+
+static constexpr DirectSlotMap kDirectBoneMap[] = {
+    {SLOT_PELVIS,     "skel_pelvis",     nullptr},
+    {SLOT_HEAD,       "skel_head",       nullptr},
+
+    {SLOT_L_CLAVICLE, "skel_l_clavicle", nullptr},
+    {SLOT_L_UPPERARM, "skel_l_upperarm", nullptr},
+    {SLOT_L_FOREARM,  "skel_l_forearm",  nullptr},
+    {SLOT_L_HAND,     "skel_l_hand",     nullptr},
+
+    {SLOT_R_CLAVICLE, "skel_r_clavicle", nullptr},
+    {SLOT_R_UPPERARM, "skel_r_upperarm", nullptr},
+    {SLOT_R_FOREARM,  "skel_r_forearm",  nullptr},
+    {SLOT_R_HAND,     "skel_r_hand",     nullptr},
+
+    {SLOT_L_THIGH,    "skel_l_thigh",    nullptr},
+    {SLOT_L_CALF,     "skel_l_calf",     nullptr},
+    {SLOT_L_FOOT,     "skel_l_foot",     nullptr},
+    {SLOT_L_TOE0,     "skel_l_toe0",     "skel_l_toe"},
+
+    {SLOT_R_THIGH,    "skel_r_thigh",    nullptr},
+    {SLOT_R_CALF,     "skel_r_calf",     nullptr},
+    {SLOT_R_FOOT,     "skel_r_foot",     nullptr},
+    {SLOT_R_TOE0,     "skel_r_toe0",     "skel_r_toe"},
+
+    // Left fingers (RAGE naming: finger00..02=thumb; finger10/20/30/40 are palm metacarpals —
+    // leave them unmapped so they inherit SKEL_L_Hand rigidly, and map phalanges to *1..*3!)
+    {SLOT_L_THUMB0,   "skel_l_finger00", "skel_l_thumb0"},
+    {SLOT_L_THUMB1,   "skel_l_finger01", "skel_l_thumb1"},
+    {SLOT_L_THUMB2,   "skel_l_finger02", "skel_l_thumb2"},
+    {SLOT_L_INDEX0,   "skel_l_finger11", "skel_l_index0"},
+    {SLOT_L_INDEX1,   "skel_l_finger12", "skel_l_index1"},
+    {SLOT_L_INDEX2,   "skel_l_finger13", "skel_l_index2"},
+    {SLOT_L_MIDDLE0,  "skel_l_finger21", "skel_l_middle0"},
+    {SLOT_L_MIDDLE1,  "skel_l_finger22", "skel_l_middle1"},
+    {SLOT_L_MIDDLE2,  "skel_l_finger23", "skel_l_middle2"},
+    {SLOT_L_RING0,    "skel_l_finger31", "skel_l_ring0"},
+    {SLOT_L_RING1,    "skel_l_finger32", "skel_l_ring1"},
+    {SLOT_L_RING2,    "skel_l_finger33", "skel_l_ring2"},
+    {SLOT_L_PINKY0,   "skel_l_finger41", "skel_l_pinky0"},
+    {SLOT_L_PINKY1,   "skel_l_finger42", "skel_l_pinky1"},
+    {SLOT_L_PINKY2,   "skel_l_finger43", "skel_l_pinky2"},
+
+    // Right fingers
+    {SLOT_R_THUMB0,   "skel_r_finger00", "skel_r_thumb0"},
+    {SLOT_R_THUMB1,   "skel_r_finger01", "skel_r_thumb1"},
+    {SLOT_R_THUMB2,   "skel_r_finger02", "skel_r_thumb2"},
+    {SLOT_R_INDEX0,   "skel_r_finger11", "skel_r_index0"},
+    {SLOT_R_INDEX1,   "skel_r_finger12", "skel_r_index1"},
+    {SLOT_R_INDEX2,   "skel_r_finger13", "skel_r_index2"},
+    {SLOT_R_MIDDLE0,  "skel_r_finger21", "skel_r_middle0"},
+    {SLOT_R_MIDDLE1,  "skel_r_finger22", "skel_r_middle1"},
+    {SLOT_R_MIDDLE2,  "skel_r_finger23", "skel_r_middle2"},
+    {SLOT_R_RING0,    "skel_r_finger31", "skel_r_ring0"},
+    {SLOT_R_RING1,    "skel_r_finger32", "skel_r_ring1"},
+    {SLOT_R_RING2,    "skel_r_finger33", "skel_r_ring2"},
+    {SLOT_R_PINKY0,   "skel_r_finger41", "skel_r_pinky0"},
+    {SLOT_R_PINKY1,   "skel_r_finger42", "skel_r_pinky1"},
+    {SLOT_R_PINKY2,   "skel_r_finger43", "skel_r_pinky2"},
+};
+
+inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* outBasis = nullptr) {
+    new (&outSlot) ActorPoseSlot();  // In-place reset avoids 8.5 KB temporary on script fiber stack
+    SkelView sv{};
+    if (!openSkeleton(ped, sv)) return false;
+
+    std::vector<BoneInfo> allBones;
+    if (!readFullBindPose(sv, allBones)) return false;
+
+    const CalibratedBasis basis = calibrateCharacterBasis(sv, allBones);
+    if (outBasis) *outBasis = basis;
+
+    outSlot.skelObj         = sv.obj;
+    outSlot.posedSlots      = sv.n;
+    outSlot.totalBones      = static_cast<int>(sv.totalBones);
+    outSlot.gtaPelvisHeight = basis.gtaPelvisHeight;
+    outSlot.hipToSole       = basis.hipToSole;
+    outSlot.bindHeadHeight  = basis.bindHeadHeight;
+    outSlot.bindMouthHeight = basis.bindMouthHeight;
+    outSlot.sceneScale      = basis.sceneScale;
+    outSlot.alignScale      = basis.alignScale;
+    std::memcpy(outSlot.hipToPelvChar, basis.hipToPelvChar, 12);
+    std::memcpy(outSlot.qBasis, basis.qBasis, 16);
+    std::memcpy(outSlot.qBasisInv, basis.qBasisInv, 16);
+
+    auto findBone = [&](const char* primary, const char* fallback = nullptr) -> int {
+        if (primary) {
+            const int ix = boneIndexByName(sv.obj, primary);
+            if (ix >= 0 && ix < static_cast<int>(allBones.size())) return ix;
+        }
+        if (fallback) {
+            const int ix = boneIndexByName(sv.obj, fallback);
+            if (ix >= 0 && ix < static_cast<int>(allBones.size())) return ix;
+        }
+        return -1;
+    };
+
+    // Capture SKEL_ROOT & SKEL_Spine_Root (siblings of SKEL_Pelvis under SKEL_ROOT)
+    if (const int iRoot = findBone("skel_root"); iRoot >= 0) {
+        outSlot.rootBoneIdx = static_cast<int16_t>(iRoot);
+        outSlot.rootSlot    = static_cast<int16_t>(allBones[iRoot].slotIndex);
+        std::memcpy(outSlot.rootBindT, allBones[iRoot].defTrans, 12);
+        std::memcpy(outSlot.rootBindRot, allBones[iRoot].defRot, 16);
+    }
+    if (const int iSpRoot = findBone("skel_spine_root"); iSpRoot >= 0) {
+        outSlot.spineRootBoneIdx = static_cast<int16_t>(iSpRoot);
+        outSlot.spineRootSlot    = static_cast<int16_t>(allBones[iSpRoot].slotIndex);
+        std::memcpy(outSlot.spineRootBindT, allBones[iSpRoot].defTrans, 12);
+        std::memcpy(outSlot.spineRootBindRot, allBones[iSpRoot].defRot, 16);
+        std::memcpy(outSlot.spineRootBindObjQ, allBones[iSpRoot].bindObjRot, 16);
+        const int spPar = allBones[iSpRoot].parentIndex;
+        if (spPar >= 0 && spPar < static_cast<int>(allBones.size())) {
+            std::memcpy(outSlot.spineRootParBindObjQ, allBones[spPar].bindObjRot, 16);
+        }
+    }
+
+    // Compute per-limb rest-pose alignment quaternions in GTA object space so GTA VI's wide 49° A-pose
+    // arms match Skyrim's natural ~12° hanging-arm canonical bind pose (eliminates ~40° arm/shoulder offset).
+    auto computeLimbAlignGta = [&](const char* parentName, const char* childName,
+                                   float skyX, float skyY, float skyZ, float outQ[4]) {
+        outQ[0] = 0.0f; outQ[1] = 0.0f; outQ[2] = 0.0f; outQ[3] = 1.0f;
+        const int ip = findBone(parentName);
+        const int ic = findBone(childName);
+        if (ip < 0 || ic < 0) return;
+        float vGta[3] = {
+            allBones[ic].bindObjPos[0] - allBones[ip].bindObjPos[0],
+            allBones[ic].bindObjPos[1] - allBones[ip].bindObjPos[1],
+            allBones[ic].bindObjPos[2] - allBones[ip].bindObjPos[2],
+        };
+        if (!math::vnorm(vGta)) return;
+        float vCan[3];
+        math::qrot(basis.qBasisInv, vGta, vCan);
+        const float vSky[3] = {skyX, skyY, skyZ};
+        float qAlignChar[4], tmp[4];
+        math::shortestArcQuat(vCan, vSky, qAlignChar);
+        math::qmul(basis.qBasis, qAlignChar, tmp);
+        math::qmul(tmp, basis.qBasisInv, outQ);
+        qmath::normalize(outQ);
+    };
+
+    // 2-vector basis alignment for UpperArm, Forearm, and Hand (eliminates elbow/palm roll & wrist bend error)
+    const float idQ[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    auto computeTwoVecAlignGta = [&](const char* fwdFrom, const char* fwdTo,
+                                     const char* sideFrom, const char* sideTo,
+                                     const float skyFwd[3], const float skySide[3],
+                                     float outQ[4]) -> bool {
+        outQ[0] = 0.0f; outQ[1] = 0.0f; outQ[2] = 0.0f; outQ[3] = 1.0f;
+        const int iFF = findBone(fwdFrom);
+        const int iFT = findBone(fwdTo);
+        if (iFF < 0 || iFT < 0) return false;
+        float vFwdGta[3] = {
+            allBones[iFT].bindObjPos[0] - allBones[iFF].bindObjPos[0],
+            allBones[iFT].bindObjPos[1] - allBones[iFF].bindObjPos[1],
+            allBones[iFT].bindObjPos[2] - allBones[iFF].bindObjPos[2],
+        };
+        if (!math::vnorm(vFwdGta)) return false;
+        float vFwdCan[3];
+        math::qrot(basis.qBasisInv, vFwdGta, vFwdCan);
+
+        float qAlignChar[4];
+        bool usedTwoVec = false;
+        const int iSF = findBone(sideFrom);
+        const int iST = findBone(sideTo);
+        if (iSF >= 0 && iST >= 0) {
+            float vSideGta[3] = {
+                allBones[iST].bindObjPos[0] - allBones[iSF].bindObjPos[0],
+                allBones[iST].bindObjPos[1] - allBones[iSF].bindObjPos[1],
+                allBones[iST].bindObjPos[2] - allBones[iSF].bindObjPos[2],
+            };
+            if (math::vnorm(vSideGta)) {
+                float vSideCan[3];
+                math::qrot(basis.qBasisInv, vSideGta, vSideCan);
+                math::twoVecAlignQuat(vFwdCan, vSideCan, skyFwd, skySide, qAlignChar);
+                usedTwoVec = true;
+            }
+        }
+        if (!usedTwoVec) {
+            math::shortestArcQuat(vFwdCan, skyFwd, qAlignChar);
+        }
+        float tmp[4];
+        math::qmul(basis.qBasis, qAlignChar, tmp);
+        math::qmul(tmp, basis.qBasisInv, outQ);
+        qmath::normalize(outQ);
+        return true;
+    };
+
+    // Canonical Skyrim bind directions (OStim1PStandingM_0.hkx frame 0)
+    const float skyLUArm[3]  = {-0.205190f, -0.117731f, -0.971615f};
+    const float skyRUArm[3]  = {+0.205190f, -0.117731f, -0.971615f};
+    const float skyLFArm[3]  = {-0.226125f, +0.455965f, -0.860792f};
+    const float skyRFArm[3]  = {+0.226125f, +0.455965f, -0.860792f};
+    const float skyLHand[3]  = {-0.131281f, +0.258857f, -0.956953f};
+    const float skyRHand[3]  = {+0.131281f, +0.258857f, -0.956953f};
+    const float skyLPalmS[3] = {+0.233422f, +0.972265f, +0.014668f};  // L_F40 -> L_F10
+    const float skyRPalmS[3] = {-0.233422f, +0.972265f, +0.014668f};  // R_F40 -> R_F10
+
+    float qAlignLUArm[4], qAlignRUArm[4], qAlignLFArm[4], qAlignRFArm[4];
+    computeTwoVecAlignGta("skel_l_upperarm", "skel_l_forearm", "skel_l_forearm",  "skel_l_hand",     skyLUArm, skyLFArm,  qAlignLUArm);
+    computeTwoVecAlignGta("skel_r_upperarm", "skel_r_forearm", "skel_r_forearm",  "skel_r_hand",     skyRUArm, skyRFArm,  qAlignRUArm);
+    computeTwoVecAlignGta("skel_l_forearm",  "skel_l_hand",    "skel_l_finger41", "skel_l_finger11", skyLFArm, skyLPalmS, qAlignLFArm);
+    computeTwoVecAlignGta("skel_r_forearm",  "skel_r_hand",    "skel_r_finger41", "skel_r_finger11", skyRFArm, skyRPalmS, qAlignRFArm);
+
+    float qAlignLHand[4], qAlignRHand[4];
+    if (!computeTwoVecAlignGta("skel_l_hand", "skel_l_finger21", "skel_l_finger41", "skel_l_finger11", skyLHand, skyLPalmS, qAlignLHand)) {
+        std::memcpy(qAlignLHand, qAlignLFArm, 16);
+    }
+    if (!computeTwoVecAlignGta("skel_r_hand", "skel_r_finger21", "skel_r_finger41", "skel_r_finger11", skyRHand, skyRPalmS, qAlignRHand)) {
+        std::memcpy(qAlignRHand, qAlignRFArm, 16);
+    }
+
+    // 0.50x spine bind-posture alignment (applied ONLY to SKEL_Spine0..6 so Pelvis stays 0.00cm exact
+    // while upper torso/head match Skyrim's natural backward thoracic curvature)
+    float qAlignSpineGta[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    int iSpNeck = findBone("skel_neck2");
+    if (iSpNeck < 0) iSpNeck = findBone("skel_neck1");
+    if (iSpNeck < 0) iSpNeck = findBone("skel_neck0");
+    if (iSpNeck < 0) iSpNeck = findBone("skel_head");
+    const int iSpLThigh = findBone("skel_l_thigh");
+    const int iSpRThigh = findBone("skel_r_thigh");
+    float hipMidObj[3]  = {0.0f, 0.0f, 0.0f};
+    float hipMidChar[3] = {0.0f, 0.0f, 0.0f};
+    float neckCharZ     = 0.0f;
+    bool  hasHipMid     = false;
+    bool  hasHipNeck    = false;
+    if (iSpLThigh >= 0 && iSpRThigh >= 0) {
+        hipMidObj[0] = 0.5f * (allBones[iSpLThigh].bindObjPos[0] + allBones[iSpRThigh].bindObjPos[0]);
+        hipMidObj[1] = 0.5f * (allBones[iSpLThigh].bindObjPos[1] + allBones[iSpRThigh].bindObjPos[1]);
+        hipMidObj[2] = 0.5f * (allBones[iSpLThigh].bindObjPos[2] + allBones[iSpRThigh].bindObjPos[2]);
+        math::qrot(basis.qBasisInv, hipMidObj, hipMidChar);
+        hasHipMid = true;
+    } else if (const int iSpPelv = findBone("skel_pelvis"); iSpPelv >= 0) {
+        std::memcpy(hipMidObj, allBones[iSpPelv].bindObjPos, 12);
+        math::qrot(basis.qBasisInv, hipMidObj, hipMidChar);
+        hasHipMid = true;
+    }
+    if (iSpNeck >= 0 && hasHipMid) {
+        float neckChar[3];
+        math::qrot(basis.qBasisInv, allBones[iSpNeck].bindObjPos, neckChar);
+        neckCharZ  = neckChar[2];
+        hasHipNeck = true;
+
+        float gtaHipToNeckObj[3] = {
+            allBones[iSpNeck].bindObjPos[0] - hipMidObj[0],
+            allBones[iSpNeck].bindObjPos[1] - hipMidObj[1],
+            allBones[iSpNeck].bindObjPos[2] - hipMidObj[2],
+        };
+        if (math::vnorm(gtaHipToNeckObj)) {
+            float gtaHipToNeckChar[3];
+            math::qrot(basis.qBasisInv, gtaHipToNeckObj, gtaHipToNeckChar);
+            const float skyHipToNeckChar[3] = {-0.001029f, -0.131032f, +0.991378f};
+            float qSpineRaw[4], qSpineHalf[4], tmp[4];
+            math::shortestArcQuat(gtaHipToNeckChar, skyHipToNeckChar, qSpineRaw);
+            qmath::slerp(idQ, qSpineRaw, 0.50f, qSpineHalf);
+            math::qmul(basis.qBasis, qSpineHalf, tmp);
+            math::qmul(tmp, basis.qBasisInv, qAlignSpineGta);
+            qmath::normalize(qAlignSpineGta);
+        }
+    }
+
+    // Collect GTA VI spine bones early so Fix #3 can pivot around SKEL_Spine0 bind pos
+    static const char* const kSpineNames[7] = {
+        "skel_spine0", "skel_spine1", "skel_spine2", "skel_spine3",
+        "skel_spine4", "skel_spine5", "skel_spine6",
+    };
+    std::vector<int> spineBones;
+    for (const char* nm : kSpineNames) {
+        const int bi = findBone(nm);
+        if (bi >= 0) spineBones.push_back(bi);
+    }
+
+    // Fix #3: Target-shoulder clavicle alignment (post-spine, scale-invariant for both M & F peds!)
+    float qAlignLClav[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float qAlignRClav[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    {
+        constexpr float kSkyHipH   = 0.981864f;
+        constexpr float kSkyMouthH = 1.6641f;
+        const float normH = std::clamp(
+            0.5f * (basis.hipToSole / kSkyHipH + basis.bindMouthHeight / kSkyMouthH),
+            0.75f, 1.25f);
+        const float* spinePivotObj = (!spineBones.empty()) ? allBones[spineBones[0]].bindObjPos : hipMidObj;
+        const int iLClav = findBone("skel_l_clavicle");
+        const int iLUArm = findBone("skel_l_upperarm");
+        const int iRClav = findBone("skel_r_clavicle");
+        const int iRUArm = findBone("skel_r_upperarm");
+
+        bool okL = false, okR = false;
+        if (hasHipMid && iLClav >= 0 && iLUArm >= 0) {
+            okL = computeTargetClavicleAlignGta(basis.qBasis, basis.qBasisInv, qAlignSpineGta,
+                                                spinePivotObj, hipMidObj,
+                                                allBones[iLClav].bindObjPos, allBones[iLUArm].bindObjPos,
+                                                kSkyLShldrRelHip, normH, kClavTargetBlendW, qAlignLClav);
+        }
+        if (hasHipMid && iRClav >= 0 && iRUArm >= 0) {
+            okR = computeTargetClavicleAlignGta(basis.qBasis, basis.qBasisInv, qAlignSpineGta,
+                                                spinePivotObj, hipMidObj,
+                                                allBones[iRClav].bindObjPos, allBones[iRUArm].bindObjPos,
+                                                kSkyRShldrRelHip, normH, kClavTargetBlendW, qAlignRClav);
+        }
+        if (!okL) computeLimbAlignGta("skel_l_clavicle", "skel_l_upperarm", -0.803f, -0.540f, -0.252f, qAlignLClav);
+        if (!okR) computeLimbAlignGta("skel_r_clavicle", "skel_r_upperarm",  0.803f, -0.540f, -0.252f, qAlignRClav);
+    }
+
+    auto depthOf = [&](int boneIdx) -> int16_t {
+        int d = 0;
+        int cur = boneIdx;
+        while (cur >= 0 && cur < static_cast<int>(allBones.size()) && d < 64) {
+            const int p = allBones[cur].parentIndex;
+            if (p < 0 || p == cur) break;
+            cur = p;
+            ++d;
+        }
+        return static_cast<int16_t>(d);
+    };
+
+    std::vector<MappedBoneEntry> mapped;
+    mapped.reserve(kMaxMappedBones);
+
+    auto addMapped = [&](int boneIdx, uint8_t slotA, uint8_t slotB, float blendT, bool isSpineBone = false) {
+        if (boneIdx < 0 || boneIdx >= static_cast<int>(allBones.size())) return;
+        const BoneInfo& b = allBones[boneIdx];
+        if (b.slotIndex < 0 || b.slotIndex >= sv.n) return;
+        for (const auto& existing : mapped) {
+            if (existing.boneIdx == boneIdx) return;
+        }
+        MappedBoneEntry e{};
+        e.boneIdx       = static_cast<int16_t>(boneIdx);
+        e.slotIdx       = static_cast<int16_t>(b.slotIndex);
+        e.parentBoneIdx = static_cast<int16_t>(b.parentIndex);
+        e.parentSlotIdx = (b.parentIndex >= 0 && b.parentIndex < static_cast<int>(allBones.size()))
+                              ? static_cast<int16_t>(allBones[b.parentIndex].slotIndex)
+                              : static_cast<int16_t>(-1);
+        e.depth         = depthOf(boneIdx);
+        e.oanimSlotA    = slotA;
+        e.oanimSlotB    = slotB;
+        e.blendT        = blendT;
+
+        // Apply rest-pose clavicle/arm/hand/spine alignment into effective qBindObj
+        const float* qRestAlign = nullptr;
+        if (isSpineBone) {
+            qRestAlign = qAlignSpineGta;
+        } else if (slotA == slotB) {
+            if (slotA == SLOT_L_CLAVICLE) {
+                qRestAlign = qAlignLClav;
+            } else if (slotA == SLOT_R_CLAVICLE) {
+                qRestAlign = qAlignRClav;
+            } else if (slotA == SLOT_L_UPPERARM) {
+                qRestAlign = qAlignLUArm;
+            } else if (slotA == SLOT_R_UPPERARM) {
+                qRestAlign = qAlignRUArm;
+            } else if (slotA == SLOT_L_FOREARM) {
+                qRestAlign = qAlignLFArm;
+            } else if (slotA == SLOT_R_FOREARM) {
+                qRestAlign = qAlignRFArm;
+            } else if (slotA == SLOT_L_HAND || (slotA >= SLOT_L_THUMB0 && slotA <= SLOT_L_PINKY2)) {
+                qRestAlign = qAlignLHand;
+            } else if (slotA == SLOT_R_HAND || (slotA >= SLOT_R_THUMB0 && slotA <= SLOT_R_PINKY2)) {
+                qRestAlign = qAlignRHand;
+            }
+        }
+        if (qRestAlign) {
+            math::qmul(qRestAlign, b.bindObjRot, e.qBindObj);
+            qmath::normalize(e.qBindObj);
+        } else {
+            std::memcpy(e.qBindObj, b.bindObjRot, 16);
+        }
+
+        if (b.parentIndex >= 0 && b.parentIndex < static_cast<int>(allBones.size())) {
+            std::memcpy(e.qParentBindObj, allBones[b.parentIndex].bindObjRot, 16);
+        }
+        mapped.push_back(e);
+    };
+
+    // 1. Direct 1:1 bone mappings
+    for (const DirectSlotMap& m : kDirectBoneMap) {
+        const int bi = findBone(m.primary, m.fallback);
+        if (bi >= 0) {
+            addMapped(bi, static_cast<uint8_t>(m.slot), static_cast<uint8_t>(m.slot), 0.0f);
+            if (m.slot == SLOT_PELVIS) {
+                outSlot.pelvisBoneIdx = static_cast<int16_t>(bi);
+                outSlot.pelvisSlot    = static_cast<int16_t>(allBones[bi].slotIndex);
+                std::memcpy(outSlot.pelvisBindT, allBones[bi].defTrans, 12);
+            }
+        }
+    }
+
+    // 2. Fix #2: Height-proportional spine distribution across GTA VI skel_spine0..skel_spine6
+    const size_t nSpine = spineBones.size();
+    for (size_t i = 0; i < nSpine; ++i) {
+        const int bi = spineBones[i];
+        float boneChar[3] = {0.0f, 0.0f, 0.0f};
+        math::qrot(basis.qBasisInv, allBones[bi].bindObjPos, boneChar);
+        uint8_t sA = static_cast<uint8_t>(SLOT_SPINE0);
+        uint8_t sB = static_cast<uint8_t>(SLOT_SPINE0);
+        float   bt = 0.0f;
+        const float useNeckZ = hasHipNeck ? neckCharZ : hipMidChar[2];  // triggers index-blend fallback if !hasHipNeck
+        computeSpineHeightBlend(boneChar[2], hipMidChar[2], useNeckZ, i, nSpine, sA, sB, bt);
+        addMapped(bi, sA, sB, bt, true);
+    }
+
+    // 3. Smooth neck distribution across GTA VI skel_neck0..skel_neck2
+    static const char* const kNeckNames[3] = {"skel_neck0", "skel_neck1", "skel_neck2"};
+    std::vector<int> neckBones;
+    for (const char* nm : kNeckNames) {
+        const int bi = findBone(nm);
+        if (bi >= 0) neckBones.push_back(bi);
+    }
+    const size_t nNeck = neckBones.size();
+    for (size_t i = 0; i < nNeck; ++i) {
+        const float v = static_cast<float>(i + 1) / static_cast<float>(nNeck);
+        addMapped(neckBones[i], SLOT_SPINE2, SLOT_NECK, v);
+    }
+
+    // Sort topologically (parent before child) by hierarchy depth, then bone index
+    std::sort(mapped.begin(), mapped.end(), [](const MappedBoneEntry& a, const MappedBoneEntry& b) {
+        if (a.depth != b.depth) return a.depth < b.depth;
+        return a.boneIdx < b.boneIdx;
+    });
+
+    const int capped = std::min<int>(static_cast<int>(mapped.size()), kMaxMappedBones);
+    outSlot.boneCount = capped;
+    for (int i = 0; i < capped; ++i) {
+        outSlot.bones[i] = mapped[i];
+        outSlot.bones[i].mappedAncestorEntry = -1;
+        outSlot.bones[i].qRelFromAncestorBind[0] = 0.0f;
+        outSlot.bones[i].qRelFromAncestorBind[1] = 0.0f;
+        outSlot.bones[i].qRelFromAncestorBind[2] = 0.0f;
+        outSlot.bones[i].qRelFromAncestorBind[3] = 1.0f;
+
+        // Walk up hierarchy to find NEAREST mapped ancestor (handles unmapped intermediates
+        // like BM_pelvis -> BM_L/R_Butt and BM_Spine4 -> MH_RibMid -> BM_L_Breast -> SEC_L_Full_Breast).
+        int cur = outSlot.bones[i].parentBoneIdx;
+        int steps = 0;
+        while (cur >= 0 && cur < static_cast<int>(allBones.size()) && steps < 32) {
+            int foundEntry = -1;
+            for (int j = 0; j < i; ++j) {
+                if (outSlot.bones[j].boneIdx == cur) {
+                    foundEntry = j;
+                    break;
+                }
+            }
+            if (foundEntry >= 0) {
+                outSlot.bones[i].mappedAncestorEntry = static_cast<int16_t>(foundEntry);
+                const int parIdx = outSlot.bones[i].parentBoneIdx;
+                if (parIdx != cur && parIdx >= 0 && parIdx < static_cast<int>(allBones.size())) {
+                    // qRelFromAncestorBind = inv(ancestor.bindObjRot) * parent.bindObjRot
+                    float qAncInv[4];
+                    math::qconj(allBones[cur].bindObjRot, qAncInv);
+                    math::qmul(qAncInv, allBones[parIdx].bindObjRot, outSlot.bones[i].qRelFromAncestorBind);
+                    qmath::normalize(outSlot.bones[i].qRelFromAncestorBind);
+                }
+                break;
+            }
+            const int next = allBones[cur].parentIndex;
+            if (next < 0 || next == cur) break;
+            cur = next;
+            ++steps;
+        }
+    }
+
+    // 3b. Populate fixed 30-node topological ContactRigCache for zero-heap 2-Actor Contact IK
+    {
+        struct ContactNodeSpec {
+            const char* primary;
+            const char* fallback;
+            bool        isSpineRoot;
+            bool        isPelvis;
+        };
+        static constexpr ContactNodeSpec kContactSpecs[kContactNodeCount] = {
+            {"skel_root",       nullptr,      false, false}, // 0
+            {"skel_spine_root", nullptr,      true,  false}, // 1
+            {"skel_pelvis",     nullptr,      false, true }, // 2
+            {"skel_spine0",     nullptr,      false, false}, // 3
+            {"skel_spine1",     nullptr,      false, false}, // 4
+            {"skel_spine2",     nullptr,      false, false}, // 5
+            {"skel_spine3",     nullptr,      false, false}, // 6
+            {"skel_spine4",     nullptr,      false, false}, // 7
+            {"skel_spine5",     nullptr,      false, false}, // 8
+            {"skel_spine6",     nullptr,      false, false}, // 9
+            {"skel_neck0",      nullptr,      false, false}, // 10
+            {"skel_neck1",      nullptr,      false, false}, // 11
+            {"skel_neck2",      nullptr,      false, false}, // 12
+            {"skel_head",       nullptr,      false, false}, // 13
+            {"skel_l_clavicle", nullptr,      false, false}, // 14
+            {"skel_l_upperarm", nullptr,      false, false}, // 15
+            {"skel_l_forearm",  nullptr,      false, false}, // 16
+            {"skel_l_hand",     nullptr,      false, false}, // 17
+            {"skel_r_clavicle", nullptr,      false, false}, // 18
+            {"skel_r_upperarm", nullptr,      false, false}, // 19
+            {"skel_r_forearm",  nullptr,      false, false}, // 20
+            {"skel_r_hand",     nullptr,      false, false}, // 21
+            {"skel_l_thigh",    nullptr,      false, false}, // 22
+            {"skel_l_calf",     nullptr,      false, false}, // 23
+            {"skel_l_foot",     nullptr,      false, false}, // 24
+            {"skel_l_toe0",     "skel_l_toe", false, false}, // 25
+            {"skel_r_thigh",    nullptr,      false, false}, // 26
+            {"skel_r_calf",     nullptr,      false, false}, // 27
+            {"skel_r_foot",     nullptr,      false, false}, // 28
+            {"skel_r_toe0",     "skel_r_toe", false, false}, // 29
+        };
+        static constexpr int8_t kDefaultPar[kContactNodeCount] = {
+            -1,  0,  0,  1,  3,  4,  5,  6,  7,  8,
+             9, 10, 11, 12,  9, 14, 15, 16,  9, 18,
+            19, 20,  2, 22, 23, 24,  2, 26, 27, 28,
+        };
+
+        ContactRigCache& rig = outSlot.contactRig;
+        rig = ContactRigCache{};
+        int nodeBoneIdx[kContactNodeCount];
+        for (int k = 0; k < kContactNodeCount; ++k) nodeBoneIdx[k] = -1;
+
+        for (int k = 0; k < kContactNodeCount; ++k) {
+            ContactNode& cn = rig.nodes[k];
+            cn.parNode     = kDefaultPar[k];
+            cn.isSpineRoot = kContactSpecs[k].isSpineRoot;
+            cn.isPelvis    = kContactSpecs[k].isPelvis;
+
+            const int bi = findBone(kContactSpecs[k].primary, kContactSpecs[k].fallback);
+            nodeBoneIdx[k] = bi;
+            if (bi < 0 || bi >= static_cast<int>(allBones.size())) continue;
+
+            cn.validBone = true;
+            const BoneInfo& b = allBones[bi];
+
+            if (k > 0) {
+                int resolvedPar = -1;
+                int cur = b.parentIndex;
+                int steps = 0;
+                while (cur >= 0 && cur < static_cast<int>(allBones.size()) && steps < 32) {
+                    for (int j = k - 1; j >= 0; --j) {
+                        if (nodeBoneIdx[j] == cur) {
+                            resolvedPar = j;
+                            break;
+                        }
+                    }
+                    if (resolvedPar >= 0) break;
+                    const int nxt = allBones[cur].parentIndex;
+                    if (nxt < 0 || nxt == cur) break;
+                    cur = nxt;
+                    ++steps;
+                }
+                if (resolvedPar >= 0) {
+                    cn.parNode = static_cast<int8_t>(resolvedPar);
+                    const int pbi = nodeBoneIdx[resolvedPar];
+                    if (pbi == b.parentIndex) {
+                        std::memcpy(cn.defT, b.defTrans, 12);
+                    } else {
+                        const float dObj[3] = {
+                            b.bindObjPos[0] - allBones[pbi].bindObjPos[0],
+                            b.bindObjPos[1] - allBones[pbi].bindObjPos[1],
+                            b.bindObjPos[2] - allBones[pbi].bindObjPos[2],
+                        };
+                        float qParInv[4];
+                        math::qconj(allBones[pbi].bindObjRot, qParInv);
+                        math::qrot(qParInv, dObj, cn.defT);
+                    }
+                } else {
+                    std::memcpy(cn.defT, b.defTrans, 12);
+                }
+            } else {
+                std::memcpy(cn.defT, b.defTrans, 12);
+            }
+
+            bool foundMapped = false;
+            for (int m = 0; m < outSlot.boneCount; ++m) {
+                if (outSlot.bones[m].boneIdx == bi) {
+                    cn.slotA  = outSlot.bones[m].oanimSlotA;
+                    cn.slotB  = outSlot.bones[m].oanimSlotB;
+                    cn.blendT = outSlot.bones[m].blendT;
+                    std::memcpy(cn.qEffBindObj, outSlot.bones[m].qBindObj, 16);
+                    foundMapped = true;
+                    break;
+                }
+            }
+            if (!foundMapped) {
+                std::memcpy(cn.qEffBindObj, b.bindObjRot, 16);
+                cn.slotA  = cn.isSpineRoot ? static_cast<uint8_t>(SLOT_PELVIS) : static_cast<uint8_t>(0);
+                cn.slotB  = cn.slotA;
+                cn.blendT = 0.0f;
+            }
+        }
+
+        // Palm center offset in SKEL_L/R_Hand bind local space (average of finger11..41 across rigid metacarpals)
+        auto computePalmDefT = [&](int handBi, const char* const fNames[4], float outDefT[3]) {
+            outDefT[0] = 0.0f; outDefT[1] = 0.0f; outDefT[2] = 0.0f;
+            if (handBi < 0 || handBi >= static_cast<int>(allBones.size())) return;
+            float sumObj[3] = {0.0f, 0.0f, 0.0f};
+            int cnt = 0;
+            for (int fi = 0; fi < 4; ++fi) {
+                const int fbi = findBone(fNames[fi]);
+                if (fbi >= 0 && fbi < static_cast<int>(allBones.size())) {
+                    sumObj[0] += allBones[fbi].bindObjPos[0] - allBones[handBi].bindObjPos[0];
+                    sumObj[1] += allBones[fbi].bindObjPos[1] - allBones[handBi].bindObjPos[1];
+                    sumObj[2] += allBones[fbi].bindObjPos[2] - allBones[handBi].bindObjPos[2];
+                    ++cnt;
+                }
+            }
+            if (cnt > 0) {
+                const float inv = 1.0f / static_cast<float>(cnt);
+                const float avgObj[3] = {sumObj[0] * inv, sumObj[1] * inv, sumObj[2] * inv};
+                float qHandInv[4];
+                math::qconj(allBones[handBi].bindObjRot, qHandInv);
+                math::qrot(qHandInv, avgObj, outDefT);
+            }
+        };
+        static const char* const kLFingers[4] = {
+            "skel_l_finger11", "skel_l_finger21", "skel_l_finger31", "skel_l_finger41",
+        };
+        static const char* const kRFingers[4] = {
+            "skel_r_finger11", "skel_r_finger21", "skel_r_finger31", "skel_r_finger41",
+        };
+        computePalmDefT(nodeBoneIdx[17], kLFingers, rig.lPalmDefT);
+        computePalmDefT(nodeBoneIdx[21], kRFingers, rig.rPalmDefT);
+
+        auto boneDist = [&](int biA, int biB) -> float {
+            if (biA < 0 || biB < 0 ||
+                biA >= static_cast<int>(allBones.size()) || biB >= static_cast<int>(allBones.size())) {
+                return 0.0f;
+            }
+            const float d[3] = {
+                allBones[biB].bindObjPos[0] - allBones[biA].bindObjPos[0],
+                allBones[biB].bindObjPos[1] - allBones[biA].bindObjPos[1],
+                allBones[biB].bindObjPos[2] - allBones[biA].bindObjPos[2],
+            };
+            return math::vlen(d);
+        };
+        rig.armLenL[0]      = boneDist(nodeBoneIdx[15], nodeBoneIdx[16]);
+        rig.armLenL[1]      = boneDist(nodeBoneIdx[16], nodeBoneIdx[17]);
+        rig.armLenR[0]      = boneDist(nodeBoneIdx[19], nodeBoneIdx[20]);
+        rig.armLenR[1]      = boneDist(nodeBoneIdx[20], nodeBoneIdx[21]);
+        rig.headCrownOffset = 0.14f * (basis.gtaPelvisHeight / 1.056f);
+
+        // Fix #1: Precompute 0-bias height-matched spine lerp table along [HipMid(-1), Spine0(3)..Neck2(12)]
+        {
+            const float torsoH = hasHipNeck ? (neckCharZ - hipMidChar[2]) : 0.0f;
+            if (hasHipNeck && std::isfinite(torsoH) && torsoH > 0.05f) {
+                int8_t chainNodes[12];
+                float  chainFracs[12];
+                int    chainCount = 0;
+                chainNodes[chainCount] = -1;
+                chainFracs[chainCount] = 0.0f;
+                ++chainCount;
+                for (int cnIdx = 3; cnIdx <= 12; ++cnIdx) {
+                    const int bi = nodeBoneIdx[cnIdx];
+                    if (!rig.nodes[cnIdx].validBone || bi < 0 || bi >= static_cast<int>(allBones.size())) continue;
+                    float pC[3];
+                    math::qrot(basis.qBasisInv, allBones[bi].bindObjPos, pC);
+                    chainNodes[chainCount] = static_cast<int8_t>(cnIdx);
+                    chainFracs[chainCount] = (pC[2] - hipMidChar[2]) / torsoH;
+                    ++chainCount;
+                }
+                buildContactSpineMap(chainNodes, chainFracs, chainCount, rig.spineMap);
+            } else {
+                const int8_t neckFallback = rig.nodes[12].validBone ? 12
+                                          : (rig.nodes[11].validBone ? 11 : (rig.nodes[10].validBone ? 10 : 13));
+                rig.spineMap[0] = {3, 3, 0.0f};
+                rig.spineMap[1] = rig.nodes[6].validBone ? ContactSpineLerp{6, 6, 0.0f} : ContactSpineLerp{3, 9, 0.5f};
+                rig.spineMap[2] = {9, 9, 0.0f};
+                rig.spineMap[3] = {neckFallback, neckFallback, 0.0f};
+            }
+        }
+
+        rig.valid = rig.nodes[0].validBone && rig.nodes[1].validBone && rig.nodes[2].validBone &&
+                    rig.nodes[13].validBone &&
+                    rig.nodes[14].validBone && rig.nodes[15].validBone && rig.nodes[16].validBone && rig.nodes[17].validBone &&
+                    rig.nodes[18].validBone && rig.nodes[19].validBone && rig.nodes[20].validBone && rig.nodes[21].validBone &&
+                    rig.armLenL[0] > 0.05f && rig.armLenL[1] > 0.05f &&
+                    rig.armLenR[0] > 0.05f && rig.armLenR[1] > 0.05f;
+    }
+
+    // 4. Facial bone slots for additive expressions (mouth open, gaze, blink, brows)
+    auto bindFacial = [&](const char* primary, const char* fallback, int16_t& outBone, int16_t& outSlotIdx,
+                          float* outBindT = nullptr, bool* outUsedFallback = nullptr) {
+        if (outUsedFallback) *outUsedFallback = false;
+        int bi = findBone(primary);
+        if (bi < 0 && fallback) {
+            bi = findBone(fallback);
+            if (bi >= 0 && outUsedFallback) *outUsedFallback = true;
+        }
+        if (bi >= 0) {
+            outBone    = static_cast<int16_t>(bi);
+            outSlotIdx = static_cast<int16_t>(allBones[bi].slotIndex);
+            if (outBindT) std::memcpy(outBindT, allBones[bi].defTrans, 12);
+        }
+    };
+    // Bind FB_Retargeting_Jaw ONLY (never rotate FB_Jaw directly; face_engine drives LOD0 jaw + chin via native mood!)
+    bindFacial("fb_retargeting_jaw", nullptr, outSlot.retargetJawBoneIdx, outSlot.retargetJawSlot);
+    bindFacial("fb_l_eyeball", nullptr, outSlot.lEyeBoneIdx, outSlot.lEyeSlot);
+    bindFacial("fb_r_eyeball", nullptr, outSlot.rEyeBoneIdx, outSlot.rEyeSlot);
+    bool lRetarget = false, rRetarget = false;
+    bindFacial("fb_l_lid_upper", "fb_retargeting_l_eyelid",
+               outSlot.lLidBoneIdx, outSlot.lLidUpperSlot, outSlot.lLidBindT, &lRetarget);
+    bindFacial("fb_r_lid_upper", "fb_retargeting_r_eyelid",
+               outSlot.rLidBoneIdx, outSlot.rLidUpperSlot, outSlot.rLidBindT, &rRetarget);
+    outSlot.lidIsRetarget = (lRetarget || rRetarget);
+    bindFacial("fb_retargeting_l_eyebrowinner", nullptr,
+               outSlot.lBrowBoneIdx, outSlot.lBrowSlot, outSlot.lBrowBindT);
+    bindFacial("fb_retargeting_r_eyebrowinner", nullptr,
+               outSlot.rBrowBoneIdx, outSlot.rBrowSlot, outSlot.rBrowBindT);
+
+    static const char* const kTongueBoneNames[3] = {"fb_tongue00", "fb_tongue01", "fb_tongue02"};
+    for (int k = 0; k < 3; ++k) {
+        const int bi = findBone(kTongueBoneNames[k]);
+        if (bi >= 0) {
+            outSlot.tongueBoneIdx[k] = static_cast<int16_t>(bi);
+            outSlot.tongueSlot[k]    = static_cast<int16_t>(allBones[bi].slotIndex);
+            std::memcpy(outSlot.tongueDefT[k], allBones[bi].defTrans, 12);
+            std::memcpy(outSlot.tongueDefQ[k], allBones[bi].defRot, 16);
+        }
+    }
+
+    // 5. Watch_Root -> left wrist attachment (Watch_Root is a child of SKEL_ROOT in GTA VI)
+    if (const int iWatch = findBone("watch_root"); iWatch >= 0) {
+        outSlot.watchRootBoneIdx = static_cast<int16_t>(iWatch);
+        outSlot.watchRootSlot    = static_cast<int16_t>(allBones[iWatch].slotIndex);
+    }
+    if (const int iWrist = findBone("mh_l_wrist", "skel_l_hand"); iWrist >= 0) {
+        outSlot.lWristSlot = static_cast<int16_t>(allBones[iWrist].slotIndex);
+    }
+
+    // 6. Male genital bone chain (MH_C_PenisBase .. MH_C_PenisTip + MH_C_Scrotum)
+    static const char* const kPenisBoneNames[PenisRig::kBoneCount] = {
+        "mh_c_penisbase", "mh_c_penis01", "mh_c_penis02",
+        "mh_c_penis03", "mh_c_penishead", "mh_c_penistip",
+    };
+    for (int k = 0; k < PenisRig::kBoneCount; ++k) {
+        const int bi = findBone(kPenisBoneNames[k]);
+        if (bi >= 0) {
+            outSlot.penis.boneIdx[k]   = static_cast<int16_t>(bi);
+            outSlot.penis.slotIdx[k]   = static_cast<int16_t>(allBones[bi].slotIndex);
+            std::memcpy(outSlot.penis.defRot[k], allBones[bi].defRot, 16);
+            outSlot.penis.defAngleZ[k] = 2.0f * std::atan2(allBones[bi].defRot[2], allBones[bi].defRot[3]);
+        }
+    }
+    if (const int iScrotum = findBone("mh_c_scrotum"); iScrotum >= 0) {
+        outSlot.penis.scrotumBoneIdx = static_cast<int16_t>(iScrotum);
+        outSlot.penis.scrotumSlot    = static_cast<int16_t>(allBones[iScrotum].slotIndex);
+        std::memcpy(outSlot.penis.scrotumDefQ, allBones[iScrotum].defRot, 16);
+        std::memcpy(outSlot.penis.scrotumDefT, allBones[iScrotum].defTrans, 12);
+    }
+    outSlot.penis.hasPenis = (outSlot.penis.slotIdx[0] >= 0 && outSlot.penis.slotIdx[1] >= 0);
+    outSlot.penis.isMale   = nat::isPedMale(ped);
+
+    // 7. Soft-tissue & garment-morph bones: ONLY SEC_*, BM_*, MH_*, RB_*, GM_* (excluding penis/scrotum).
+    //    NEVER touch PH_*, OH_*, XH_*, CAPSULE, IK_*, TGT_*, SKEL_*, FB_*, FACIAL_*!
+    outSlot.softBoneCount = 0;
+    auto toLowerCopy = [](const std::string& s) -> std::string {
+        std::string r = s;
+        for (char& c : r) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        }
+        return r;
+    };
+    auto startsWith = [](const std::string& s, const char* pfx) -> bool {
+        const size_t n = std::strlen(pfx);
+        return s.size() >= n && std::memcmp(s.data(), pfx, n) == 0;
+    };
+    for (const BoneInfo& b : allBones) {
+        if (b.slotIndex < 0 || b.slotIndex >= sv.n) continue;
+        if (outSlot.softBoneCount >= ActorPoseSlot::kMaxSoftBones) break;
+        const std::string lo = toLowerCopy(b.name);
+        if (lo.empty()) continue;
+        const bool isGm   = startsWith(lo, "gm_");
+        const bool isSoft = isGm || startsWith(lo, "sec_") || startsWith(lo, "bm_") ||
+                            startsWith(lo, "mh_") || startsWith(lo, "rb_");
+        if (!isSoft) continue;
+        if (startsWith(lo, "mh_c_penis") || startsWith(lo, "mh_c_scrotum")) continue;
+
+        const int k = outSlot.softBoneCount++;
+        outSlot.softBoneSlot[k]      = static_cast<int16_t>(b.slotIndex);
+        outSlot.softBoneIsGarment[k] = isGm ? 1 : 0;
+        std::memcpy(outSlot.softBoneDefQ[k], b.defRot, 16);
+        std::memcpy(outSlot.softBoneDefT[k], b.defTrans, 12);
+    }
+
+    outSlot.active = (outSlot.boneCount > 0);
+    return outSlot.active;
+}
+
+// ============================================================================
+//  PoseJob / CopyJob Hair, Eyelash & Cloth Frame Sync (seqlock, lock-free)
+// ============================================================================
+struct ActorFrameSync {
+    static constexpr int kMaxWorkFrames = 256;
+
+    std::atomic<uintptr_t> skelObj{0};
+    std::atomic<uintptr_t> owner{0};
+    std::atomic<uintptr_t> map{0};
+    std::atomic<uintptr_t> storedState{0};
+    std::atomic<uint32_t>  workFrameNext{0};
+    uintptr_t              workFrames[kMaxWorkFrames] = {};
+    std::atomic<uint32_t>  seq{0};        // odd = writing, even = stable
+
+    int     totalBones        = 0;
+    int16_t rootBoneIdx       = -1;
+    float   rootQ[4]          = {0.0f, 0.0f, 0.0f, 1.0f};
+    float   rootT[3]          = {0.0f, 0.0f, 0.0f};
+    int16_t spineRootBoneIdx  = -1;
+    float   spineRootQ[4]     = {0.0f, 0.0f, 0.0f, 1.0f};
+    float   spineRootT[3]     = {0.0f, 0.0f, 0.0f};
+    int16_t pelvisBoneIdx     = -1;
+    float   pelvisT[3]        = {0.0f, 0.0f, 0.0f};
+    int     boneCount         = 0;
+    int16_t boneIdx[kMaxMappedBones];
+    float   boneQ[kMaxMappedBones][4];
+
+    static constexpr int kMaxOverrides = kMaxMappedBones + 8;
+    int                ovCount = 0;
+    FrameOverrideEntry ov[kMaxOverrides];
+
+    void pushOverride(uint16_t srcWordIdx, bool isQuat, const float* val) {
+        if (ovCount >= kMaxOverrides || !val) return;
+        FrameOverrideEntry& e = ov[ovCount++];
+        e.srcWordIdx = srcWordIdx;
+        e.isQuat     = isQuat ? 1 : 0;
+        e.pad        = 0;
+        e.val[0]     = val[0];
+        e.val[1]     = val[1];
+        e.val[2]     = val[2];
+        e.val[3]     = isQuat ? val[3] : 0.0f;
+    }
+
+    bool isWorkFrame(uintptr_t f) const {
+        if (f < 0x10000) return false;
+        const uint32_t n = std::min<uint32_t>(workFrameNext.load(std::memory_order_acquire), kMaxWorkFrames);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (workFrames[i] == f) return true;
+        }
+        return false;
+    }
+
+    void noteWorkFrame(uintptr_t f) {
+        if (f < 0x10000 || isWorkFrame(f)) return;
+        const uint32_t idx = workFrameNext.fetch_add(1, std::memory_order_acq_rel);
+        workFrames[idx % kMaxWorkFrames] = f;
+    }
+};
+
+inline ActorFrameSync        g_frameSync[kMaxActors];
+
+struct SoftScaleDamper {
+    std::atomic<uintptr_t> skelObj{0};
+    double                 lastSec = 0.0;
+    bool                   init    = false;
+    float                  qFilt[ActorPoseSlot::kMaxSoftBones][4] = {};
+    float                  tFilt[ActorPoseSlot::kMaxSoftBones][3] = {};
+    float                  sFilt[ActorPoseSlot::kMaxSoftBones][3] = {};
+};
+inline SoftScaleDamper       g_softScaleDamper[kMaxActors];
+
+inline void resetSoftDamperAll() {
+    for (int i = 0; i < kMaxActors; ++i) {
+        g_softScaleDamper[i].skelObj.store(0, std::memory_order_release);
+        g_softScaleDamper[i].init    = false;
+        g_softScaleDamper[i].lastSec = 0.0;
+    }
+}
+
+// Stabilize soft-tissue & garment-morph bones without breaking Kerosene morphs or clothing fit:
+//   - SEC_*/BM_*/MH_*/RB_*: lock rot+trans to bind pose + EMA damp scale (tau=0.40s)
+//   - GM_* (garment fit): EMA damp runtime rot+trans+scale (tau=0.40s) preserving mean sleeve/fit offsets!
+inline void lockSoftTissueBones(const ActorPoseSlot& actor,
+                                int actorIdx,
+                                uintptr_t skelObj,
+                                uintptr_t buf,
+                                int n,
+                                double nowSec) {
+    const int count = std::min<int>(actor.softBoneCount, ActorPoseSlot::kMaxSoftBones);
+    if (count <= 0) return;
+
+    SoftScaleDamper* dm = (actorIdx >= 0 && actorIdx < kMaxActors) ? &g_softScaleDamper[actorIdx] : nullptr;
+    bool  fresh     = true;
+    bool  sameFrame = false;
+    float alpha     = 0.0f;
+    if (dm) {
+        const uintptr_t prevSkel = dm->skelObj.load(std::memory_order_acquire);
+        const double dtRaw = (dm->init && dm->lastSec > 0.0) ? (nowSec - dm->lastSec) : 0.0;
+        fresh     = (!dm->init || prevSkel != skelObj || dtRaw < 0.0 || dtRaw > 0.25);
+        sameFrame = (!fresh && dtRaw < 0.002);
+        const float dt = sameFrame ? 0.0f : static_cast<float>(std::min(dtRaw, 0.05));
+        alpha     = sameFrame ? 0.0f : (1.0f - std::exp(-dt / 0.40f));
+    }
+
+    for (int k = 0; k < count; ++k) {
+        const int16_t slot = actor.softBoneSlot[k];
+        if (slot < 0 || slot >= n) continue;
+        float* dst = reinterpret_cast<float*>(buf + static_cast<size_t>(slot) * 48);
+
+        if (actor.softBoneIsGarment[k]) {
+            if (dm && std::isfinite(dst[0] + dst[1] + dst[2] + dst[3] + dst[4] + dst[5] + dst[6])) {
+                if (fresh) {
+                    dm->qFilt[k][0] = dst[0]; dm->qFilt[k][1] = dst[1];
+                    dm->qFilt[k][2] = dst[2]; dm->qFilt[k][3] = dst[3];
+                    qmath::normalize(dm->qFilt[k]);
+                    dm->tFilt[k][0] = dst[4]; dm->tFilt[k][1] = dst[5]; dm->tFilt[k][2] = dst[6];
+                } else if (!sameFrame) {
+                    float rq[4] = {dst[0], dst[1], dst[2], dst[3]};
+                    const float dot = dm->qFilt[k][0] * rq[0] + dm->qFilt[k][1] * rq[1] +
+                                      dm->qFilt[k][2] * rq[2] + dm->qFilt[k][3] * rq[3];
+                    if (dot < 0.0f) {
+                        rq[0] = -rq[0]; rq[1] = -rq[1]; rq[2] = -rq[2]; rq[3] = -rq[3];
+                    }
+                    dm->qFilt[k][0] += alpha * (rq[0] - dm->qFilt[k][0]);
+                    dm->qFilt[k][1] += alpha * (rq[1] - dm->qFilt[k][1]);
+                    dm->qFilt[k][2] += alpha * (rq[2] - dm->qFilt[k][2]);
+                    dm->qFilt[k][3] += alpha * (rq[3] - dm->qFilt[k][3]);
+                    qmath::normalize(dm->qFilt[k]);
+                    dm->tFilt[k][0] += alpha * (dst[4] - dm->tFilt[k][0]);
+                    dm->tFilt[k][1] += alpha * (dst[5] - dm->tFilt[k][1]);
+                    dm->tFilt[k][2] += alpha * (dst[6] - dm->tFilt[k][2]);
+                }
+                dst[0] = dm->qFilt[k][0]; dst[1] = dm->qFilt[k][1];
+                dst[2] = dm->qFilt[k][2]; dst[3] = dm->qFilt[k][3];
+                dst[4] = dm->tFilt[k][0]; dst[5] = dm->tFilt[k][1]; dst[6] = dm->tFilt[k][2];
+            }
+        } else {
+            dst[0] = actor.softBoneDefQ[k][0];
+            dst[1] = actor.softBoneDefQ[k][1];
+            dst[2] = actor.softBoneDefQ[k][2];
+            dst[3] = actor.softBoneDefQ[k][3];
+            dst[4] = actor.softBoneDefT[k][0];
+            dst[5] = actor.softBoneDefT[k][1];
+            dst[6] = actor.softBoneDefT[k][2];
+        }
+
+        if (dm && std::isfinite(dst[8] + dst[9] + dst[10])) {
+            const float sx = std::clamp(dst[8],  0.25f, 3.0f);
+            const float sy = std::clamp(dst[9],  0.25f, 3.0f);
+            const float sz = std::clamp(dst[10], 0.25f, 3.0f);
+            if (fresh) {
+                dm->sFilt[k][0] = sx;
+                dm->sFilt[k][1] = sy;
+                dm->sFilt[k][2] = sz;
+            } else if (!sameFrame) {
+                dm->sFilt[k][0] += alpha * (sx - dm->sFilt[k][0]);
+                dm->sFilt[k][1] += alpha * (sy - dm->sFilt[k][1]);
+                dm->sFilt[k][2] += alpha * (sz - dm->sFilt[k][2]);
+            }
+            dst[8]  = dm->sFilt[k][0];
+            dst[9]  = dm->sFilt[k][1];
+            dst[10] = dm->sFilt[k][2];
+        }
+    }
+
+    if (dm) {
+        if (fresh) {
+            dm->skelObj.store(skelObj, std::memory_order_release);
+            dm->init = true;
+        }
+        if (!sameFrame) {
+            dm->lastSec = nowSec;
+        }
+    }
+}
+inline std::atomic<uint32_t> g_copyJobTotal{0};
+inline std::atomic<uint32_t> g_copyJobSynced{0};
+inline std::atomic<uint32_t> g_copyJobSkippedIn{0};
+inline std::atomic<uint32_t> g_copyJobMapped{0};
+inline std::atomic<uint32_t> g_copyJobMappedHits{0};
+inline std::atomic<uint32_t> g_otherSkelSameFrame{0};
+inline std::atomic<uint32_t> g_frameAuthoredLast{0};
+inline std::atomic<uint32_t> g_frameMappedLast{0};
+inline std::atomic<uint32_t> g_jobFaults{0};
+
+// One-shot bone authorship snapshot for Actor 1 (captured lock-free on pose thread, logged on script thread)
+struct FrameAuthDiag {
+    std::atomic<int> ready{0};   // 0=empty, 1=writing, 2=ready, 3=logged
+    int rootTAuth = -1, rootQAuth = -1;
+    int spRootTAuth = -1, spRootQAuth = -1;
+    int pelvTAuth = -1, pelvQAuth = -1;
+    int sp0QAuth = -1, sp1QAuth = -1, sp6QAuth = -1, headQAuth = -1;
+    int unauthCount = 0;
+    int16_t unauthBoneIdx[16] = {};
+    uint8_t unauthSlot[16]    = {};
+    // First 16 CopyJob events for Actor 1: tag ('I'=in, 'O'=out, 'S'=stored, 'M'=mapped, 'X'=other), lim
+    std::atomic<int> evCount{0};
+    char     evKind[16] = {};
+    uint32_t evLim[16]  = {};
+    // One-shot M:1584 pair table snapshot for Actor 1
+    std::atomic<int> m1584Captured{0};
+    int      m1584FromWf = 0;
+    int      m1584ToWf   = 0;
+    MappedCopyDiag m1584{};
+};
+inline FrameAuthDiag g_authDiag;
+
+inline void clearFrameSyncAll() {
+    for (int i = 0; i < kMaxActors; ++i) {
+        const uint32_t s      = g_frameSync[i].seq.load(std::memory_order_relaxed);
+        const uint32_t oddSeq = (s & 1u) ? s : (s + 1u);
+        g_frameSync[i].seq.store(oddSeq, std::memory_order_release);
+        g_frameSync[i].skelObj.store(0, std::memory_order_release);
+        g_frameSync[i].owner.store(0, std::memory_order_release);
+        g_frameSync[i].map.store(0, std::memory_order_release);
+        g_frameSync[i].storedState.store(0, std::memory_order_release);
+        g_frameSync[i].workFrameNext.store(0, std::memory_order_release);
+        g_frameSync[i].boneCount = 0;
+        g_frameSync[i].ovCount   = 0;
+        g_frameSync[i].seq.store(oddSeq + 1u, std::memory_order_release);
+    }
+    g_authDiag.ready.store(0, std::memory_order_release);
+    g_authDiag.evCount.store(0, std::memory_order_release);
+    g_authDiag.m1584Captured.store(0, std::memory_order_release);
+    resetSoftDamperAll();
+}
+
+// ============================================================================
+//  Deterministic 2-Pass Softmax 2-Actor Contact IK (Zero-Heap, S_ent-Aware)
+// ============================================================================
+template <typename PoseT>
+__declspec(noinline) inline void blendPrevClipPose(const ActorPoseSlot& actor, float alpha, PoseT& pose) {
+    PoseT prevPose{};
+    actor.prevClip->sampleInto(actor.prevClipTime, prevPose, actor.prevClip->isLooping());
+
+    for (int k = 0; k < 3; ++k) {
+        pose.rootPos[k] = prevPose.rootPos[k] + alpha * (pose.rootPos[k] - prevPose.rootPos[k]);
+    }
+    qmath::slerp(prevPose.rootRotDelta, pose.rootRotDelta, alpha, pose.rootRotDelta);
+    for (uint32_t s = 0; s < PoseT::kSlotCount; ++s) {
+        if (pose.hasSlot[s] && prevPose.hasSlot[s]) {
+            qmath::slerp(prevPose.qDelta[s], pose.qDelta[s], alpha, pose.qDelta[s]);
+        } else if (prevPose.hasSlot[s] && !pose.hasSlot[s]) {
+            const float idQ[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            qmath::slerp(prevPose.qDelta[s], idQ, alpha, pose.qDelta[s]);
+            pose.hasSlot[s] = 1;
+        }
+    }
+}
+
+template <typename PoseT>
+inline void sampleActorPoseInto(const ActorPoseSlot& actor, double nowSec, PoseT& pose) {
+    if (!actor.clip) return;
+    const float curTime = evalActorClipTime(actor, nowSec);
+    actor.clip->sampleInto(curTime, pose, actor.looping);
+
+    // Optional smooth SLERP crossfade from previous clip during scene transitions (noinline keeps hot stack tiny)
+    if (actor.prevClip && actor.fadeDurationSec > 1e-4f) {
+        const float elapsed = static_cast<float>(nowSec - actor.fadeStartQpcSec);
+        if (elapsed >= 0.0f && elapsed < actor.fadeDurationSec) {
+            const float alpha = std::clamp(elapsed / actor.fadeDurationSec, 0.0f, 1.0f);
+            blendPrevClipPose(actor, alpha, pose);
+        }
+    }
+}
+
+inline void sampleActorPoseAt(const ActorPoseSlot& actor, double nowSec, SampledPose& pose) {
+    sampleActorPoseInto(actor, nowSec, pose);
+}
+
+inline void sampleActorContactPoseAt(const ActorPoseSlot& actor, double nowSec, ContactPose& pose) {
+    sampleActorPoseInto(actor, nowSec, pose);
+}
+
+// Canonical Skyrim rest bone offsets (meters) from OStim1PStandingM_0.hkx frame 0
+static constexpr float kSkyRestOff[kContactJointCount][3] = {
+    { 0.000000f,  0.000000f,  0.000000f}, // 0:  PELVIS (root)
+    {-0.000045f, -0.074837f, +0.054192f}, // 1:  SPINE0 <- PELVIS (via qCom)
+    {-0.000099f, -0.026777f, +0.122080f}, // 2:  SPINE1 <- SPINE0
+    {-0.000146f, -0.012198f, +0.140387f}, // 3:  SPINE2 <- SPINE1
+    {-0.000359f, +0.030540f, +0.313366f}, // 4:  NECK   <- SPINE2
+    {-0.000199f, +0.026671f, +0.102187f}, // 5:  HEAD   <- NECK
+    {-0.024400f, +0.110375f, +0.268554f}, // 6:  L_CLAVICLE <- SPINE2
+    {-0.161111f, -0.108310f, -0.050631f}, // 7:  L_UPPERARM <- L_CLAVICLE
+    {-0.066933f, -0.038404f, -0.316941f}, // 8:  L_FOREARM  <- L_UPPERARM
+    {-0.051836f, +0.104524f, -0.197326f}, // 9:  L_HAND     <- L_FOREARM
+    {+0.024979f, +0.110375f, +0.268554f}, // 10: R_CLAVICLE <- SPINE2
+    {+0.161111f, -0.108310f, -0.050631f}, // 11: R_UPPERARM <- R_CLAVICLE
+    {+0.066933f, -0.038404f, -0.316941f}, // 12: R_FOREARM  <- R_UPPERARM
+    {+0.051836f, +0.104524f, -0.197326f}, // 13: R_HAND     <- R_FOREARM
+    {-0.094500f, +0.000056f, +0.000392f}, // 14: L_THIGH    <- PELVIS
+    {-0.024726f, +0.045234f, -0.505884f}, // 15: L_CALF     <- L_THIGH
+    {-0.039613f, -0.076753f, -0.389828f}, // 16: L_FOOT     <- L_CALF
+    {-0.009709f, +0.125146f, -0.086256f}, // 17: L_TOE0     <- L_FOOT
+    {+0.094500f, +0.000056f, +0.000392f}, // 18: R_THIGH    <- PELVIS
+    {+0.024726f, +0.045234f, -0.505884f}, // 19: R_CALF     <- R_THIGH
+    {+0.039613f, -0.076753f, -0.389828f}, // 20: R_FOOT     <- R_CALF
+    {+0.009709f, +0.125146f, -0.086256f}, // 21: R_TOE0     <- R_FOOT
+    {-0.013988f, +0.017136f, -0.112784f}, // 22: L_PALM     <- L_HAND
+    {+0.013988f, +0.017136f, -0.112784f}, // 23: R_PALM     <- R_HAND
+    { 0.000000f,  0.000000f, +0.140000f}, // 24: HEAD_TOP   <- HEAD
+};
+
+static constexpr int8_t kSkyParent[kContactJointCount] = {
+    -1,  0,  1,  2,  3,  4,
+     3,  6,  7,  8,
+     3, 10, 11, 12,
+     0, 14, 15, 16,
+     0, 18, 19, 20,
+     9, 13,  5,
+};
+
+template <typename PoseT>
+inline void reconstructSkyrimPose(const PoseT& pose,
+                                  float actorScale,
+                                  const float sceneOff[3],
+                                  float sceneYawRad,
+                                  float outSky[kContactJointCount][3]) {
+    const float sc = (actorScale > 0.25f) ? actorScale : 1.0f;
+    outSky[0][0] = pose.rootPos[0] * sc;
+    outSky[0][1] = pose.rootPos[1] * sc;
+    outSky[0][2] = pose.rootPos[2] * sc;
+
+    const float* qPelv = (pose.hasSlot[SLOT_PELVIS] != 0) ? pose.qDelta[SLOT_PELVIS] : pose.rootRotDelta;
+    const float* qSp0  = (pose.hasSlot[SLOT_SPINE0] != 0) ? pose.qDelta[SLOT_SPINE0] : qPelv;
+    float qCom[4];
+    qmath::slerp(qPelv, qSp0, 0.5f, qCom);
+
+    {
+        const float off[3] = {kSkyRestOff[1][0] * sc, kSkyRestOff[1][1] * sc, kSkyRestOff[1][2] * sc};
+        float rotOff[3];
+        math::qrot(qCom, off, rotOff);
+        outSky[1][0] = outSky[0][0] + rotOff[0];
+        outSky[1][1] = outSky[0][1] + rotOff[1];
+        outSky[1][2] = outSky[0][2] + rotOff[2];
+    }
+
+    for (int s = 2; s < 22; ++s) {
+        const int p = kSkyParent[s];
+        const float* qP = (pose.hasSlot[p] != 0) ? pose.qDelta[p] : qPelv;
+        const float off[3] = {kSkyRestOff[s][0] * sc, kSkyRestOff[s][1] * sc, kSkyRestOff[s][2] * sc};
+        float rotOff[3];
+        math::qrot(qP, off, rotOff);
+        outSky[s][0] = outSky[p][0] + rotOff[0];
+        outSky[s][1] = outSky[p][1] + rotOff[1];
+        outSky[s][2] = outSky[p][2] + rotOff[2];
+    }
+
+    // L_PALM (22), R_PALM (23), HEAD_TOP (24)
+    {
+        const float* qLH = (pose.hasSlot[SLOT_L_HAND] != 0) ? pose.qDelta[SLOT_L_HAND] : qPelv;
+        const float offL[3] = {
+            kSkyRestOff[CJOINT_L_PALM][0] * sc,
+            kSkyRestOff[CJOINT_L_PALM][1] * sc,
+            kSkyRestOff[CJOINT_L_PALM][2] * sc,
+        };
+        float rotL[3];
+        math::qrot(qLH, offL, rotL);
+        outSky[CJOINT_L_PALM][0] = outSky[SLOT_L_HAND][0] + rotL[0];
+        outSky[CJOINT_L_PALM][1] = outSky[SLOT_L_HAND][1] + rotL[1];
+        outSky[CJOINT_L_PALM][2] = outSky[SLOT_L_HAND][2] + rotL[2];
+
+        const float* qRH = (pose.hasSlot[SLOT_R_HAND] != 0) ? pose.qDelta[SLOT_R_HAND] : qPelv;
+        const float offR[3] = {
+            kSkyRestOff[CJOINT_R_PALM][0] * sc,
+            kSkyRestOff[CJOINT_R_PALM][1] * sc,
+            kSkyRestOff[CJOINT_R_PALM][2] * sc,
+        };
+        float rotR[3];
+        math::qrot(qRH, offR, rotR);
+        outSky[CJOINT_R_PALM][0] = outSky[SLOT_R_HAND][0] + rotR[0];
+        outSky[CJOINT_R_PALM][1] = outSky[SLOT_R_HAND][1] + rotR[1];
+        outSky[CJOINT_R_PALM][2] = outSky[SLOT_R_HAND][2] + rotR[2];
+
+        const float* qHd = (pose.hasSlot[SLOT_HEAD] != 0) ? pose.qDelta[SLOT_HEAD] : pose.rootRotDelta;
+        const float offH[3] = {
+            kSkyRestOff[CJOINT_HEAD_TOP][0] * sc,
+            kSkyRestOff[CJOINT_HEAD_TOP][1] * sc,
+            kSkyRestOff[CJOINT_HEAD_TOP][2] * sc,
+        };
+        float rotH[3];
+        math::qrot(qHd, offH, rotH);
+        outSky[CJOINT_HEAD_TOP][0] = outSky[SLOT_HEAD][0] + rotH[0];
+        outSky[CJOINT_HEAD_TOP][1] = outSky[SLOT_HEAD][1] + rotH[1];
+        outSky[CJOINT_HEAD_TOP][2] = outSky[SLOT_HEAD][2] + rotH[2];
+    }
+
+    // Apply scene-local rotation (in-place around pelvis XY, matching applyActorTransform) & offset
+    const float ox = sceneOff ? sceneOff[0] : 0.0f;
+    const float oy = sceneOff ? sceneOff[1] : 0.0f;
+    const float oz = sceneOff ? sceneOff[2] : 0.0f;
+    if (std::fabs(sceneYawRad) > 1e-5f) {
+        const float pivX = outSky[0][0];
+        const float pivY = outSky[0][1];
+        const float c = std::cos(sceneYawRad);
+        const float s = std::sin(sceneYawRad);
+        for (int j = 0; j < kContactJointCount; ++j) {
+            const float rx = outSky[j][0] - pivX;
+            const float ry = outSky[j][1] - pivY;
+            outSky[j][0] = pivX + (c * rx - s * ry) + ox;
+            outSky[j][1] = pivY + (s * rx + c * ry) + oy;
+            outSky[j][2] += oz;
+        }
+    } else if (std::fabs(ox) > 1e-6f || std::fabs(oy) > 1e-6f || std::fabs(oz) > 1e-6f) {
+        for (int j = 0; j < kContactJointCount; ++j) {
+            outSky[j][0] += ox;
+            outSky[j][1] += oy;
+            outSky[j][2] += oz;
+        }
+    }
+}
+
+template <typename PoseT>
+inline void evalGtaContactFK(const ActorPoseSlot& a,
+                             const PoseT& pose,
+                             float outGta[kContactJointCount][3],
+                             float outShldr[2][3]   = nullptr,
+                             float outElbow[2][3]   = nullptr,
+                             float outWrist[2][3]   = nullptr,
+                             float outUArmDir[2][3] = nullptr,
+                             float outFArmDir[2][3] = nullptr) {
+    const float S = (a.entityScale > 0.25f) ? a.entityScale : 1.0f;
+    const ContactRigCache& rig = a.contactRig;
+
+    float targetPelvChar[3];
+    computeTargetPelvChar(a, pose.rootPos, pose.rootRotDelta, targetPelvChar);
+
+    float nodeP[kContactNodeCount][3];
+    float nodeQ[kContactNodeCount][4];
+
+    // Node 0: SKEL_ROOT (placed at qBasis * targetPelvChar in GTA object-aligned world frame)
+    math::qrot(a.qBasis, targetPelvChar, nodeP[0]);
+    std::memcpy(nodeQ[0], rig.nodes[0].qEffBindObj, 16);
+
+    const float* qPelvChar = (pose.hasSlot[SLOT_PELVIS] != 0) ? pose.qDelta[SLOT_PELVIS] : pose.rootRotDelta;
+
+    for (int k = 1; k < kContactNodeCount; ++k) {
+        const ContactNode& cn = rig.nodes[k];
+        const int par = (cn.parNode >= 0 && cn.parNode < k) ? cn.parNode : 0;
+
+        if (!cn.validBone) {
+            std::memcpy(nodeP[k], nodeP[par], 12);
+            std::memcpy(nodeQ[k], nodeQ[par], 16);
+            continue;
+        }
+
+        const float scaledDefT[3] = {cn.defT[0] * S, cn.defT[1] * S, cn.defT[2] * S};
+        float rotT[3];
+        math::qrot(nodeQ[par], scaledDefT, rotT);
+        nodeP[k][0] = nodeP[par][0] + rotT[0];
+        nodeP[k][1] = nodeP[par][1] + rotT[1];
+        nodeP[k][2] = nodeP[par][2] + rotT[2];
+
+        float qDeltaChar[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        bool  applyRot      = false;
+
+        if (cn.isSpineRoot || cn.isPelvis) {
+            std::memcpy(qDeltaChar, qPelvChar, 16);
+            applyRot = true;
+        } else {
+            const bool hasA = (cn.slotA < PoseT::kSlotCount) && (pose.hasSlot[cn.slotA] != 0);
+            const bool hasB = (cn.slotB < PoseT::kSlotCount) && (pose.hasSlot[cn.slotB] != 0);
+            if (cn.slotA == cn.slotB) {
+                if (hasA) {
+                    std::memcpy(qDeltaChar, pose.qDelta[cn.slotA], 16);
+                    applyRot = true;
+                }
+            } else {
+                if (hasA && hasB) {
+                    qmath::slerp(pose.qDelta[cn.slotA], pose.qDelta[cn.slotB], cn.blendT, qDeltaChar);
+                    applyRot = true;
+                } else if (hasA) {
+                    std::memcpy(qDeltaChar, pose.qDelta[cn.slotA], 16);
+                    applyRot = true;
+                } else if (hasB) {
+                    std::memcpy(qDeltaChar, pose.qDelta[cn.slotB], 16);
+                    applyRot = true;
+                }
+            }
+        }
+
+        if (applyRot) {
+            float tmp[4], qDeltaGta[4];
+            math::qmul(a.qBasis, qDeltaChar, tmp);
+            math::qmul(tmp, a.qBasisInv, qDeltaGta);
+            math::qmul(qDeltaGta, cn.qEffBindObj, nodeQ[k]);
+            qmath::normalize(nodeQ[k]);
+        } else {
+            std::memcpy(nodeQ[k], cn.qEffBindObj, 16);
+        }
+    }
+
+    auto toChar = [&](const float objP[3], float outC[3]) {
+        math::qrot(a.qBasisInv, objP, outC);
+    };
+
+    // Map 30 GTA nodes onto the 25 canonical contact joints (in actor's local char space)
+    float hipObj[3];
+    if (rig.nodes[22].validBone && rig.nodes[26].validBone) {
+        hipObj[0] = 0.5f * (nodeP[22][0] + nodeP[26][0]);
+        hipObj[1] = 0.5f * (nodeP[22][1] + nodeP[26][1]);
+        hipObj[2] = 0.5f * (nodeP[22][2] + nodeP[26][2]);
+    } else {
+        std::memcpy(hipObj, nodeP[2], 12);
+    }
+    toChar(hipObj, outGta[SLOT_PELVIS]);
+
+    // Fix #1: 0-bias anatomical height-matched spine interpolation for Spine0/1/2/Neck
+    auto getSpineNodeObj = [&](int8_t idx) -> const float* {
+        if (idx < 0) return hipObj;
+        if (idx < kContactNodeCount && rig.nodes[idx].validBone) return nodeP[idx];
+        return hipObj;
+    };
+    static constexpr uint8_t kSpineOutSlots[4] = {
+        static_cast<uint8_t>(SLOT_SPINE0),
+        static_cast<uint8_t>(SLOT_SPINE1),
+        static_cast<uint8_t>(SLOT_SPINE2),
+        static_cast<uint8_t>(SLOT_NECK),
+    };
+    for (int si = 0; si < 4; ++si) {
+        const ContactSpineLerp& sl = rig.spineMap[si];
+        const float* pA = getSpineNodeObj(sl.nodeA);
+        const float* pB = getSpineNodeObj(sl.nodeB);
+        const float a1 = 1.0f - sl.alpha;
+        const float pObj[3] = {
+            a1 * pA[0] + sl.alpha * pB[0],
+            a1 * pA[1] + sl.alpha * pB[1],
+            a1 * pA[2] + sl.alpha * pB[2],
+        };
+        toChar(pObj, outGta[kSpineOutSlots[si]]);
+    }
+    toChar(nodeP[13], outGta[SLOT_HEAD]);
+
+    toChar(nodeP[14], outGta[SLOT_L_CLAVICLE]);
+    toChar(nodeP[15], outGta[SLOT_L_UPPERARM]);
+    toChar(nodeP[16], outGta[SLOT_L_FOREARM]);
+    toChar(nodeP[17], outGta[SLOT_L_HAND]);
+
+    toChar(nodeP[18], outGta[SLOT_R_CLAVICLE]);
+    toChar(nodeP[19], outGta[SLOT_R_UPPERARM]);
+    toChar(nodeP[20], outGta[SLOT_R_FOREARM]);
+    toChar(nodeP[21], outGta[SLOT_R_HAND]);
+
+    toChar(nodeP[22], outGta[SLOT_L_THIGH]);
+    toChar(nodeP[23], outGta[SLOT_L_CALF]);
+    toChar(nodeP[24], outGta[SLOT_L_FOOT]);
+    toChar(nodeP[25], outGta[SLOT_L_TOE0]);
+
+    toChar(nodeP[26], outGta[SLOT_R_THIGH]);
+    toChar(nodeP[27], outGta[SLOT_R_CALF]);
+    toChar(nodeP[28], outGta[SLOT_R_FOOT]);
+    toChar(nodeP[29], outGta[SLOT_R_TOE0]);
+
+    // L_PALM (22), R_PALM (23) from rigid hand-local palm offset scaled by S
+    {
+        const float lDef[3] = {rig.lPalmDefT[0] * S, rig.lPalmDefT[1] * S, rig.lPalmDefT[2] * S};
+        float lRot[3];
+        math::qrot(nodeQ[17], lDef, lRot);
+        const float lObj[3] = {nodeP[17][0] + lRot[0], nodeP[17][1] + lRot[1], nodeP[17][2] + lRot[2]};
+        toChar(lObj, outGta[CJOINT_L_PALM]);
+
+        const float rDef[3] = {rig.rPalmDefT[0] * S, rig.rPalmDefT[1] * S, rig.rPalmDefT[2] * S};
+        float rRot[3];
+        math::qrot(nodeQ[21], rDef, rRot);
+        const float rObj[3] = {nodeP[21][0] + rRot[0], nodeP[21][1] + rRot[1], nodeP[21][2] + rRot[2]};
+        toChar(rObj, outGta[CJOINT_R_PALM]);
+    }
+
+    // HEAD_TOP (24): +headCrownOffset * S along head up axis
+    {
+        const float* qHd = (pose.hasSlot[SLOT_HEAD] != 0) ? pose.qDelta[SLOT_HEAD] : pose.rootRotDelta;
+        const float crownLocal[3] = {0.0f, 0.0f, rig.headCrownOffset * S};
+        float crownRot[3];
+        math::qrot(qHd, crownLocal, crownRot);
+        outGta[CJOINT_HEAD_TOP][0] = outGta[SLOT_HEAD][0] + crownRot[0];
+        outGta[CJOINT_HEAD_TOP][1] = outGta[SLOT_HEAD][1] + crownRot[1];
+        outGta[CJOINT_HEAD_TOP][2] = outGta[SLOT_HEAD][2] + crownRot[2];
+    }
+
+    // Transform into shared scene character frame (exact match to applyActorTransform:
+    // entity rotates in-place by R_z(sceneLocalYawRad) around entityRootChar XY, then shifted by sceneLocalOff)
+    const float ox = a.sceneLocalOff[0];
+    const float oy = a.sceneLocalOff[1];
+    const float oz = a.sceneLocalOff[2];
+    if (std::fabs(a.sceneLocalYawRad) > 1e-5f) {
+        const float pivX = a.useEntityRootPos ? a.entityRootChar[0] : 0.0f;
+        const float pivY = a.useEntityRootPos ? a.entityRootChar[1] : 0.0f;
+        const float c = std::cos(a.sceneLocalYawRad);
+        const float s = std::sin(a.sceneLocalYawRad);
+        for (int j = 0; j < kContactJointCount; ++j) {
+            const float rx = outGta[j][0] - pivX;
+            const float ry = outGta[j][1] - pivY;
+            outGta[j][0] = pivX + (c * rx - s * ry) + ox;
+            outGta[j][1] = pivY + (s * rx + c * ry) + oy;
+            outGta[j][2] += oz;
+        }
+    } else if (std::fabs(ox) > 1e-6f || std::fabs(oy) > 1e-6f || std::fabs(oz) > 1e-6f) {
+        for (int j = 0; j < kContactJointCount; ++j) {
+            outGta[j][0] += ox;
+            outGta[j][1] += oy;
+            outGta[j][2] += oz;
+        }
+    }
+
+    for (int side = 0; side < 2; ++side) {
+        const int jSh = (side == 0) ? SLOT_L_UPPERARM : SLOT_R_UPPERARM;
+        const int jEl = (side == 0) ? SLOT_L_FOREARM  : SLOT_R_FOREARM;
+        const int jWr = (side == 0) ? SLOT_L_HAND     : SLOT_R_HAND;
+        if (outShldr) std::memcpy(outShldr[side], outGta[jSh], 12);
+        if (outElbow) std::memcpy(outElbow[side], outGta[jEl], 12);
+        if (outWrist) std::memcpy(outWrist[side], outGta[jWr], 12);
+        if (outUArmDir) {
+            outUArmDir[side][0] = outGta[jEl][0] - outGta[jSh][0];
+            outUArmDir[side][1] = outGta[jEl][1] - outGta[jSh][1];
+            outUArmDir[side][2] = outGta[jEl][2] - outGta[jSh][2];
+            math::vnorm(outUArmDir[side]);
+        }
+        if (outFArmDir) {
+            outFArmDir[side][0] = outGta[jWr][0] - outGta[jEl][0];
+            outFArmDir[side][1] = outGta[jWr][1] - outGta[jEl][1];
+            outFArmDir[side][2] = outGta[jWr][2] - outGta[jEl][2];
+            math::vnorm(outFArmDir[side]);
+        }
+    }
+}
+
+struct ContactSegDef {
+    uint8_t jA;
+    uint8_t jB;
+    float   rFlesh;
+    bool    isArm;    // true for L/R_FArm and L/R_Hand
+    int8_t  armSide;  // 0 = left, 1 = right, -1 = non-arm
+};
+
+static constexpr int kPartnerSegCount = 16;
+static constexpr ContactSegDef kPartnerSegs[kPartnerSegCount] = {
+    { static_cast<uint8_t>(SLOT_HEAD),       static_cast<uint8_t>(CJOINT_HEAD_TOP), 0.11f,  false, -1 }, // 0: Head
+    { static_cast<uint8_t>(SLOT_NECK),       static_cast<uint8_t>(SLOT_HEAD),       0.07f,  false, -1 }, // 1: Neck
+    { static_cast<uint8_t>(SLOT_SPINE2),     static_cast<uint8_t>(SLOT_NECK),       0.135f, false, -1 }, // 2: UpperChest
+    { static_cast<uint8_t>(SLOT_SPINE1),     static_cast<uint8_t>(SLOT_SPINE2),     0.14f,  false, -1 }, // 3: UpperTorso
+    { static_cast<uint8_t>(SLOT_SPINE0),     static_cast<uint8_t>(SLOT_SPINE1),     0.13f,  false, -1 }, // 4: LowerTorso
+    { static_cast<uint8_t>(SLOT_PELVIS),     static_cast<uint8_t>(SLOT_SPINE0),     0.15f,  false, -1 }, // 5: Pelvis
+    { static_cast<uint8_t>(SLOT_L_UPPERARM), static_cast<uint8_t>(SLOT_L_FOREARM),  0.07f,  false, -1 }, // 6: L_UArm
+    { static_cast<uint8_t>(SLOT_R_UPPERARM), static_cast<uint8_t>(SLOT_R_FOREARM),  0.07f,  false, -1 }, // 7: R_UArm
+    { static_cast<uint8_t>(SLOT_L_FOREARM),  static_cast<uint8_t>(SLOT_L_HAND),     0.06f,  true,   0 }, // 8: L_FArm
+    { static_cast<uint8_t>(SLOT_R_FOREARM),  static_cast<uint8_t>(SLOT_R_HAND),     0.06f,  true,   1 }, // 9: R_FArm
+    { static_cast<uint8_t>(SLOT_L_HAND),     static_cast<uint8_t>(CJOINT_L_PALM),   0.06f,  true,   0 }, // 10: L_Hand
+    { static_cast<uint8_t>(SLOT_R_HAND),     static_cast<uint8_t>(CJOINT_R_PALM),   0.06f,  true,   1 }, // 11: R_Hand
+    { static_cast<uint8_t>(SLOT_L_THIGH),    static_cast<uint8_t>(SLOT_L_CALF),     0.11f,  false, -1 }, // 12: L_Thigh
+    { static_cast<uint8_t>(SLOT_R_THIGH),    static_cast<uint8_t>(SLOT_R_CALF),     0.11f,  false, -1 }, // 13: R_Thigh
+    { static_cast<uint8_t>(SLOT_L_CALF),     static_cast<uint8_t>(SLOT_L_FOOT),     0.07f,  false, -1 }, // 14: L_Calf
+    { static_cast<uint8_t>(SLOT_R_CALF),     static_cast<uint8_t>(SLOT_R_FOOT),     0.07f,  false, -1 }, // 15: R_Calf
+};
+
+struct AvoidCapsule {
+    float a[3];
+    float b[3];
+    float r;
+};
+static constexpr int kAvoidCapsPerPartner = 7;
+
+inline void buildPartnerAvoidCapsules(const float joints[kContactJointCount][3],
+                                      float posScale,
+                                      float bodyScale,
+                                      AvoidCapsule outCaps[kAvoidCapsPerPartner]) {
+    float hip[3], neck[3], p33[3], p67[3];
+    for (int d = 0; d < 3; ++d) {
+        hip[d]  = 0.5f * (joints[SLOT_L_THIGH][d] + joints[SLOT_R_THIGH][d]) * posScale;
+        neck[d] = joints[SLOT_NECK][d] * posScale;
+        const float span = neck[d] - hip[d];
+        p33[d] = hip[d] + (1.0f / 3.0f) * span;
+        p67[d] = hip[d] + (2.0f / 3.0f) * span;
+    }
+    auto setCap = [&](int idx, const float pA[3], const float pB[3], float rBase, bool preScaled) {
+        for (int d = 0; d < 3; ++d) {
+            outCaps[idx].a[d] = preScaled ? pA[d] : (pA[d] * posScale);
+            outCaps[idx].b[d] = preScaled ? pB[d] : (pB[d] * posScale);
+        }
+        outCaps[idx].r = rBase * bodyScale;
+    };
+    setCap(0, hip,                    p33,                     0.140f, true);   // Pelvis
+    setCap(1, p33,                    p67,                     0.130f, true);   // MidTorso
+    setCap(2, p67,                    neck,                    0.125f, true);   // UpperChest
+    setCap(3, joints[SLOT_L_UPPERARM], joints[SLOT_R_UPPERARM], 0.090f, false); // Shoulders
+    setCap(4, joints[SLOT_HEAD],      joints[CJOINT_HEAD_TOP], 0.100f, false);  // Head
+    setCap(5, joints[SLOT_L_THIGH],   joints[SLOT_L_CALF],     0.090f, false);  // L_Thigh
+    setCap(6, joints[SLOT_R_THIGH],   joints[SLOT_R_CALF],     0.090f, false);  // R_Thigh
+}
+
+// C1-smooth excess-penetration push normal & magnitude (zero discontinuity at centerline crossing or onset)
+inline bool computeCapsuleAvoidPush(const float c1G[3], const float c2G[3], float dG,
+                                    const float c1S[3], const float c2S[3],
+                                    float excess,
+                                    float outDir[3],
+                                    float& outMag) {
+    const float wOn = math::smoothstep(0.002f, 0.012f, excess);
+    if (wOn < 1e-4f) {
+        outMag = 0.0f;
+        return false;
+    }
+    const float vG[3] = {c1G[0] - c2G[0], c1G[1] - c2G[1], c1G[2] - c2G[2]};
+    const float vS[3] = {c1S[0] - c2S[0], c1S[1] - c2S[1], c1S[2] - c2S[2]};
+    const float nG = math::vlen(vG);
+    const float nS = math::vlen(vS);
+    const float wSky = math::smoothstep(0.008f, 0.020f, nS);
+
+    if (wSky > 1e-4f) {
+        const float invS = 1.0f / nS;
+        const float dirS[3] = {vS[0] * invS, vS[1] * invS, vS[2] * invS};
+        if (nG > 1e-4f) {
+            const float invG = 1.0f / nG;
+            const float dirG[3] = {vG[0] * invG, vG[1] * invG, vG[2] * invG};
+            const float dotGS   = math::vdot(dirG, dirS);
+            const float tCross  = math::smoothstep(0.35f, -0.05f, dotGS);
+            const float tNear   = math::smoothstep(0.025f, 0.005f, nG);
+            const float tDir    = std::max(tCross, tNear) * wSky;
+            outDir[0] = (1.0f - tDir) * dirG[0] + tDir * dirS[0];
+            outDir[1] = (1.0f - tDir) * dirG[1] + tDir * dirS[1];
+            outDir[2] = (1.0f - tDir) * dirG[2] + tDir * dirS[2];
+            if (!math::vnorm(outDir)) {
+                outDir[0] = dirS[0]; outDir[1] = dirS[1]; outDir[2] = dirS[2];
+            }
+            const float magSame  = std::min(0.10f, excess);
+            const float magCross = std::min(0.12f, excess + dG);
+            const float tMag     = tCross * wSky;
+            outMag = (magSame + tMag * (magCross - magSame)) * wOn;
+        } else {
+            outDir[0] = dirS[0]; outDir[1] = dirS[1]; outDir[2] = dirS[2];
+            outMag = std::min(0.12f, excess + dG) * wOn;
+        }
+    } else {
+        if (nG > 1e-4f) {
+            const float invG = 1.0f / nG;
+            outDir[0] = vG[0] * invG; outDir[1] = vG[1] * invG; outDir[2] = vG[2] * invG;
+        } else {
+            outDir[0] = 0.0f; outDir[1] = 0.0f; outDir[2] = 1.0f;
+        }
+        outMag = std::min(0.10f, excess) * wOn;
+    }
+    return outMag > 1e-5f;
+}
+
+inline void solveTwoBoneArmIK(const float pSh[3],
+                              const float pEl[3],
+                              const float pHa[3],
+                              const float pTgt[3],
+                              float L1,
+                              float L2,
+                              float weight,
+                              float outEl[3],
+                              float outHa[3],
+                              float outQDu[4],
+                              float outQDf[4],
+                              const float* poleOverride = nullptr) {
+    std::memcpy(outEl, pEl, 12);
+    std::memcpy(outHa, pHa, 12);
+    outQDu[0] = 0.0f; outQDu[1] = 0.0f; outQDu[2] = 0.0f; outQDu[3] = 1.0f;
+    outQDf[0] = 0.0f; outQDf[1] = 0.0f; outQDf[2] = 0.0f; outQDf[3] = 1.0f;
+
+    if (weight <= 1e-4f || L1 < 1e-4f || L2 < 1e-4f) return;
+
+    const float tBlend[3] = {
+        pHa[0] + weight * (pTgt[0] - pHa[0]),
+        pHa[1] + weight * (pTgt[1] - pHa[1]),
+        pHa[2] + weight * (pTgt[2] - pHa[2]),
+    };
+    float toT[3] = {tBlend[0] - pSh[0], tBlend[1] - pSh[1], tBlend[2] - pSh[2]};
+    float dist   = math::vlen(toT);
+    if (dist < 1e-5f || !std::isfinite(dist)) return;
+
+    const float maxR = (L1 + L2) * 0.985f;
+    const float minR = std::min(maxR * 0.5f, std::fabs(L1 - L2) + 0.04f);
+    if (dist > maxR) {
+        const float s = maxR / dist;
+        toT[0] *= s; toT[1] *= s; toT[2] *= s;
+        dist = maxR;
+    } else if (dist < minR) {
+        const float s = minR / dist;
+        toT[0] *= s; toT[1] *= s; toT[2] *= s;
+        dist = minR;
+    }
+
+    const float invDist = 1.0f / dist;
+    const float dirT[3] = {toT[0] * invDist, toT[1] * invDist, toT[2] * invDist};
+
+    const float cosA = std::clamp((L1 * L1 + dist * dist - L2 * L2) / (2.0f * L1 * dist), -1.0f, 1.0f);
+    const float sinA = std::sqrt(std::max(0.0f, 1.0f - cosA * cosA));
+
+    // Pole vector preserving current FK elbow bend plane (or overridden by capsule-avoidance pole deflection)
+    const float fkU[3] = {pEl[0] - pSh[0], pEl[1] - pSh[1], pEl[2] - pSh[2]};
+    const float fkF[3] = {pHa[0] - pEl[0], pHa[1] - pEl[1], pHa[2] - pEl[2]};
+    const float fkH[3] = {pHa[0] - pSh[0], pHa[1] - pSh[1], pHa[2] - pSh[2]};
+    const float fkHLen = math::vlen(fkH);
+
+    float pole[3];
+    if (poleOverride) {
+        pole[0] = poleOverride[0];
+        pole[1] = poleOverride[1];
+        pole[2] = poleOverride[2];
+    } else {
+        float poleFk[3] = {0.0f, -1.0f, 0.0f};
+        float fkHDir[3] = {0.0f,  0.0f, 0.0f};
+        if (fkHLen > 1e-5f) {
+            const float invH = 1.0f / fkHLen;
+            fkHDir[0] = fkH[0] * invH; fkHDir[1] = fkH[1] * invH; fkHDir[2] = fkH[2] * invH;
+            const float proj = math::vdot(fkU, fkHDir);
+            poleFk[0] = fkU[0] - proj * fkHDir[0];
+            poleFk[1] = fkU[1] - proj * fkHDir[1];
+            poleFk[2] = fkU[2] - proj * fkHDir[2];
+        }
+        if (math::vlen(poleFk) > 1e-4f && fkHLen > 1e-5f) {
+            float qSwing[4];
+            math::shortestArcQuat(fkHDir, dirT, qSwing);
+            math::qrot(qSwing, poleFk, pole);
+        } else {
+            pole[0] = 0.0f; pole[1] = -1.0f; pole[2] = -0.3f;
+        }
+    }
+
+    const float pDot = math::vdot(pole, dirT);
+    pole[0] -= pDot * dirT[0];
+    pole[1] -= pDot * dirT[1];
+    pole[2] -= pDot * dirT[2];
+    if (!math::vnorm(pole)) {
+        const float fb[3] = {
+            0.0f,
+            (std::fabs(dirT[1]) < 0.9f) ? -1.0f : 0.0f,
+            (std::fabs(dirT[1]) < 0.9f) ?  0.0f : -1.0f,
+        };
+        const float fDot = math::vdot(fb, dirT);
+        pole[0] = fb[0] - fDot * dirT[0];
+        pole[1] = fb[1] - fDot * dirT[1];
+        pole[2] = fb[2] - fDot * dirT[2];
+        if (!math::vnorm(pole)) return;
+    }
+
+    const float newUDir[3] = {
+        cosA * dirT[0] + sinA * pole[0],
+        cosA * dirT[1] + sinA * pole[1],
+        cosA * dirT[2] + sinA * pole[2],
+    };
+    outEl[0] = pSh[0] + L1 * newUDir[0];
+    outEl[1] = pSh[1] + L1 * newUDir[1];
+    outEl[2] = pSh[2] + L1 * newUDir[2];
+    outHa[0] = pSh[0] + toT[0];
+    outHa[1] = pSh[1] + toT[1];
+    outHa[2] = pSh[2] + toT[2];
+
+    float newFDir[3] = {outHa[0] - outEl[0], outHa[1] - outEl[1], outHa[2] - outEl[2]};
+    if (!math::vnorm(newFDir)) return;
+
+    math::shortestArcQuat(fkU, newUDir, outQDu);
+    float fkFAfterU[3];
+    math::qrot(outQDu, fkF, fkFAfterU);
+    float qDfRel[4];
+    math::shortestArcQuat(fkFAfterU, newFDir, qDfRel);
+    math::qmul(qDfRel, outQDu, outQDf);
+    qmath::normalize(outQDf);
+}
+
+// Compact worker-thread Contact IK solver (< 2.6 KB stack frame, down from 11.4 KB):
+//   - Tracks up to kMaxIkActors=3 active actors (actorIdx at local slot 0 + up to 2 closest partners)
+//   - Reuses a single posBuf[3][25][3] for skyPos then gtaPos (preserving only skyPalm[3][2][3])
+//   - Uses lightweight 22-slot ContactPose (404 B) instead of 56-slot SampledPose (984 B)
+__declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
+                                                     int actorIdx,
+                                                     double nowSec,
+                                                     const SampledPose& myPose,
+                                                     float qIkClav[2][4],
+                                                     float qIkUArm[2][4],
+                                                     float qIkFArm[2][4]) {
+    for (int s = 0; s < 2; ++s) {
+        qIkClav[s][0] = 0.0f; qIkClav[s][1] = 0.0f; qIkClav[s][2] = 0.0f; qIkClav[s][3] = 1.0f;
+        qIkUArm[s][0] = 0.0f; qIkUArm[s][1] = 0.0f; qIkUArm[s][2] = 0.0f; qIkUArm[s][3] = 1.0f;
+        qIkFArm[s][0] = 0.0f; qIkFArm[s][1] = 0.0f; qIkFArm[s][2] = 0.0f; qIkFArm[s][3] = 1.0f;
+    }
+
+    if (!g_enableContactIK.load(std::memory_order_relaxed)) return;
+    if (!st || st->actorCount < 2 || actorIdx < 0 || actorIdx >= st->actorCount || actorIdx >= kMaxActors) return;
+
+    const int nActors = std::min(st->actorCount, kMaxActors);
+    const ActorPoseSlot& me = st->actors[actorIdx];
+    if (!me.active || !me.clip || !me.contactRig.valid) return;
+
+    static constexpr int kMaxIkActors  = 3;
+    static constexpr int kMaxHandCands = 4;
+
+    // Select actorIdx at local slot 0, plus up to (kMaxIkActors - 1) closest valid partners
+    int   actorMap[kMaxIkActors]   = {actorIdx, -1, -1};
+    float partnerDist2[kMaxIkActors] = {0.0f, 1e30f, 1e30f};
+    int   localCount = 1;
+
+    for (int i = 0; i < nActors; ++i) {
+        if (i == actorIdx) continue;
+        const ActorPoseSlot& a = st->actors[i];
+        if (!a.active || !a.clip || !a.contactRig.valid) continue;
+        const float dx = (a.entityRootChar[0] + a.sceneLocalOff[0]) - (me.entityRootChar[0] + me.sceneLocalOff[0]);
+        const float dy = (a.entityRootChar[1] + a.sceneLocalOff[1]) - (me.entityRootChar[1] + me.sceneLocalOff[1]);
+        const float dz = (a.entityRootChar[2] + a.sceneLocalOff[2]) - (me.entityRootChar[2] + me.sceneLocalOff[2]);
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (localCount < kMaxIkActors) {
+            actorMap[localCount]     = i;
+            partnerDist2[localCount] = d2;
+            ++localCount;
+        } else {
+            int farSlot = 1;
+            for (int k = 2; k < kMaxIkActors; ++k) {
+                if (partnerDist2[k] > partnerDist2[farSlot]) farSlot = k;
+            }
+            if (d2 < partnerDist2[farSlot]) {
+                actorMap[farSlot]     = i;
+                partnerDist2[farSlot] = d2;
+            }
+        }
+    }
+    if (localCount < 2) return;
+
+    // 1. Reconstruct Skyrim canonical poses into shared posBuf (reused for gtaPos after step 2!)
+    float       posBuf[kMaxIkActors][kContactJointCount][3];
+    float       skyPalm[kMaxIkActors][2][3];
+    ContactPose cachedPartnerPose{};
+    int         cachedPartnerLocal = -1;
+
+    for (int li = 0; li < localCount; ++li) {
+        const ActorPoseSlot& a = st->actors[actorMap[li]];
+        const float invSc = (a.sceneScale > 0.25f) ? (1.0f / a.sceneScale) : 1.0f;
+        const float skyOff[3] = {
+            a.sceneLocalOff[0] * invSc,
+            a.sceneLocalOff[1] * invSc,
+            a.sceneLocalOff[2] * invSc,
+        };
+        if (li == 0) {
+            reconstructSkyrimPose(myPose, a.actorScale, skyOff, a.sceneLocalYawRad, posBuf[0]);
+        } else {
+            cachedPartnerPose = ContactPose{};
+            sampleActorContactPoseAt(a, nowSec, cachedPartnerPose);
+            cachedPartnerLocal = li;
+            reconstructSkyrimPose(cachedPartnerPose, a.actorScale, skyOff, a.sceneLocalYawRad, posBuf[li]);
+        }
+        std::memcpy(skyPalm[li][0], posBuf[li][CJOINT_L_PALM], 12);
+        std::memcpy(skyPalm[li][1], posBuf[li][CJOINT_R_PALM], 12);
+    }
+
+    // 2. Detect partner contact candidates per hand (check local slot 0 FIRST for fast no-contact early-out!)
+    struct HandCand {
+        int8_t  partnerLocal;
+        uint8_t segIdx;
+        uint8_t isArm;
+        uint8_t pad;
+        float   t;
+        float   score;
+        float   w;
+        float   pOff[3];
+    };
+
+    HandCand cands[kMaxIkActors][2][kMaxHandCands];
+    int      candCount[kMaxIkActors][2] = {};
+    bool     domIsArm[kMaxIkActors][2]  = {};
+
+    // Fix #6 (self-touch target): kPartnerSegs indices for the actor's OWN body parts a hand may
+    // legitimately rest on (Pelvis, LowerTorso, L/R Thigh) — never its own arms.
+    static constexpr int kSelfTargetSegs[4] = {5, 4, 12, 13};
+
+    auto detectForActor = [&](int ai) {
+        for (int side = 0; side < 2; ++side) {
+            const float* pWrist = posBuf[ai][side == 0 ? SLOT_L_HAND : SLOT_R_HAND];
+            const float* pPalm  = posBuf[ai][side == 0 ? CJOINT_L_PALM : CJOINT_R_PALM];
+            int   cnt     = 0;
+            float bestSc  = 1e9f;
+            bool  bestArm = false;
+
+            for (int bi = 0; bi < localCount; ++bi) {
+                if (bi == ai) continue;
+                for (int si = 0; si < kPartnerSegCount; ++si) {
+                    const ContactSegDef& seg = kPartnerSegs[si];
+                    const float* sA = posBuf[bi][seg.jA];
+                    const float* sB = posBuf[bi][seg.jB];
+
+                    float cpP[3], cpW[3], tP = 0.0f, tW = 0.0f;
+                    math::closestPointOnSegment(pPalm,  sA, sB, cpP, tP);
+                    math::closestPointOnSegment(pWrist, sA, sB, cpW, tW);
+
+                    const float dPv[3] = {pPalm[0] - cpP[0], pPalm[1] - cpP[1], pPalm[2] - cpP[2]};
+                    const float dWv[3] = {pWrist[0] - cpW[0], pWrist[1] - cpW[1], pWrist[2] - cpW[2]};
+                    const float dp = math::vlen(dPv);
+                    const float dw = math::vlen(dWv);
+
+                    float dUse = dp;
+                    float tUse = tP;
+                    const float* cpUse = cpP;
+                    if (dw < dp) {
+                        dUse  = dw;
+                        tUse  = tW;
+                        cpUse = cpW;
+                    }
+
+                    const float clr = dUse - seg.rFlesh;
+                    const float w   = 1.0f - math::smoothstep(0.045f, 0.140f, clr);
+                    const float sc  = std::max(0.0f, clr) + 0.50f * dUse;
+
+                    if (sc < bestSc) {
+                        bestSc  = sc;
+                        bestArm = seg.isArm;
+                    }
+                    if (w > 1e-4f) {
+                        HandCand hc{};
+                        hc.partnerLocal = static_cast<int8_t>(bi);
+                        hc.segIdx       = static_cast<uint8_t>(si);
+                        hc.isArm        = seg.isArm ? 1u : 0u;
+                        hc.pad          = 0u;
+                        hc.t            = tUse;
+                        hc.score        = sc;
+                        hc.w            = w;
+                        hc.pOff[0]      = pPalm[0] - cpUse[0];
+                        hc.pOff[1]      = pPalm[1] - cpUse[1];
+                        hc.pOff[2]      = pPalm[2] - cpUse[2];
+
+                        if (cnt < kMaxHandCands) {
+                            cands[ai][side][cnt++] = hc;
+                        } else {
+                            int worstIdx = 0;
+                            for (int k = 1; k < kMaxHandCands; ++k) {
+                                if (cands[ai][side][k].score > cands[ai][side][worstIdx].score) {
+                                    worstIdx = k;
+                                }
+                            }
+                            if (hc.score < cands[ai][side][worstIdx].score) {
+                                cands[ai][side][worstIdx] = hc;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fix #6 (self-touch target): Actor 0 may also target its OWN pelvis/lower-torso/thighs,
+            // so the hand lands where the Skyrim animator put it relative to its own body. Detection
+            // runs on Skyrim poses, so it only engages when Skyrim had the hand near its own body;
+            // the weight curve gives the ~15 cm falloff. Never updates domIsArm (these are non-arm,
+            // and must not suppress genuine partner-arm handling in Pass 2).
+            if (ai == 0) {
+                for (int sidx = 0; sidx < 4; ++sidx) {
+                    const ContactSegDef& seg = kPartnerSegs[kSelfTargetSegs[sidx]];
+                    const float* sA = posBuf[ai][seg.jA];
+                    const float* sB = posBuf[ai][seg.jB];
+
+                    float cpP[3], cpW[3], tP = 0.0f, tW = 0.0f;
+                    math::closestPointOnSegment(pPalm,  sA, sB, cpP, tP);
+                    math::closestPointOnSegment(pWrist, sA, sB, cpW, tW);
+
+                    const float dPv[3] = {pPalm[0] - cpP[0], pPalm[1] - cpP[1], pPalm[2] - cpP[2]};
+                    const float dWv[3] = {pWrist[0] - cpW[0], pWrist[1] - cpW[1], pWrist[2] - cpW[2]};
+                    const float dp = math::vlen(dPv);
+                    const float dw = math::vlen(dWv);
+
+                    float dUse = dp;
+                    float tUse = tP;
+                    const float* cpUse = cpP;
+                    if (dw < dp) {
+                        dUse  = dw;
+                        tUse  = tW;
+                        cpUse = cpW;
+                    }
+
+                    const float clr = dUse - seg.rFlesh;
+                    const float w   = 1.0f - math::smoothstep(0.045f, 0.140f, clr);
+                    if (w > 1e-4f) {
+                        HandCand hc{};
+                        hc.partnerLocal = static_cast<int8_t>(ai);
+                        hc.segIdx       = static_cast<uint8_t>(kSelfTargetSegs[sidx]);
+                        hc.isArm        = 0u;
+                        hc.pad          = 0u;
+                        hc.t            = tUse;
+                        hc.score        = std::max(0.0f, clr) + 0.50f * dUse;
+                        hc.w            = w;
+                        hc.pOff[0]      = pPalm[0] - cpUse[0];
+                        hc.pOff[1]      = pPalm[1] - cpUse[1];
+                        hc.pOff[2]      = pPalm[2] - cpUse[2];
+
+                        if (cnt < kMaxHandCands) {
+                            cands[ai][side][cnt++] = hc;
+                        } else {
+                            int worstIdx = 0;
+                            for (int k = 1; k < kMaxHandCands; ++k) {
+                                if (cands[ai][side][k].score > cands[ai][side][worstIdx].score) {
+                                    worstIdx = k;
+                                }
+                            }
+                            if (hc.score < cands[ai][side][worstIdx].score) {
+                                cands[ai][side][worstIdx] = hc;
+                            }
+                        }
+                    }
+                }
+            }
+
+            candCount[ai][side] = cnt;
+            domIsArm[ai][side]  = (cnt > 0) ? bestArm : false;
+        }
+    };
+
+    detectForActor(0);
+
+    // Fix #4: Allow capsule avoidance even when candCount[0] == 0; only early-out when no partner is within 1.5m
+    bool anyPartnerNear = false;
+    const float mySceneSc = (me.sceneScale > 0.25f) ? me.sceneScale : 1.0f;
+    for (int li = 1; li < localCount; ++li) {
+        const float ptSc = (st->actors[actorMap[li]].sceneScale > 0.25f) ? st->actors[actorMap[li]].sceneScale : mySceneSc;
+        const float dx = posBuf[li][SLOT_PELVIS][0] * ptSc - posBuf[0][SLOT_PELVIS][0] * mySceneSc;
+        const float dy = posBuf[li][SLOT_PELVIS][1] * ptSc - posBuf[0][SLOT_PELVIS][1] * mySceneSc;
+        const float dz = posBuf[li][SLOT_PELVIS][2] * ptSc - posBuf[0][SLOT_PELVIS][2] * mySceneSc;
+        if (dx * dx + dy * dy + dz * dz <= 1.5f * 1.5f) {
+            anyPartnerNear = true;
+            break;
+        }
+    }
+    const bool hasMyContact = (candCount[0][0] > 0 || candCount[0][1] > 0);
+    if (!anyPartnerNear && !hasMyContact) {
+        return;  // Fast early-out: no partner within 1.5m and neither hand near any partner segment
+    }
+    if (hasMyContact) {
+        for (int li = 1; li < localCount; ++li) {
+            detectForActor(li);
+        }
+    }
+
+    // Preserve Actor 0's Skyrim*sceneScale arm joints & partner Skyrim*sceneScale avoidance capsules before reusing posBuf!
+    float skyMyEl[2][3], skyMyHa[2][3], skyMyPa[2][3];
+    for (int side = 0; side < 2; ++side) {
+        const int jEl = (side == 0) ? SLOT_L_FOREARM : SLOT_R_FOREARM;
+        const int jHa = (side == 0) ? SLOT_L_HAND    : SLOT_R_HAND;
+        const int jPa = (side == 0) ? CJOINT_L_PALM  : CJOINT_R_PALM;
+        for (int d = 0; d < 3; ++d) {
+            skyMyEl[side][d] = posBuf[0][jEl][d] * mySceneSc;
+            skyMyHa[side][d] = posBuf[0][jHa][d] * mySceneSc;
+            skyMyPa[side][d] = posBuf[0][jPa][d] * mySceneSc;
+        }
+    }
+    // Fix #5 (self-touch): append Actor 0's OWN Pelvis + MidTorso + L/R Thigh capsules (indices
+    // 0,1,5,6 of the 7-capsule body set; excludes arms/chest/head) so forearm & hand clear own body.
+    static constexpr int kSelfCaps = 4;
+    static constexpr int kSelfCapSrc[kSelfCaps] = {0, 1, 5, 6};  // Pelvis, MidTorso, L_Thigh, R_Thigh
+    static constexpr int kMaxPartnerCaps = (kMaxIkActors - 1) * kAvoidCapsPerPartner;
+    AvoidCapsule partnerCapsSky[kMaxPartnerCaps + kSelfCaps];
+    AvoidCapsule partnerCapsGta[kMaxPartnerCaps + kSelfCaps];
+    int numPartnerCaps = 0;
+    for (int bi = 1; bi < localCount; ++bi) {
+        const ActorPoseSlot& b = st->actors[actorMap[bi]];
+        const float bSc     = (b.sceneScale > 0.25f) ? b.sceneScale : 1.0f;
+        const float bActSc  = (b.actorScale > 0.25f) ? b.actorScale : 1.0f;
+        const float bAlSc   = (b.alignScale > 0.25f) ? b.alignScale : 1.0f;
+        const float bodyScB = bSc * bActSc * bAlSc;
+        buildPartnerAvoidCapsules(posBuf[bi], bSc, bodyScB, &partnerCapsSky[numPartnerCaps]);
+        numPartnerCaps += kAvoidCapsPerPartner;
+    }
+
+    // Self body-scale (Actor 0) and the index where the 4 self capsules are appended in both arrays.
+    const float selfActSc  = (me.actorScale > 0.25f) ? me.actorScale : 1.0f;
+    const float selfAlSc   = (me.alignScale > 0.25f) ? me.alignScale : 1.0f;
+    const float selfBodySc = mySceneSc * selfActSc * selfAlSc;
+    const int   selfCapBase = numPartnerCaps;
+    {
+        AvoidCapsule selfTmp[kAvoidCapsPerPartner];
+        buildPartnerAvoidCapsules(posBuf[0], mySceneSc, selfBodySc, selfTmp);  // Sky space (pre-FK)
+        for (int k = 0; k < kSelfCaps; ++k) partnerCapsSky[selfCapBase + k] = selfTmp[kSelfCapSrc[k]];
+    }
+
+    // 3. Evaluate S_ent-scaled GTA FK in shared scene frame, reusing posBuf!
+    for (int li = 0; li < localCount; ++li) {
+        const ActorPoseSlot& a = st->actors[actorMap[li]];
+        if (li == 0) {
+            evalGtaContactFK(a, myPose, posBuf[0]);
+        } else if (li == cachedPartnerLocal) {
+            evalGtaContactFK(a, cachedPartnerPose, posBuf[li]);
+        } else {
+            cachedPartnerPose = ContactPose{};
+            sampleActorContactPoseAt(a, nowSec, cachedPartnerPose);
+            cachedPartnerLocal = li;
+            evalGtaContactFK(a, cachedPartnerPose, posBuf[li]);
+        }
+    }
+
+    {
+        int capCursor = 0;
+        for (int bi = 1; bi < localCount; ++bi) {
+            const ActorPoseSlot& b = st->actors[actorMap[bi]];
+            const float bSc     = (b.sceneScale > 0.25f) ? b.sceneScale : 1.0f;
+            const float bActSc  = (b.actorScale > 0.25f) ? b.actorScale : 1.0f;
+            const float bAlSc   = (b.alignScale > 0.25f) ? b.alignScale : 1.0f;
+            const float bodyScB = bSc * bActSc * bAlSc;
+            buildPartnerAvoidCapsules(posBuf[bi], 1.0f, bodyScB, &partnerCapsGta[capCursor]);
+            capCursor += kAvoidCapsPerPartner;
+        }
+    }
+    {
+        AvoidCapsule selfTmp[kAvoidCapsPerPartner];
+        buildPartnerAvoidCapsules(posBuf[0], 1.0f, selfBodySc, selfTmp);  // GTA space (post-FK)
+        for (int k = 0; k < kSelfCaps; ++k) partnerCapsGta[selfCapBase + k] = selfTmp[kSelfCapSrc[k]];
+    }
+    numPartnerCaps += kSelfCaps;  // self capsules now included in the Fix #4 excess-penetration loop
+
+    float ikHand[kMaxIkActors][2][3];
+    float ikElbow[kMaxIkActors][2][3];
+    float ikPalm[kMaxIkActors][2][3];
+    for (int li = 0; li < localCount; ++li) {
+        std::memcpy(ikHand[li][0],  posBuf[li][SLOT_L_HAND],   12);
+        std::memcpy(ikHand[li][1],  posBuf[li][SLOT_R_HAND],   12);
+        std::memcpy(ikElbow[li][0], posBuf[li][SLOT_L_FOREARM], 12);
+        std::memcpy(ikElbow[li][1], posBuf[li][SLOT_R_FOREARM], 12);
+        std::memcpy(ikPalm[li][0],  posBuf[li][CJOINT_L_PALM], 12);
+        std::memcpy(ikPalm[li][1],  posBuf[li][CJOINT_R_PALM], 12);
+    }
+
+    auto curPos = [&](int ai, uint8_t jointIdx) -> const float* {
+        if (jointIdx == SLOT_L_HAND)    return ikHand[ai][0];
+        if (jointIdx == SLOT_R_HAND)    return ikHand[ai][1];
+        if (jointIdx == SLOT_L_FOREARM) return ikElbow[ai][0];
+        if (jointIdx == SLOT_R_FOREARM) return ikElbow[ai][1];
+        if (jointIdx == CJOINT_L_PALM)  return ikPalm[ai][0];
+        if (jointIdx == CJOINT_R_PALM)  return ikPalm[ai][1];
+        return posBuf[ai][jointIdx];
+    };
+
+    float qClavScene[2][4] = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}};
+    float qUArmScene[2][4] = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}};
+    float qFArmScene[2][4] = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}};
+
+    // Post-clavicle-assist reference FK arm for Actor 0 (consumed by Fix #4 pole-deflected re-solve!)
+    float shUsed[2][3], elFkShifted[2][3], haFkShifted[2][3];
+    for (int side = 0; side < 2; ++side) {
+        std::memcpy(shUsed[side],      posBuf[0][side == 0 ? SLOT_L_UPPERARM : SLOT_R_UPPERARM], 12);
+        std::memcpy(elFkShifted[side], posBuf[0][side == 0 ? SLOT_L_FOREARM  : SLOT_R_FOREARM],  12);
+        std::memcpy(haFkShifted[side], posBuf[0][side == 0 ? SLOT_L_HAND     : SLOT_R_HAND],     12);
+    }
+
+    if (hasMyContact) {
+        // 4. Identify symmetric mutual arm-to-arm pairs (w_me > 0.3 && w_pt > 0.3)
+        int8_t mutualActor[kMaxIkActors][2];
+        int8_t mutualSide[kMaxIkActors][2];
+        for (int li = 0; li < kMaxIkActors; ++li) {
+            mutualActor[li][0] = -1; mutualActor[li][1] = -1;
+            mutualSide[li][0]  = -1; mutualSide[li][1]  = -1;
+        }
+        for (int ai = 0; ai < localCount; ++ai) {
+            for (int side = 0; side < 2; ++side) {
+                const int cntA = candCount[ai][side];
+                if (cntA == 0) continue;
+                bool found = false;
+                for (int bi = 0; bi < localCount && !found; ++bi) {
+                    if (bi == ai) continue;
+                    for (int ps = 0; ps < 2; ++ps) {
+                        float wMe = 0.0f;
+                        for (int k = 0; k < cntA; ++k) {
+                            const HandCand& c = cands[ai][side][k];
+                            if (c.partnerLocal == bi && kPartnerSegs[c.segIdx].isArm &&
+                                kPartnerSegs[c.segIdx].armSide == ps) {
+                                wMe = std::max(wMe, c.w);
+                            }
+                        }
+                        if (wMe <= 0.3f) continue;
+                        float wPt = 0.0f;
+                        const int cntB = candCount[bi][ps];
+                        for (int k = 0; k < cntB; ++k) {
+                            const HandCand& c = cands[bi][ps][k];
+                            if (c.partnerLocal == ai && kPartnerSegs[c.segIdx].isArm &&
+                                kPartnerSegs[c.segIdx].armSide == side) {
+                                wPt = std::max(wPt, c.w);
+                            }
+                        }
+                        if (wPt > 0.3f) {
+                            mutualActor[ai][side] = static_cast<int8_t>(bi);
+                            mutualSide[ai][side]  = static_cast<int8_t>(ps);
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Softmax blended wrist target (tau = 0.008m, scaled by sceneScale ONLY since skyPos has actorScale)
+        auto computeBlendedTarget = [&](int ai, int side, int mutBi, int mutPs,
+                                        float outTgt[3], float& outW) -> bool {
+            const int cnt = candCount[ai][side];
+            if (cnt <= 0) return false;
+
+            const float* pMyPalmFk  = posBuf[ai][side == 0 ? CJOINT_L_PALM : CJOINT_R_PALM];
+            const float* pMyWristFk = posBuf[ai][side == 0 ? SLOT_L_HAND   : SLOT_R_HAND];
+            const float  gtaPalmOff[3] = {
+                pMyPalmFk[0] - pMyWristFk[0],
+                pMyPalmFk[1] - pMyWristFk[1],
+                pMyPalmFk[2] - pMyWristFk[2],
+            };
+
+            float minSc = cands[ai][side][0].score;
+            for (int k = 1; k < cnt; ++k) {
+                minSc = std::min(minSc, cands[ai][side][k].score);
+            }
+
+            constexpr float kInvTau = 1.0f / 0.008f;
+            const float sceneSc = st->actors[actorMap[ai]].sceneScale;
+            float num[3] = {0.0f, 0.0f, 0.0f};
+            float den    = 0.0f;
+            float wMax   = 0.0f;
+
+            for (int k = 0; k < cnt; ++k) {
+                const HandCand& c = cands[ai][side][k];
+                const ContactSegDef& seg = kPartnerSegs[c.segIdx];
+                const float alpha = c.w * std::exp(-(c.score - minSc) * kInvTau);
+                float desPalm[3];
+
+                if (mutBi >= 0 && c.partnerLocal == mutBi && seg.isArm && seg.armSide == mutPs) {
+                    const float* pPtPalmFk = posBuf[mutBi][mutPs == 0 ? CJOINT_L_PALM : CJOINT_R_PALM];
+                    const float* skyPA     = skyPalm[ai][side];
+                    const float* skyPB     = skyPalm[mutBi][mutPs];
+                    for (int d = 0; d < 3; ++d) {
+                        desPalm[d] = 0.5f * (pMyPalmFk[d] + pPtPalmFk[d]) +
+                                     0.5f * (skyPA[d] - skyPB[d]) * sceneSc;
+                    }
+                } else {
+                    const float* gA = curPos(c.partnerLocal, seg.jA);
+                    const float* gB = curPos(c.partnerLocal, seg.jB);
+                    const float oneMinusT = 1.0f - c.t;
+                    for (int d = 0; d < 3; ++d) {
+                        const float gCp = oneMinusT * gA[d] + c.t * gB[d];
+                        desPalm[d] = gCp + c.pOff[d] * sceneSc;
+                    }
+                }
+
+                num[0] += alpha * (desPalm[0] - gtaPalmOff[0]);
+                num[1] += alpha * (desPalm[1] - gtaPalmOff[1]);
+                num[2] += alpha * (desPalm[2] - gtaPalmOff[2]);
+                den    += alpha;
+                wMax    = std::max(wMax, c.w);
+            }
+
+            if (den < 1e-8f || wMax < 1e-4f) return false;
+            const float invDen = 1.0f / den;
+            outTgt[0] = num[0] * invDen;
+            outTgt[1] = num[1] * invDen;
+            outTgt[2] = num[2] * invDen;
+            outW      = wMax;
+            return true;
+        };
+
+        auto solveOneArm = [&](int ai, int side, const float tgt[3], float w) {
+            const ActorPoseSlot& a = st->actors[actorMap[ai]];
+            const float S = (a.entityScale > 0.25f) ? a.entityScale : 1.0f;
+            const float* pCl = posBuf[ai][side == 0 ? SLOT_L_CLAVICLE : SLOT_R_CLAVICLE];
+            float pSh[3], pEl[3], pHa[3];
+            std::memcpy(pSh, posBuf[ai][side == 0 ? SLOT_L_UPPERARM : SLOT_R_UPPERARM], 12);
+            std::memcpy(pEl, posBuf[ai][side == 0 ? SLOT_L_FOREARM  : SLOT_R_FOREARM],  12);
+            std::memcpy(pHa, posBuf[ai][side == 0 ? SLOT_L_HAND     : SLOT_R_HAND],     12);
+
+            const float L1 = ((side == 0) ? a.contactRig.armLenL[0] : a.contactRig.armLenR[0]) * S;
+            const float L2 = ((side == 0) ? a.contactRig.armLenL[1] : a.contactRig.armLenR[1]) * S;
+
+            // Smooth clavicle reach assist (up to 8 deg when dist > 0.88 * (L1 + L2))
+            float qDc[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            const float tBlend[3] = {
+                pHa[0] + w * (tgt[0] - pHa[0]),
+                pHa[1] + w * (tgt[1] - pHa[1]),
+                pHa[2] + w * (tgt[2] - pHa[2]),
+            };
+            const float dRawVec[3] = {tBlend[0] - pSh[0], tBlend[1] - pSh[1], tBlend[2] - pSh[2]};
+            const float dRaw = math::vlen(dRawVec);
+            constexpr float kClavAssistRad = 8.0f * (3.14159265358979323846f / 180.0f);
+
+            if (dRaw > 0.88f * (L1 + L2)) {
+                const float needFrac = math::smoothstep(0.88f * (L1 + L2), 1.05f * (L1 + L2), dRaw);
+                const float vClSh[3] = {pSh[0] - pCl[0], pSh[1] - pCl[1], pSh[2] - pCl[2]};
+                const float vClT[3]  = {tBlend[0] - pCl[0], tBlend[1] - pCl[1], tBlend[2] - pCl[2]};
+                float qFull[4];
+                math::shortestArcQuat(vClSh, vClT, qFull);
+                const float angRad = 2.0f * std::acos(std::clamp(std::fabs(qFull[3]), 0.0f, 1.0f));
+                if (angRad > 1e-4f) {
+                    const float tCl = std::min(1.0f, (kClavAssistRad * needFrac) / angRad);
+                    const float idQ[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                    qmath::slerp(idQ, qFull, tCl, qDc);
+                    float rotClSh[3];
+                    math::qrot(qDc, vClSh, rotClSh);
+                    const float newSh[3] = {pCl[0] + rotClSh[0], pCl[1] + rotClSh[1], pCl[2] + rotClSh[2]};
+                    const float shift[3] = {newSh[0] - pSh[0], newSh[1] - pSh[1], newSh[2] - pSh[2]};
+                    for (int d = 0; d < 3; ++d) {
+                        pSh[d]  = newSh[d];
+                        pEl[d] += shift[d];
+                        pHa[d] += shift[d];
+                    }
+                }
+            }
+
+            float nEl[3], nHa[3], qDu[4], qDf[4];
+            solveTwoBoneArmIK(pSh, pEl, pHa, tgt, L1, L2, w, nEl, nHa, qDu, qDf);
+
+            const float* fkPalm  = posBuf[ai][side == 0 ? CJOINT_L_PALM : CJOINT_R_PALM];
+            const float* fkWrist = posBuf[ai][side == 0 ? SLOT_L_HAND   : SLOT_R_HAND];
+            std::memcpy(ikElbow[ai][side], nEl, 12);
+            std::memcpy(ikHand[ai][side],  nHa, 12);
+            ikPalm[ai][side][0] = nHa[0] + (fkPalm[0] - fkWrist[0]);
+            ikPalm[ai][side][1] = nHa[1] + (fkPalm[1] - fkWrist[1]);
+            ikPalm[ai][side][2] = nHa[2] + (fkPalm[2] - fkWrist[2]);
+
+            if (ai == 0) {
+                std::memcpy(qClavScene[side], qDc, 16);
+                std::memcpy(qUArmScene[side], qDu, 16);
+                std::memcpy(qFArmScene[side], qDf, 16);
+                std::memcpy(shUsed[side],      pSh, 12);
+                std::memcpy(elFkShifted[side], pEl, 12);
+                std::memcpy(haFkShifted[side], pHa, 12);
+            }
+        };
+
+        // 6. Pass 1: non-arm dominant targets + symmetric mutual arm-arm pairs
+        float p1Tgt[kMaxIkActors][2][3];
+        float p1W[kMaxIkActors][2]   = {};
+        bool  hasP1[kMaxIkActors][2] = {};
+
+        for (int ai = 0; ai < localCount; ++ai) {
+            for (int side = 0; side < 2; ++side) {
+                if (candCount[ai][side] == 0) continue;
+                if (mutualActor[ai][side] >= 0) {
+                    if (computeBlendedTarget(ai, side, mutualActor[ai][side], mutualSide[ai][side],
+                                             p1Tgt[ai][side], p1W[ai][side])) {
+                        hasP1[ai][side] = true;
+                    }
+                } else if (!domIsArm[ai][side]) {
+                    if (computeBlendedTarget(ai, side, -1, -1, p1Tgt[ai][side], p1W[ai][side])) {
+                        hasP1[ai][side] = true;
+                    }
+                }
+            }
+        }
+        for (int ai = 0; ai < localCount; ++ai) {
+            for (int side = 0; side < 2; ++side) {
+                if (hasP1[ai][side]) {
+                    solveOneArm(ai, side, p1Tgt[ai][side], p1W[ai][side]);
+                }
+            }
+        }
+
+        // 7. Pass 2: non-mutual hands that target/blend any partner forearm/hand (reads Pass-1 updated positions!)
+        for (int ai = 0; ai < localCount; ++ai) {
+            for (int side = 0; side < 2; ++side) {
+                const int cnt = candCount[ai][side];
+                if (cnt == 0 || mutualActor[ai][side] >= 0) continue;
+                bool anyArm = !hasP1[ai][side];
+                if (!anyArm) {
+                    for (int k = 0; k < cnt; ++k) {
+                        if (cands[ai][side][k].isArm != 0u) {
+                            anyArm = true;
+                            break;
+                        }
+                    }
+                }
+                if (anyArm) {
+                    float tgt[3], w = 0.0f;
+                    if (computeBlendedTarget(ai, side, -1, -1, tgt, w)) {
+                        solveOneArm(ai, side, tgt, w);
+                    }
+                }
+            }
+        }
+    }
+
+    // 7b. Fix #4: C1-smooth Excess-Penetration Arm Capsule Avoidance + Pole Deflection (Actor 0)
+    if (numPartnerCaps > 0) {
+        const float S0      = (me.entityScale > 0.25f) ? me.entityScale : 1.0f;
+        const float actSc0  = (me.actorScale  > 0.25f) ? me.actorScale  : 1.0f;
+        const float alSc0   = (me.alignScale  > 0.25f) ? me.alignScale  : 1.0f;
+        const float bodySc0 = mySceneSc * actSc0 * alSc0;
+        const float rFA     = 0.040f * bodySc0;
+        const float rHa     = 0.032f * bodySc0;
+
+        for (int side = 0; side < 2; ++side) {
+            const float L1 = ((side == 0) ? me.contactRig.armLenL[0] : me.contactRig.armLenR[0]) * S0;
+            const float L2 = ((side == 0) ? me.contactRig.armLenL[1] : me.contactRig.armLenR[1]) * S0;
+            const int   jHa = (side == 0) ? SLOT_L_HAND   : SLOT_R_HAND;
+            const int   jPa = (side == 0) ? CJOINT_L_PALM : CJOINT_R_PALM;
+
+            const float palmOff[3] = {
+                posBuf[0][jPa][0] - posBuf[0][jHa][0],
+                posBuf[0][jPa][1] - posBuf[0][jHa][1],
+                posBuf[0][jPa][2] - posBuf[0][jHa][2],
+            };
+            float curEl[3], curHa[3];
+            std::memcpy(curEl, ikElbow[0][side], 12);
+            std::memcpy(curHa, ikHand[0][side],  12);
+
+            for (int iter = 0; iter < 2; ++iter) {
+                float pushHa[3]     = {0.0f, 0.0f, 0.0f};
+                float pushEl[3]     = {0.0f, 0.0f, 0.0f};
+                float selfPushHa[3] = {0.0f, 0.0f, 0.0f};
+                const float curPa[3] = {
+                    curHa[0] + palmOff[0],
+                    curHa[1] + palmOff[1],
+                    curHa[2] + palmOff[2],
+                };
+
+                for (int ci = 0; ci < numPartnerCaps; ++ci) {
+                    const AvoidCapsule& capG = partnerCapsGta[ci];
+                    const AvoidCapsule& capS = partnerCapsSky[ci];
+                    const bool isSelfCap     = (ci >= selfCapBase);
+
+                    // 1) Forearm [curEl -> curHa]
+                    {
+                        float sG = 0.0f, tG = 0.0f, c1G[3], c2G[3];
+                        const float dG = math::segSegClosest(curEl, curHa, capG.a, capG.b, sG, tG, c1G, c2G);
+                        const float penG = (rFA + capG.r) - dG;
+                        if (penG > 0.002f) {
+                            float sS = 0.0f, tS = 0.0f, c1S[3], c2S[3];
+                            const float dS = math::segSegClosest(skyMyEl[side], skyMyHa[side], capS.a, capS.b, sS, tS, c1S, c2S);
+                            const float penS = std::max(0.0f, (rFA + capS.r) - dS);
+                            float penSEff = penS;
+                            if (isSelfCap) {
+                                // Cap Skyrim baseline penetration for self-body forearm collision:
+                                // Pelvis (src 0) allows up to 4.0 cm soft-tissue overlap so wrist reaches groin;
+                                // MidTorso / L_Thigh / R_Thigh allow up to 2.0 cm (scaled by bodySc0).
+                                const int   selfIdx     = ci - selfCapBase;
+                                const float maxSelfBase = ((selfIdx == 0) ? 0.040f : 0.020f) * bodySc0;
+                                penSEff = std::min(penS, maxSelfBase);
+                            }
+                            const float excess = penG - penSEff;
+                            float outDir[3], pushMag = 0.0f;
+                            if (excess > 0.002f &&
+                                computeCapsuleAvoidPush(c1G, c2G, dG, c1S, c2S, excess, outDir, pushMag)) {
+                                if (isSelfCap) {
+                                    // Forearm self-collision: bias push strongly into elbow (pole deflection)
+                                    // and attenuate/cap hand displacement so the forearm arcs cleanly around
+                                    // belly/thigh while the hand stays near the groin/body target.
+                                    const float kEl = pushMag * (1.0f + 0.45f * (1.0f - sG));
+                                    const float kHa = pushMag * (0.20f + 0.80f * sG) * 0.50f;
+                                    pushEl[0]     += outDir[0] * kEl; pushEl[1]     += outDir[1] * kEl; pushEl[2]     += outDir[2] * kEl;
+                                    selfPushHa[0] += outDir[0] * kHa; selfPushHa[1] += outDir[1] * kHa; selfPushHa[2] += outDir[2] * kHa;
+                                } else {
+                                    const float wEl   = 1.0f - sG;
+                                    const float wHa   = sG;
+                                    const float normW = std::max(0.5f, wEl * wEl + wHa * wHa);
+                                    const float kEl   = pushMag * wEl / normW;
+                                    const float kHa   = pushMag * wHa / normW;
+                                    pushEl[0] += outDir[0] * kEl; pushEl[1] += outDir[1] * kEl; pushEl[2] += outDir[2] * kEl;
+                                    pushHa[0] += outDir[0] * kHa; pushHa[1] += outDir[1] * kHa; pushHa[2] += outDir[2] * kHa;
+                                }
+                            }
+                        }
+                    }
+
+                    // 2) Hand [curHa -> curPa] — keeps full penG - penS against self capsules so palm can touch groin/thighs
+                    {
+                        float sG = 0.0f, tG = 0.0f, c1G[3], c2G[3];
+                        const float dG = math::segSegClosest(curHa, curPa, capG.a, capG.b, sG, tG, c1G, c2G);
+                        const float penG = (rHa + capG.r) - dG;
+                        if (penG > 0.002f) {
+                            float sS = 0.0f, tS = 0.0f, c1S[3], c2S[3];
+                            const float dS = math::segSegClosest(skyMyHa[side], skyMyPa[side], capS.a, capS.b, sS, tS, c1S, c2S);
+                            const float penS = std::max(0.0f, (rHa + capS.r) - dS);
+                            const float excess = penG - penS;
+                            float outDir[3], pushMag = 0.0f;
+                            if (excess > 0.002f &&
+                                computeCapsuleAvoidPush(c1G, c2G, dG, c1S, c2S, excess, outDir, pushMag)) {
+                                pushHa[0] += outDir[0] * pushMag;
+                                pushHa[1] += outDir[1] * pushMag;
+                                pushHa[2] += outDir[2] * pushMag;
+                            }
+                        }
+                    }
+                }
+
+                // Softly cap self-forearm hand displacement (5.5 cm * bodySc0 per iter) without restricting partner avoidance
+                const float nSelfHa   = math::vlen(selfPushHa);
+                const float maxSelfHa = 0.055f * bodySc0;
+                if (nSelfHa > maxSelfHa && nSelfHa > 1e-6f) {
+                    const float sc = maxSelfHa / nSelfHa;
+                    selfPushHa[0] *= sc; selfPushHa[1] *= sc; selfPushHa[2] *= sc;
+                }
+                pushHa[0] += selfPushHa[0]; pushHa[1] += selfPushHa[1]; pushHa[2] += selfPushHa[2];
+
+                const float nh = math::vlen(pushHa);
+                const float ne = math::vlen(pushEl);
+                if (nh < 0.0005f && ne < 0.0005f) break;
+                if (nh > 0.12f) {
+                    const float sc = 0.12f / nh;
+                    pushHa[0] *= sc; pushHa[1] *= sc; pushHa[2] *= sc;
+                }
+                if (ne > 0.12f) {
+                    const float sc = 0.12f / ne;
+                    pushEl[0] *= sc; pushEl[1] *= sc; pushEl[2] *= sc;
+                }
+
+                const float newTgtHa[3] = {curHa[0] + pushHa[0], curHa[1] + pushHa[1], curHa[2] + pushHa[2]};
+                const float poleVec[3]  = {
+                    (curEl[0] + pushEl[0]) - shUsed[side][0],
+                    (curEl[1] + pushEl[1]) - shUsed[side][1],
+                    (curEl[2] + pushEl[2]) - shUsed[side][2],
+                };
+                float nEl[3], nHa[3], qDuNew[4], qDfNew[4];
+                solveTwoBoneArmIK(shUsed[side], elFkShifted[side], haFkShifted[side],
+                                  newTgtHa, L1, L2, 1.0f, nEl, nHa, qDuNew, qDfNew, poleVec);
+                std::memcpy(qUArmScene[side], qDuNew, 16);
+                std::memcpy(qFArmScene[side], qDfNew, 16);
+                std::memcpy(curEl, nEl, 12);
+                std::memcpy(curHa, nHa, 12);
+                std::memcpy(ikElbow[0][side], nEl, 12);
+                std::memcpy(ikHand[0][side],  nHa, 12);
+                ikPalm[0][side][0] = nHa[0] + palmOff[0];
+                ikPalm[0][side][1] = nHa[1] + palmOff[1];
+                ikPalm[0][side][2] = nHa[2] + palmOff[2];
+            }
+        }
+    }
+
+    // 8. Convert scene-space IK deltas into actorIdx's local character space via inv(qYaw) * qScene * qYaw
+    const bool hasYaw = std::fabs(me.sceneLocalYawRad) > 1e-5f;
+    float qYaw[4]    = {0.0f, 0.0f, 0.0f, 1.0f};
+    float qYawInv[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (hasYaw) {
+        const float half = 0.5f * me.sceneLocalYawRad;
+        qYaw[2]    = std::sin(half);
+        qYaw[3]    = std::cos(half);
+        qYawInv[2] = -qYaw[2];
+        qYawInv[3] =  qYaw[3];
+    }
+
+    auto toLocalCharQ = [&](const float qScene[4], float outLocal[4]) {
+        if (hasYaw) {
+            float tmp[4];
+            math::qmul(qYawInv, qScene, tmp);
+            math::qmul(tmp, qYaw, outLocal);
+            qmath::normalize(outLocal);
+        } else {
+            std::memcpy(outLocal, qScene, 16);
+        }
+        if (!std::isfinite(outLocal[0] + outLocal[1] + outLocal[2] + outLocal[3])) {
+            outLocal[0] = 0.0f; outLocal[1] = 0.0f; outLocal[2] = 0.0f; outLocal[3] = 1.0f;
+        }
+    };
+
+    for (int side = 0; side < 2; ++side) {
+        toLocalCharQ(qClavScene[side], qIkClav[side]);
+        toLocalCharQ(qUArmScene[side], qIkUArm[side]);
+        toLocalCharQ(qFArmScene[side], qIkFArm[side]);
+    }
+}
+
+// Lock-free 250 Hz (4 ms) per-actor Contact IK cache to avoid recomputing 2-actor FK + IK
+// across multiple GTA VI SkeletonPose passes per frame (main, shadow, reflection, cloth).
+struct alignas(64) ContactIkCache {
+    std::atomic<uint32_t> seq{0};  // even = stable, odd = writer holds slot
+    uint32_t              publishGen  = 0;
+    uint64_t              timeBucket  = 0;
+    const OAnimClip*      myClip      = nullptr;
+    const OAnimClip*      partnerClip = nullptr;
+    int                   actorCount  = 0;
+    float                 qClav[2][4] = {};
+    float                 qUArm[2][4] = {};
+    float                 qFArm[2][4] = {};
+};
+inline ContactIkCache g_ikCache[kMaxActors];
+
+inline void solveActorContactIKCached(const ActivePoseState* st,
+                                      int actorIdx,
+                                      double nowSec,
+                                      const SampledPose& myPose,
+                                      float qIkClav[2][4],
+                                      float qIkUArm[2][4],
+                                      float qIkFArm[2][4]) {
+    if (!g_enableContactIK.load(std::memory_order_relaxed) ||
+        !st || st->actorCount < 2 || actorIdx < 0 || actorIdx >= st->actorCount || actorIdx >= kMaxActors) {
+        for (int s = 0; s < 2; ++s) {
+            qIkClav[s][0] = 0.0f; qIkClav[s][1] = 0.0f; qIkClav[s][2] = 0.0f; qIkClav[s][3] = 1.0f;
+            qIkUArm[s][0] = 0.0f; qIkUArm[s][1] = 0.0f; qIkUArm[s][2] = 0.0f; qIkUArm[s][3] = 1.0f;
+            qIkFArm[s][0] = 0.0f; qIkFArm[s][1] = 0.0f; qIkFArm[s][2] = 0.0f; qIkFArm[s][3] = 1.0f;
+        }
+        return;
+    }
+
+    const uint32_t         pubGen     = st->publishGen;
+    const uint64_t         timeBucket = (nowSec >= 0.0) ? static_cast<uint64_t>(nowSec * 250.0) : 0ULL;
+    const OAnimClip*       myClip     = st->actors[actorIdx].clip;
+    const OAnimClip*       ptClip     = nullptr;
+    const int              nActors    = std::min(st->actorCount, kMaxActors);
+    for (int i = 0; i < nActors; ++i) {
+        if (i != actorIdx && st->actors[i].active && st->actors[i].clip) {
+            ptClip = st->actors[i].clip;
+            break;
+        }
+    }
+
+    ContactIkCache& cache = g_ikCache[actorIdx];
+    const uint32_t s1 = cache.seq.load(std::memory_order_acquire);
+    if ((s1 & 1u) == 0u && s1 != 0u &&
+        cache.publishGen == pubGen &&
+        cache.timeBucket == timeBucket &&
+        cache.myClip == myClip &&
+        cache.partnerClip == ptClip &&
+        cache.actorCount == nActors) {
+        float c[2][4], u[2][4], f[2][4];
+        std::memcpy(c, cache.qClav, sizeof(c));
+        std::memcpy(u, cache.qUArm, sizeof(u));
+        std::memcpy(f, cache.qFArm, sizeof(f));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (cache.seq.load(std::memory_order_relaxed) == s1) {
+            std::memcpy(qIkClav, c, sizeof(c));
+            std::memcpy(qIkUArm, u, sizeof(u));
+            std::memcpy(qIkFArm, f, sizeof(f));
+            return;
+        }
+    }
+
+    solveActorContactIK(st, actorIdx, nowSec, myPose, qIkClav, qIkUArm, qIkFArm);
+
+    uint32_t exp = cache.seq.load(std::memory_order_relaxed);
+    if ((exp & 1u) == 0u &&
+        cache.seq.compare_exchange_strong(exp, exp + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
+        cache.publishGen  = pubGen;
+        cache.timeBucket  = timeBucket;
+        cache.myClip      = myClip;
+        cache.partnerClip = ptClip;
+        cache.actorCount  = nActors;
+        std::memcpy(cache.qClav, qIkClav, sizeof(cache.qClav));
+        std::memcpy(cache.qUArm, qIkUArm, sizeof(cache.qUArm));
+        std::memcpy(cache.qFArm, qIkFArm, sizeof(cache.qFArm));
+        cache.seq.store(exp + 2u, std::memory_order_release);
+    }
+}
+
+// Separate noinline pass so curObjQ[96][4] (1.5 KB) never overlaps solveActorContactIK's stack frame!
+__declspec(noinline) inline int applyRetargetedBonesPass(const ActorPoseSlot& actor,
+                                                         int actorIdx,
+                                                         const SampledPose& pose,
+                                                         const float qIkClav[2][4],
+                                                         const float qIkUArm[2][4],
+                                                         const float qIkFArm[2][4],
+                                                         const float qSpRootObj[4],
+                                                         bool wroteSpRoot,
+                                                         uintptr_t buf,
+                                                         int n,
+                                                         bool syncFrame,
+                                                         uintptr_t frame,
+                                                         uintptr_t map,
+                                                         ActorFrameSync* fs) {
+    float curObjQ[kMaxMappedBones][4];
+    bool  wroteBone[kMaxMappedBones] = {};
+    int   authoredQCount = 0;
+
+    for (int i = 0; i < actor.boneCount; ++i) {
+        const MappedBoneEntry& e = actor.bones[i];
+        if (e.slotIdx < 0 || e.slotIdx >= n) continue;
+
+        const bool hasA = (e.oanimSlotA < SLOT_COUNT) && (pose.hasSlot[e.oanimSlotA] != 0);
+        const bool hasB = (e.oanimSlotB < SLOT_COUNT) && (pose.hasSlot[e.oanimSlotB] != 0);
+
+        float qDeltaChar[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        bool  applyRot      = false;
+
+        if (e.oanimSlotA == e.oanimSlotB) {
+            if (hasA) {
+                std::memcpy(qDeltaChar, pose.qDelta[e.oanimSlotA], 16);
+                applyRot = true;
+            } else if (e.oanimSlotA == SLOT_PELVIS) {
+                std::memcpy(qDeltaChar, pose.rootRotDelta, 16);
+                applyRot = true;
+            }
+        } else {
+            if (hasA && hasB) {
+                qmath::slerp(pose.qDelta[e.oanimSlotA], pose.qDelta[e.oanimSlotB], e.blendT, qDeltaChar);
+                applyRot = true;
+            } else if (hasA) {
+                std::memcpy(qDeltaChar, pose.qDelta[e.oanimSlotA], 16);
+                applyRot = true;
+            } else if (hasB) {
+                std::memcpy(qDeltaChar, pose.qDelta[e.oanimSlotB], 16);
+                applyRot = true;
+            }
+        }
+
+        if (!applyRot) {
+            std::memcpy(curObjQ[i], e.qBindObj, 16);
+            continue;
+        }
+
+        // Apply 2-Actor Contact IK deltas in actor's local character space (Clavicle, UpperArm, Forearm only;
+        // Hand & fingers automatically preserve exact FK world orientation!)
+        if (e.oanimSlotA == e.oanimSlotB) {
+            const float* qIk = nullptr;
+            if      (e.oanimSlotA == SLOT_L_CLAVICLE) qIk = qIkClav[0];
+            else if (e.oanimSlotA == SLOT_R_CLAVICLE) qIk = qIkClav[1];
+            else if (e.oanimSlotA == SLOT_L_UPPERARM) qIk = qIkUArm[0];
+            else if (e.oanimSlotA == SLOT_R_UPPERARM) qIk = qIkUArm[1];
+            else if (e.oanimSlotA == SLOT_L_FOREARM)  qIk = qIkFArm[0];
+            else if (e.oanimSlotA == SLOT_R_FOREARM)  qIk = qIkFArm[1];
+            if (qIk && std::fabs(qIk[3]) < 0.9999995f) {
+                float qCombined[4];
+                math::qmul(qIk, qDeltaChar, qCombined);
+                qmath::normalize(qCombined);
+                std::memcpy(qDeltaChar, qCombined, 16);
+            }
+        }
+
+        // Retarget character-space delta into GTA VI object space:
+        //   Q_delta_gta_obj = C * Q_delta_char * inv(C)
+        //   Q_gta_obj       = Q_delta_gta_obj * Q_gta_bind_obj
+        float tmp[4], qDeltaGtaObj[4], qGtaObj[4];
+        math::qmul(actor.qBasis, qDeltaChar, tmp);
+        math::qmul(tmp, actor.qBasisInv, qDeltaGtaObj);
+        math::qmul(qDeltaGtaObj, e.qBindObj, qGtaObj);
+        qmath::normalize(qGtaObj);
+        std::memcpy(curObjQ[i], qGtaObj, 16);
+        wroteBone[i] = true;
+
+        // Compute parent object-space orientation from nearest mapped ancestor (NEVER read stale objSlot()!)
+        float qParObj[4];
+        if (e.mappedAncestorEntry >= 0 && e.mappedAncestorEntry < i && wroteBone[e.mappedAncestorEntry]) {
+            math::qmul(curObjQ[e.mappedAncestorEntry], e.qRelFromAncestorBind, qParObj);
+            qmath::normalize(qParObj);
+        } else if (wroteSpRoot && actor.spineRootBoneIdx >= 0 && e.parentBoneIdx == actor.spineRootBoneIdx) {
+            // SKEL_Spine0's parent SKEL_Spine_Root is now driven by SLOT_PELVIS orientation above
+            std::memcpy(qParObj, qSpRootObj, 16);
+        } else {
+            // Roots (SKEL_Pelvis under SKEL_ROOT) were reset to bind above!
+            std::memcpy(qParObj, e.qParentBindObj, 16);
+        }
+
+        // Q_gta_local = inv(Q_gta_parent_obj) * Q_gta_obj
+        float qParInv[4], qLocal[4];
+        math::qconj(qParObj, qParInv);
+        math::qmul(qParInv, qGtaObj, qLocal);
+        qmath::normalize(qLocal);
+
+        float* dst = reinterpret_cast<float*>(buf + static_cast<size_t>(e.slotIdx) * 48);
+        dst[0] = qLocal[0];
+        dst[1] = qLocal[1];
+        dst[2] = qLocal[2];
+        dst[3] = qLocal[3];
+        if (fs && fs->boneCount < kMaxMappedBones) {
+            const int fi = fs->boneCount++;
+            fs->boneIdx[fi] = e.boneIdx;
+            std::memcpy(fs->boneQ[fi], qLocal, 16);
+        }
+        if (syncFrame) {
+            int wroteQ = 0;
+            uint16_t sq = 0;
+            guardedWriteFrameBone(frame, map, e.boneIdx, actor.totalBones, 0, qLocal, nullptr, &wroteQ, nullptr, &sq, nullptr);
+            if (wroteQ) {
+                ++authoredQCount;
+                if (fs) fs->pushOverride(sq, true, qLocal);
+            } else if (actorIdx == 1 && g_authDiag.ready.load(std::memory_order_relaxed) == 0 &&
+                       g_authDiag.unauthCount < 16) {
+                g_authDiag.unauthBoneIdx[g_authDiag.unauthCount] = e.boneIdx;
+                g_authDiag.unauthSlot[g_authDiag.unauthCount]    = e.oanimSlotA;
+                ++g_authDiag.unauthCount;
+            }
+            if (actorIdx == 1 && g_authDiag.ready.load(std::memory_order_relaxed) == 0) {
+                if (e.oanimSlotA == SLOT_PELVIS && e.oanimSlotB == SLOT_PELVIS) g_authDiag.pelvQAuth = wroteQ;
+                else if (e.oanimSlotA == SLOT_SPINE0 && e.blendT < 0.01f)       g_authDiag.sp0QAuth  = wroteQ;
+                else if (e.oanimSlotA == SLOT_SPINE0 && e.blendT > 0.20f && e.blendT < 0.50f) g_authDiag.sp1QAuth = wroteQ;
+                else if (e.oanimSlotB == SLOT_SPINE2 && (e.oanimSlotA == SLOT_SPINE2 || e.blendT > 0.95f)) g_authDiag.sp6QAuth = wroteQ;
+                else if (e.oanimSlotA == SLOT_HEAD && e.oanimSlotB == SLOT_HEAD) g_authDiag.headQAuth = wroteQ;
+            }
+        }
+    }
+    return authoredQCount;
+}
+
+// ============================================================================
+//  SkeletonPose (0x04DA5740) Real-Time Retargeting Callback
+// ============================================================================
+inline void applyPoseToActor(const ActivePoseState* state,
+                             int actorIdx,
+                             const ActorPoseSlot& actor,
+                             uintptr_t skelObj,
+                             uintptr_t buf,
+                             int n,
+                             uintptr_t frame,
+                             uintptr_t map) {
+    if (!actor.active || !actor.clip || actor.boneCount <= 0 || n != actor.posedSlots) return;
+
+    const double nowSec = math::qpcSeconds();
+
+    SampledPose pose{};
+    sampleActorPoseAt(actor, nowSec, pose);
+
+    float qIkClav[2][4], qIkUArm[2][4], qIkFArm[2][4];
+    solveActorContactIKCached(state, actorIdx, nowSec, pose, qIkClav, qIkUArm, qIkFArm);
+
+    auto localSlot = [&](int slotIdx) -> float* {
+        return reinterpret_cast<float*>(buf + static_cast<size_t>(slotIdx) * 48);
+    };
+
+    const bool syncFrame = (frame > 0x10000 && map > 0x10000 && (frame & 15u) == 0 && actor.totalBones > 0);
+    ActorFrameSync* fs = (actorIdx >= 0 && actorIdx < kMaxActors) ? &g_frameSync[actorIdx] : nullptr;
+    if (fs) {
+        fs->skelObj.store(skelObj, std::memory_order_relaxed);
+        if (syncFrame) {
+            fs->map.store(map, std::memory_order_relaxed);
+            fs->noteWorkFrame(frame);
+        }
+        const uint32_t s = fs->seq.load(std::memory_order_relaxed);
+        fs->seq.store((s + 1u) | 1u, std::memory_order_release);
+        fs->totalBones       = actor.totalBones;
+        fs->rootBoneIdx      = -1;
+        fs->spineRootBoneIdx = -1;
+        fs->pelvisBoneIdx    = -1;
+        fs->boneCount        = 0;
+        fs->ovCount          = 0;
+    }
+
+    // 1. Move SKEL_ROOT [0] to posed rootPos and reset SKEL_ROOT / SKEL_Spine_Root / SKEL_Pelvis locals.
+    //    CRITICAL: In GTA VI, SKEL_Pelvis [1] and SKEL_Spine_Root [108] are SIBLINGS under SKEL_ROOT [0]!
+    //    When useEntityRootPos is active, CPed itself is already placed at entityRootChar*sceneScale so
+    //    strand hair, cloth, and shadows stay glued to the head/body, and SKEL_ROOT only carries the tiny
+    //    sub-frame residual (typically < 1cm) for silky 60+ FPS interpolation!
+    if (actor.rootSlot >= 0 && actor.rootSlot < n) {
+        const float S    = (actor.entityScale > 0.25f) ? actor.entityScale : 1.0f;
+        const float invS = 1.0f / S;
+        float targetPelvChar[3];
+        computeTargetPelvChar(actor, pose.rootPos, pose.rootRotDelta, targetPelvChar);
+        float rootChar[3];
+        if (actor.useEntityRootPos) {
+            rootChar[0] = ((targetPelvChar[0] - actor.entityRootChar[0]) + actor.offsetX) * invS;
+            rootChar[1] = ((targetPelvChar[1] - actor.entityRootChar[1]) + actor.offsetY) * invS;
+            rootChar[2] = ((targetPelvChar[2] - actor.entityRootChar[2]) + actor.heightOffset) * invS;
+        } else {
+            rootChar[0] = (targetPelvChar[0] + actor.offsetX) * invS;
+            rootChar[1] = (targetPelvChar[1] + actor.offsetY) * invS;
+            rootChar[2] = ((targetPelvChar[2] - S * actor.gtaPelvisHeight) + actor.heightOffset) * invS;
+        }
+        float rootObj[3];
+        math::qrot(actor.qBasis, rootChar, rootObj);
+
+        float* rt = localSlot(actor.rootSlot);
+        rt[0] = actor.rootBindRot[0];
+        rt[1] = actor.rootBindRot[1];
+        rt[2] = actor.rootBindRot[2];
+        rt[3] = actor.rootBindRot[3];
+        rt[4] = actor.rootBindT[0] + rootObj[0];
+        rt[5] = actor.rootBindT[1] + rootObj[1];
+        rt[6] = actor.rootBindT[2] + rootObj[2];
+        if (fs) {
+            fs->rootBoneIdx = actor.rootBoneIdx;
+            std::memcpy(fs->rootQ, rt, 16);
+            std::memcpy(fs->rootT, rt + 4, 12);
+        }
+        if (syncFrame) {
+            int wq = 0, wt = 0;
+            uint16_t sq = 0, st = 0;
+            guardedWriteFrameBone(frame, map, actor.rootBoneIdx, actor.totalBones, 0, rt, rt + 4, &wq, &wt, &sq, &st);
+            if (fs && wq) fs->pushOverride(sq, true, rt);
+            if (fs && wt) fs->pushOverride(st, false, rt + 4);
+            if (actorIdx == 1 && g_authDiag.ready.load(std::memory_order_relaxed) == 0) {
+                g_authDiag.rootQAuth = wq;
+                g_authDiag.rootTAuth = wt;
+            }
+        }
+    }
+    // Drive SKEL_Spine_Root [108] with SLOT_PELVIS orientation so SKEL_Spine0 local twist stays small (~4-10 deg)
+    // instead of 180 deg when facing away/reclining — prevents RAGE crExpressions from exploding BM_*/SEC_* torso bones!
+    float qSpRootObj[4] = {
+        actor.spineRootBindObjQ[0], actor.spineRootBindObjQ[1],
+        actor.spineRootBindObjQ[2], actor.spineRootBindObjQ[3],
+    };
+    bool wroteSpRoot = false;
+    if (actor.spineRootSlot >= 0 && actor.spineRootSlot < n) {
+        const float* qDeltaPelvChar = (pose.hasSlot[SLOT_PELVIS] != 0)
+                                          ? pose.qDelta[SLOT_PELVIS]
+                                          : pose.rootRotDelta;
+        float tmpPelv[4], qDeltaPelvGtaObj[4];
+        math::qmul(actor.qBasis, qDeltaPelvChar, tmpPelv);
+        math::qmul(tmpPelv, actor.qBasisInv, qDeltaPelvGtaObj);
+        math::qmul(qDeltaPelvGtaObj, actor.spineRootBindObjQ, qSpRootObj);
+        qmath::normalize(qSpRootObj);
+
+        float qSpParInv[4], qSpRootLocal[4];
+        math::qconj(actor.spineRootParBindObjQ, qSpParInv);
+        math::qmul(qSpParInv, qSpRootObj, qSpRootLocal);
+        qmath::normalize(qSpRootLocal);
+
+        float* sr = localSlot(actor.spineRootSlot);
+        sr[0] = qSpRootLocal[0];
+        sr[1] = qSpRootLocal[1];
+        sr[2] = qSpRootLocal[2];
+        sr[3] = qSpRootLocal[3];
+        sr[4] = actor.spineRootBindT[0];
+        sr[5] = actor.spineRootBindT[1];
+        sr[6] = actor.spineRootBindT[2];
+        wroteSpRoot = true;
+        if (fs) {
+            fs->spineRootBoneIdx = actor.spineRootBoneIdx;
+            std::memcpy(fs->spineRootQ, sr, 16);
+            std::memcpy(fs->spineRootT, sr + 4, 12);
+        }
+        if (syncFrame) {
+            int wq = 0, wt = 0;
+            uint16_t sq = 0, st = 0;
+            guardedWriteFrameBone(frame, map, actor.spineRootBoneIdx, actor.totalBones, 0, sr, sr + 4, &wq, &wt, &sq, &st);
+            if (fs && wq) fs->pushOverride(sq, true, sr);
+            if (fs && wt) fs->pushOverride(st, false, sr + 4);
+            if (actorIdx == 1 && g_authDiag.ready.load(std::memory_order_relaxed) == 0) {
+                g_authDiag.spRootQAuth = wq;
+                g_authDiag.spRootTAuth = wt;
+            }
+        }
+    }
+    if (actor.pelvisSlot >= 0 && actor.pelvisSlot < n) {
+        float* pelv = localSlot(actor.pelvisSlot);
+        pelv[4] = actor.pelvisBindT[0];
+        pelv[5] = actor.pelvisBindT[1];
+        pelv[6] = actor.pelvisBindT[2];
+        if (fs) {
+            fs->pelvisBoneIdx = actor.pelvisBoneIdx;
+            std::memcpy(fs->pelvisT, pelv + 4, 12);
+        }
+        if (syncFrame) {
+            int wt = 0;
+            uint16_t st = 0;
+            guardedWriteFrameBone(frame, map, actor.pelvisBoneIdx, actor.totalBones, 0, nullptr, pelv + 4, nullptr, &wt, nullptr, &st);
+            if (fs && wt) fs->pushOverride(st, false, pelv + 4);
+            if (actorIdx == 1 && g_authDiag.ready.load(std::memory_order_relaxed) == 0) {
+                g_authDiag.pelvTAuth = wt;
+            }
+        }
+    }
+
+    // 2. Retarget all mapped bones in topological order (noinline keeps curObjQ off stack during Contact IK!)
+    const int authoredQCount = applyRetargetedBonesPass(
+        actor, actorIdx, pose, qIkClav, qIkUArm, qIkFArm,
+        qSpRootObj, wroteSpRoot, buf, n, syncFrame, frame, map, fs);
+
+    if (syncFrame && actorIdx == 1) {
+        g_frameAuthoredLast.store(static_cast<uint32_t>(authoredQCount), std::memory_order_relaxed);
+        g_frameMappedLast.store(static_cast<uint32_t>(actor.boneCount), std::memory_order_relaxed);
+        int exp = 0;
+        g_authDiag.ready.compare_exchange_strong(exp, 2, std::memory_order_release);
+    }
+
+    if (fs) {
+        const uint32_t s = fs->seq.load(std::memory_order_relaxed);
+        fs->seq.store((s + 1u) & ~1u, std::memory_order_release);
+    }
+
+    // 3. Additive facial bone offsets (low-LOD retarget jaw, eyeball gaze pitch/yaw, eyelids, brows, tongue)
+    //    NEVER rotate FB_Jaw directly (causes teeth/chin clipping on LOD0; native mood drives LOD0 jaw + chin via face_engine!).
+    const FacialControlState& fc = actor.facial;
+    if (actor.retargetJawSlot >= 0 && actor.retargetJawSlot < n && fc.jawOpen > 0.001f) {
+        const float axRight[3] = {1.0f, 0.0f, 0.0f};
+        float qAdd[4], qOut[4];
+        qmath::fromAxisAngle(axRight, std::clamp(fc.jawOpen, 0.0f, 1.0f) * 0.26f, qAdd);
+        float* jaw = localSlot(actor.retargetJawSlot);
+        math::qmul(jaw, qAdd, qOut);
+        qmath::normalize(qOut);
+        std::memcpy(jaw, qOut, 16);
+        if (syncFrame && actor.retargetJawBoneIdx >= 0) {
+            guardedWriteFrameBone(frame, map, actor.retargetJawBoneIdx, actor.totalBones, 0, qOut, nullptr);
+        }
+    }
+
+    if ((std::fabs(fc.eyeYaw) > 0.001f || std::fabs(fc.eyePitch) > 0.001f)) {
+        // Verified GTA VI FB_L/R_Eyeball local axes: +Y = Up (yaw), +X = Left (pitch)
+        const float axUp[3]   = {0.0f, 1.0f, 0.0f};
+        const float axLeft[3] = {1.0f, 0.0f, 0.0f};
+        float qY[4], qP[4], qEye[4];
+        qmath::fromAxisAngle(axUp,   +std::clamp(fc.eyeYaw,   -1.0f, 1.0f) * 0.35f, qY);
+        qmath::fromAxisAngle(axLeft, -std::clamp(fc.eyePitch, -1.0f, 1.0f) * 0.28f, qP);
+        math::qmul(qY, qP, qEye);
+
+        auto applyEye = [&](int16_t slot, int16_t boneIdx) {
+            if (slot < 0 || slot >= n) return;
+            float* e = localSlot(slot);
+            float qOut[4];
+            math::qmul(e, qEye, qOut);
+            qmath::normalize(qOut);
+            std::memcpy(e, qOut, 16);
+            if (syncFrame) {
+                guardedWriteFrameBone(frame, map, boneIdx, actor.totalBones, 0, qOut, nullptr);
+            }
+        };
+        applyEye(actor.lEyeSlot, actor.lEyeBoneIdx);
+        applyEye(actor.rEyeSlot, actor.rEyeBoneIdx);
+    }
+
+    if (fc.blink > 0.001f) {
+        const float drop = std::clamp(fc.blink, 0.0f, 1.0f) * 0.008f;
+        const int   axis = actor.lidIsRetarget ? 1 : 2;  // FB_Retargeting_* has local +Y up
+        if (actor.lLidUpperSlot >= 0 && actor.lLidUpperSlot < n) {
+            float* lid = localSlot(actor.lLidUpperSlot);
+            lid[4 + axis] = actor.lLidBindT[axis] - drop;
+            if (syncFrame) {
+                guardedWriteFrameBone(frame, map, actor.lLidBoneIdx, actor.totalBones, 0, nullptr, lid + 4);
+            }
+        }
+        if (actor.rLidUpperSlot >= 0 && actor.rLidUpperSlot < n) {
+            float* lid = localSlot(actor.rLidUpperSlot);
+            lid[4 + axis] = actor.rLidBindT[axis] - drop;
+            if (syncFrame) {
+                guardedWriteFrameBone(frame, map, actor.rLidBoneIdx, actor.totalBones, 0, nullptr, lid + 4);
+            }
+        }
+    }
+
+    if (std::fabs(fc.brow) > 0.001f) {
+        const float shift = std::clamp(fc.brow, -1.0f, 1.0f) * 0.005f;
+        if (actor.lBrowSlot >= 0 && actor.lBrowSlot < n) {
+            float* br = localSlot(actor.lBrowSlot);
+            br[5] = actor.lBrowBindT[1] + shift;
+            if (syncFrame) {
+                guardedWriteFrameBone(frame, map, actor.lBrowBoneIdx, actor.totalBones, 0, nullptr, br + 4);
+            }
+        }
+        if (actor.rBrowSlot >= 0 && actor.rBrowSlot < n) {
+            float* br = localSlot(actor.rBrowSlot);
+            br[5] = actor.rBrowBindT[1] + shift;
+            if (syncFrame) {
+                guardedWriteFrameBone(frame, map, actor.rBrowBoneIdx, actor.totalBones, 0, nullptr, br + 4);
+            }
+        }
+    }
+
+    // Tongue protrusion (FB_Tongue00..02) ONLY when mouth is opened by native mood (never clip closed lips!)
+    if (fc.tongueOut > 0.05f && fc.moodDrivesJaw) {
+        const float tOut = std::clamp(fc.tongueOut, 0.0f, 1.0f);
+        const float axZ[3] = {0.0f, 0.0f, 1.0f};
+        float qCurl[4];
+        qmath::fromAxisAngle(axZ, -0.10f * tOut, qCurl);
+        for (int k = 0; k < 3; ++k) {
+            const int16_t sIdx = actor.tongueSlot[k];
+            if (sIdx < 0 || sIdx >= n) continue;
+            float* tg = localSlot(sIdx);
+            float qOut[4];
+            math::qmul(actor.tongueDefQ[k], qCurl, qOut);
+            qmath::normalize(qOut);
+            std::memcpy(tg, qOut, 16);
+            tg[4] = actor.tongueDefT[k][0];
+            tg[5] = actor.tongueDefT[k][1] + 0.005f * tOut;
+            tg[6] = actor.tongueDefT[k][2];
+            if (syncFrame && actor.tongueBoneIdx[k] >= 0) {
+                guardedWriteFrameBone(frame, map, actor.tongueBoneIdx[k], actor.totalBones, 0, qOut, tg + 4);
+            }
+        }
+    }
+
+    // 3b. Male genital erection & sosBend posing + scrotum tuck (before guardedSkelUpdate)
+    //     NOTE: SkeletonUpdateBone multiplies scale cumulatively down the hierarchy, so apply
+    //     erect scale [1.28, 1.12, 1.12] ONLY on k==1 (MH_C_Penis01) and 1.0 on all others!
+    if (actor.penis.hasPenis) {
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        const float erect = (actor.penis.sosBend > -10) ? 1.0f : 0.0f;
+        if (erect > 0.001f) {
+            const float pitchDeg = std::clamp(static_cast<float>(actor.penis.sosBend), -9.0f, 9.0f) * 8.0f + 5.0f;
+            const float targetAng[PenisRig::kBoneCount] = {
+                (90.0f + 0.65f * pitchDeg) * kDegToRad,
+                (0.15f * pitchDeg) * kDegToRad,
+                (0.12f * pitchDeg) * kDegToRad,
+                (0.08f * pitchDeg) * kDegToRad,
+                0.0f,
+                0.0f,
+            };
+            for (int k = 0; k < PenisRig::kBoneCount; ++k) {
+                const int16_t sIdx = actor.penis.slotIdx[k];
+                if (sIdx < 0 || sIdx >= n) continue;
+                const float half = targetAng[k] * 0.5f;
+                const float q[4] = {0.0f, 0.0f, std::sin(half), std::cos(half)};
+                float* dst = localSlot(sIdx);
+                dst[0] = q[0];
+                dst[1] = q[1];
+                dst[2] = q[2];
+                dst[3] = q[3];
+                if (k == 1) {
+                    dst[8] = 1.28f; dst[9] = 1.12f; dst[10] = 1.12f;
+                } else {
+                    dst[8] = 1.0f; dst[9] = 1.0f; dst[10] = 1.0f;
+                }
+                if (syncFrame && actor.penis.boneIdx[k] >= 0) {
+                    guardedWriteFrameBone(frame, map, actor.penis.boneIdx[k], actor.totalBones, 0, q, nullptr);
+                }
+            }
+            if (actor.penis.scrotumSlot >= 0 && actor.penis.scrotumSlot < n) {
+                float* sc = localSlot(actor.penis.scrotumSlot);
+                sc[0] = actor.penis.scrotumDefQ[0];
+                sc[1] = actor.penis.scrotumDefQ[1];
+                sc[2] = actor.penis.scrotumDefQ[2];
+                sc[3] = actor.penis.scrotumDefQ[3];
+                sc[4] = actor.penis.scrotumDefT[0] - 0.014f;
+                sc[5] = actor.penis.scrotumDefT[1] - 0.015f;
+                sc[6] = actor.penis.scrotumDefT[2];
+                sc[8] = 0.90f; sc[9] = 0.90f; sc[10] = 0.90f;
+                if (syncFrame && actor.penis.scrotumBoneIdx >= 0) {
+                    guardedWriteFrameBone(frame, map, actor.penis.scrotumBoneIdx, actor.totalBones, 0, sc, sc + 4);
+                }
+            }
+        } else {
+            for (int k = 0; k < PenisRig::kBoneCount; ++k) {
+                const int16_t sIdx = actor.penis.slotIdx[k];
+                if (sIdx < 0 || sIdx >= n) continue;
+                float* dst = localSlot(sIdx);
+                dst[0] = actor.penis.defRot[k][0];
+                dst[1] = actor.penis.defRot[k][1];
+                dst[2] = actor.penis.defRot[k][2];
+                dst[3] = actor.penis.defRot[k][3];
+                dst[8] = 1.0f; dst[9] = 1.0f; dst[10] = 1.0f;
+                if (syncFrame && actor.penis.boneIdx[k] >= 0) {
+                    guardedWriteFrameBone(frame, map, actor.penis.boneIdx[k], actor.totalBones, 0,
+                                          actor.penis.defRot[k], nullptr);
+                }
+            }
+            if (actor.penis.scrotumSlot >= 0 && actor.penis.scrotumSlot < n) {
+                float* sc = localSlot(actor.penis.scrotumSlot);
+                sc[0] = actor.penis.scrotumDefQ[0];
+                sc[1] = actor.penis.scrotumDefQ[1];
+                sc[2] = actor.penis.scrotumDefQ[2];
+                sc[3] = actor.penis.scrotumDefQ[3];
+                sc[4] = actor.penis.scrotumDefT[0];
+                sc[5] = actor.penis.scrotumDefT[1];
+                sc[6] = actor.penis.scrotumDefT[2];
+                sc[8] = 1.0f; sc[9] = 1.0f; sc[10] = 1.0f;
+                if (syncFrame && actor.penis.scrotumBoneIdx >= 0) {
+                    guardedWriteFrameBone(frame, map, actor.penis.scrotumBoneIdx, actor.totalBones, 0, sc, sc + 4);
+                }
+            }
+        }
+    }
+
+    // 3c. Lock SEC_*/BM_*/MH_*/RB_* soft-tissue local rot+trans to bind pose + low-pass damp scale!
+    lockSoftTissueBones(actor, actorIdx, skelObj, buf, n, nowSec);
+
+    // 4. Recompute all object-space transforms from the modified local pose buffer
+    guardedSkelUpdate(skelObj);
+
+    // 5. Re-attach Watch_Root (direct child of SKEL_ROOT) to the posed left wrist so watches never float at hip!
+    if (actor.watchRootSlot >= 0 && actor.watchRootSlot < n &&
+        actor.lWristSlot >= 0 && actor.lWristSlot < n &&
+        actor.rootSlot >= 0 && actor.rootSlot < n) {
+        const float* wObj = reinterpret_cast<const float*>(buf + static_cast<size_t>(n + 1 + actor.lWristSlot) * 48);
+        const float* rObj = reinterpret_cast<const float*>(buf + static_cast<size_t>(n + 1 + actor.rootSlot) * 48);
+        if (std::isfinite(wObj[0] + wObj[1] + wObj[2] + wObj[3] + wObj[4] + wObj[5] + wObj[6] +
+                          rObj[0] + rObj[1] + rObj[2] + rObj[3] + rObj[4] + rObj[5] + rObj[6])) {
+            float qRootInv[4], wLocQ[4], wLocT[3];
+            math::qconj(rObj, qRootInv);
+            math::qmul(qRootInv, wObj, wLocQ);
+            qmath::normalize(wLocQ);
+            const float dT[3] = {wObj[4] - rObj[4], wObj[5] - rObj[5], wObj[6] - rObj[6]};
+            math::qrot(qRootInv, dT, wLocT);
+            if (std::isfinite(wLocQ[0] + wLocQ[1] + wLocQ[2] + wLocQ[3] + wLocT[0] + wLocT[1] + wLocT[2])) {
+                float* wt = localSlot(actor.watchRootSlot);
+                std::memcpy(wt, wLocQ, 16);
+                wt[4] = wLocT[0];
+                wt[5] = wLocT[1];
+                wt[6] = wLocT[2];
+                if (syncFrame && actor.watchRootBoneIdx >= 0) {
+                    guardedWriteFrameBone(frame, map, actor.watchRootBoneIdx, actor.totalBones, 0, wLocQ, wLocT);
+                }
+                guardedSkelUpdate(skelObj);
+            }
+        }
+    }
+}
+
+inline void poseHookDispatch(uintptr_t skelObj, uintptr_t frame, uintptr_t map) {
+    const ActivePoseState* st = g_liveState.load(std::memory_order_acquire);
+    if (!st || st->actorCount <= 0 || skelObj < 0x10000) return;
+
+    const uintptr_t buf = *reinterpret_cast<const uintptr_t*>(skelObj);
+    const int32_t   n   = *reinterpret_cast<const int32_t*>(skelObj + 0x1D8);
+    if (buf < 0x10000 || n <= 0 || n > 2048) return;
+
+    const int count = (st->actorCount <= kMaxActors) ? st->actorCount : kMaxActors;
+    for (int i = 0; i < count; ++i) {
+        if (st->actors[i].active && st->actors[i].skelObj == skelObj) {
+            applyPoseToActor(st, i, st->actors[i], skelObj, buf, n, frame, map);
+            return;
+        }
+    }
+    // Check if another skeleton (e.g., separate hair/cloth/face skeleton) uses one of our actors' workFrames!
+    if (frame > 0x10000) {
+        for (int i = 0; i < count; ++i) {
+            if (st->actors[i].active && g_frameSync[i].isWorkFrame(frame)) {
+                g_otherSkelSameFrame.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+}
+
+// Pure-C SEH entry point registered with hooks::pose_hook::setCallback().
+// Zero C++ objects with destructors in this function!
+inline void poseHookCallback(uintptr_t skelObj, uintptr_t frame, uintptr_t map) {
+    if (g_poseFaults.load(std::memory_order_relaxed) >= 4) return;
+    __try {
+        poseHookDispatch(skelObj, frame, map);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_poseFaults.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+inline void poseJobDispatch(uintptr_t job) {
+    if (job < 0x10000) return;
+    const ActivePoseState* st = g_liveState.load(std::memory_order_acquire);
+    if (!st || st->actorCount <= 0) return;
+    const uintptr_t skel  = *reinterpret_cast<const uintptr_t*>(job + 0x30);
+    if (skel < 0x10000) return;
+    const int count = (st->actorCount <= kMaxActors) ? st->actorCount : kMaxActors;
+    for (int i = 0; i < count; ++i) {
+        if (st->actors[i].active && st->actors[i].skelObj == skel) {
+            g_frameSync[i].skelObj.store(skel, std::memory_order_relaxed);
+            g_frameSync[i].noteWorkFrame(*reinterpret_cast<const uintptr_t*>(job + 0x28));
+            g_frameSync[i].map.store(*reinterpret_cast<const uintptr_t*>(job + 0x38), std::memory_order_relaxed);
+            g_frameSync[i].owner.store(*reinterpret_cast<const uintptr_t*>(job + 0x40), std::memory_order_release);
+            return;
+        }
+    }
+}
+
+inline void copyJobDispatch(uintptr_t job) {
+    if (job < 0x10000) return;
+    const ActivePoseState* st = g_liveState.load(std::memory_order_acquire);
+    if (!st || st->actorCount <= 0) return;
+    const uintptr_t owner = *reinterpret_cast<const uintptr_t*>(job + 0x58);
+    if (owner < 0x10000) return;
+
+    const uint8_t   plain = *reinterpret_cast<const uint8_t*>(job + 0x40);
+    const uintptr_t to    = *reinterpret_cast<const uintptr_t*>(job + 0x28);
+    const uintptr_t from  = *reinterpret_cast<const uintptr_t*>(job + 0x30);
+    const size_t    lim   = static_cast<size_t>(*reinterpret_cast<const uint32_t*>(job + 0x50));
+    if (to < 0x10000 || (to & 15u) != 0 || lim < 16) return;
+
+    const int count = (st->actorCount <= kMaxActors) ? st->actorCount : kMaxActors;
+    for (int i = 0; i < count; ++i) {
+        if (!st->actors[i].active) continue;
+        ActorFrameSync& fs = g_frameSync[i];
+        if (fs.owner.load(std::memory_order_acquire) != owner) continue;
+        g_copyJobTotal.fetch_add(1, std::memory_order_relaxed);
+
+        auto recordEv = [&](char k) {
+            if (i == 1) {
+                const int idx = g_authDiag.evCount.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= 0 && idx < 16) {
+                    g_authDiag.evKind[idx] = k;
+                    g_authDiag.evLim[idx]  = static_cast<uint32_t>(lim);
+                }
+            }
+        };
+
+        if (plain == 0) {
+            g_copyJobMapped.fetch_add(1, std::memory_order_relaxed);
+            recordEv('M');
+            // Patch the mapped subset output frame (e.g. M:1584 hair/lashes/cloth frame) using
+            // the CopyJob pair table at [job + 0x38]!
+            const uintptr_t pairMap = *reinterpret_cast<const uintptr_t*>(job + 0x38);
+            const uint32_t s0 = fs.seq.load(std::memory_order_acquire);
+            if ((s0 & 1u) == 0 && fs.ovCount > 0 && pairMap > 0x10000) {
+                MappedCopyDiag md{};
+                const bool wantDiag = (i == 1 && g_authDiag.m1584Captured.load(std::memory_order_relaxed) == 0);
+                const int hits = guardedPatchMappedCopyFrame(to, lim, pairMap, fs.ov, fs.ovCount, wantDiag ? &md : nullptr);
+                if (wantDiag) {
+                    int expM = 0;
+                    if (g_authDiag.m1584Captured.compare_exchange_strong(expM, 1, std::memory_order_acq_rel)) {
+                        g_authDiag.m1584FromWf = fs.isWorkFrame(from) ? 1 : 0;
+                        g_authDiag.m1584ToWf   = fs.isWorkFrame(to) ? 1 : 0;
+                        g_authDiag.m1584       = md;
+                        g_authDiag.m1584Captured.store(2, std::memory_order_release);
+                    }
+                }
+                if (hits > 0) {
+                    g_copyJobMappedHits.fetch_add(static_cast<uint32_t>(hits), std::memory_order_relaxed);
+                }
+            }
+            return;
+        }
+
+        const uintptr_t map = fs.map.load(std::memory_order_relaxed);
+        if (map < 0x10000) return;
+
+        // Classify copy role identically to Kerosene bodyshape.cpp (lines 1224-1248):
+        //   role 3: to in workFrames (OR from == known storedState -> immediately register new scratch workFrame!)
+        //           -> input copy from storedState (record storedState, skip!)
+        //   role 2: to == storedState -> saving pose state (also register new `from` workFrame; MUST PATCH!)
+        //   role 1: output copy (from in workFrames) -> hair, lashes & cloth (MUST PATCH!)
+        const uintptr_t knownStored = fs.storedState.load(std::memory_order_acquire);
+        if (fs.isWorkFrame(to) || (knownStored > 0x10000 && from == knownStored)) {
+            fs.noteWorkFrame(to);
+            fs.storedState.store(from, std::memory_order_release);
+            g_copyJobSkippedIn.fetch_add(1, std::memory_order_relaxed);
+            recordEv('I');
+            return;
+        }
+        const bool isStored = (knownStored > 0x10000 && to == knownStored);
+        if (isStored && from > 0x10000) {
+            fs.noteWorkFrame(from);
+        }
+        if (!fs.isWorkFrame(from)) {
+            recordEv('X');
+            return;
+        }
+
+        // Wait briefly for any concurrent applyPoseToActor() seqlock write (~2 us) instead of
+        // silently dropping a hair/cloth frame (which causes intermittent 1-frame twitches!).
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            uint32_t s0 = fs.seq.load(std::memory_order_acquire);
+            for (int spin = 0; (s0 & 1u) != 0u && spin < 64; ++spin) {
+                YieldProcessor();
+                s0 = fs.seq.load(std::memory_order_acquire);
+            }
+            if ((s0 & 1u) != 0u || fs.boneCount <= 0) return;
+
+            const int total = fs.totalBones;
+            const int bc    = fs.boneCount;
+            if (fs.rootBoneIdx >= 0) {
+                guardedWriteFrameBone(to, map, fs.rootBoneIdx, total, lim, fs.rootQ, fs.rootT);
+            }
+            if (fs.spineRootBoneIdx >= 0) {
+                guardedWriteFrameBone(to, map, fs.spineRootBoneIdx, total, lim, fs.spineRootQ, fs.spineRootT);
+            }
+            if (fs.pelvisBoneIdx >= 0) {
+                guardedWriteFrameBone(to, map, fs.pelvisBoneIdx, total, lim, nullptr, fs.pelvisT);
+            }
+            bool torn = false;
+            for (int b = 0; b < bc && b < kMaxMappedBones; ++b) {
+                if (fs.seq.load(std::memory_order_acquire) != s0) {
+                    torn = true;
+                    break;
+                }
+                guardedWriteFrameBone(to, map, fs.boneIdx[b], total, lim, fs.boneQ[b], nullptr);
+            }
+            if (!torn && fs.seq.load(std::memory_order_acquire) == s0) {
+                g_copyJobSynced.fetch_add(1, std::memory_order_relaxed);
+                recordEv(isStored ? 'S' : 'O');
+                return;
+            }
+        }
+        return;
+    }
+}
+
+inline void poseJobCallback(uintptr_t job) {
+    if (g_jobFaults.load(std::memory_order_relaxed) >= 4) return;
+    __try {
+        poseJobDispatch(job);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_jobFaults.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+inline void copyJobCallback(uintptr_t job) {
+    if (g_jobFaults.load(std::memory_order_relaxed) >= 4) return;
+    __try {
+        copyJobDispatch(job);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_jobFaults.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+inline bool g_hairColHookOk = false;
+
+inline bool ensurePoseHookInstalled(bool* outChained = nullptr, bool* outHairColOk = nullptr) {
+    if (!isReady()) return false;
+    bool hairOk = false;
+    if (!hooks::installAllHooksBatch(
+            g_base,
+            &poseHookCallback,
+            &poseJobCallback,
+            &copyJobCallback,
+            &hair::onAfterHairCollect,
+            outChained,
+            &hairOk)) {
+        return false;
+    }
+    g_hairColHookOk = hairOk;
+    if (outHairColOk) *outHairColOk = g_hairColHookOk;
+    return true;
+}
+
+inline void shutdown(bool processTerminating) {
+    // STEP 1: Detach ALL 4 game worker hooks FIRST & drain inFlight == 0 so zero worker
+    // threads can enter DLL code while we tear down state.
+    hooks::job_hook::detachSlot(hooks::job_hook::g_hairCollectJob, g_base, !processTerminating);
+    hooks::job_hook::detachSlot(hooks::job_hook::g_copyJob, g_base, !processTerminating);
+    hooks::job_hook::detachSlot(hooks::job_hook::g_poseJob, g_base, !processTerminating);
+    hooks::pose_hook::detach(g_base, !processTerminating);
+
+    // STEP 2: Clear hair targets, frame-sync, and triple-buffer ring with ZERO allocations
+    // (never call clearAllActors() / new ActivePoseState() inside DllMain!).
+    hair::clearTargets();
+    clearFrameSyncAll();
+    g_liveState.store(nullptr, std::memory_order_release);
+    if (!processTerminating) {
+        for (int i = 0; i < 3; ++i) {
+            delete g_ring[i];
+            g_ring[i] = nullptr;
+        }
+    } else {
+        for (int i = 0; i < 3; ++i) {
+            g_ring[i] = nullptr;
+        }
+    }
+    g_nextRing = 0;
+
+    // STEP 3: Restore original body sizes ONLY if each CPed still matches our appliedScale.
+    if (!processTerminating) {
+        restoreAllOrigBodySizesOnUnload();
+    } else {
+        clearAllOrigBodySizeForReload();
+    }
+}
+
+// ============================================================================
+//  SkeletonManager — Script-Thread Multi-Actor Controller Over Triple Buffer
+// ============================================================================
+class SkeletonManager {
+public:
+    bool setActorAnim(int actorSlot,
+                      Ped ped,
+                      const std::shared_ptr<const OAnimClip>& clip,
+                      float phaseSec,
+                      float speed,
+                      bool looping,
+                      bool crossfade) {
+        if (!isReady() || !ped.valid() || !clip || !clip->valid()) return false;
+        if (actorSlot < 0 || actorSlot >= kMaxActors) return false;
+
+        // Find existing entry for this ped (if roles swapped, move cleanly)
+        int idx = findByPed(ped);
+        if (idx < 0) {
+            idx = actorSlot;
+            if (slots_[idx].occupied && !(slots_[idx].ped == ped)) {
+                idx = findFreeSlot();
+                if (idx < 0) return false;
+            }
+        }
+
+        ManagedActor& ma = slots_[idx];
+        SkelView curSv{};
+        if (!openSkeleton(ped, curSv)) return false;
+
+        const bool needBind = !ma.occupied || !(ma.ped == ped) ||
+                              ma.pose.skelObj != curSv.obj || ma.pose.posedSlots != curSv.n ||
+                              ma.pose.totalBones != static_cast<int>(curSv.totalBones) ||
+                              !ma.pose.active;
+
+        const double nowSec = math::qpcSeconds();
+        std::shared_ptr<const OAnimClip> prevClip;
+        float prevTime = 0.0f;
+        const bool samePed             = ma.occupied && (ma.ped == ped);
+        FacialControlState savedFacial = ma.pose.facial;
+        const float savedEntityScale   = samePed ? ma.pose.entityScale : 1.0f;
+        const float savedActorScale    = samePed ? ma.pose.actorScale  : 1.0f;
+        const float savedSceneScale    = samePed ? ma.pose.sceneScale  : 0.96f;
+        const float savedAlignScale    = samePed ? ma.pose.alignScale  : 1.0f;
+        const float savedSceneOffX     = samePed ? ma.pose.sceneLocalOff[0] : 0.0f;
+        const float savedSceneOffY     = samePed ? ma.pose.sceneLocalOff[1] : 0.0f;
+        const float savedSceneOffZ     = samePed ? ma.pose.sceneLocalOff[2] : 0.0f;
+        const float savedSceneYawRad   = samePed ? ma.pose.sceneLocalYawRad : 0.0f;
+        const int   savedSosBend       = samePed ? ma.pose.penis.sosBend : 0;
+        const bool  savedIsMale        = samePed ? ma.pose.penis.isMale : false;
+
+        if (!needBind && crossfade && ma.clip) {
+            prevClip = ma.clip;
+            prevTime = evalActorClipTime(ma.pose, nowSec);
+        }
+
+        if (needBind) {
+            CalibratedBasis basis{};
+            if (!bindActorSkeleton(ped, ma.pose, &basis)) {
+                return false;
+            }
+            if (samePed) {
+                ma.pose.facial           = savedFacial;
+                ma.pose.entityScale      = savedEntityScale;
+                ma.pose.actorScale       = savedActorScale;
+                ma.pose.sceneScale       = savedSceneScale;
+                ma.pose.alignScale       = savedAlignScale;
+                ma.pose.sceneLocalOff[0] = savedSceneOffX;
+                ma.pose.sceneLocalOff[1] = savedSceneOffY;
+                ma.pose.sceneLocalOff[2] = savedSceneOffZ;
+                ma.pose.sceneLocalYawRad = savedSceneYawRad;
+                ma.pose.penis.sosBend    = savedSosBend;
+                ma.pose.penis.isMale     = savedIsMale;
+            }
+        }
+
+        ma.occupied            = true;
+        ma.ped                 = ped;
+        ma.clip                = clip;
+        ma.prevClip            = (crossfade && prevClip) ? prevClip : nullptr;
+        ma.pose.active         = true;
+        ma.pose.clip           = ma.clip.get();
+        ma.pose.prevClip       = ma.prevClip ? ma.prevClip.get() : nullptr;
+        ma.pose.anchorQpcSec   = nowSec;
+        ma.pose.anchorClipTime = std::max(0.0f, phaseSec);
+        ma.pose.prevClipTime   = prevTime;
+        ma.pose.fadeStartQpcSec = nowSec;
+        ma.pose.fadeDurationSec = ma.prevClip ? 0.25f : 0.0f;
+        ma.pose.speed          = std::max(0.05f, speed);
+        ma.pose.looping        = looping;
+        ma.pose.playing        = true;
+        // Keep per-actor alignment offsets at 0 because OStimThread positions entities directly
+        ma.pose.offsetX          = 0.0f;
+        ma.pose.offsetY          = 0.0f;
+        ma.pose.heightOffset     = 0.0f;
+        ma.pose.useEntityRootPos = true;
+
+        // Anchor CPed at the clip's STATIC mean target pelvis (scaled & hip-pivot compensated) so
+        // SET_ENTITY_COORDS is called ONCE per scene while SKEL_ROOT smoothly animates sub-frame deltas!
+        recomputeEntityRootMean(ma);
+
+        publishAll();
+        return true;
+    }
+
+    // Returns the actor's static clip-mean target pelvis in char space (already scaled & hip-pivot
+    // compensated) and world-scaled SKEL_ROOT bind translation (rootBindT * entityScale).
+    bool queryAndSyncActorRoot(Ped ped, float outTargetChar[3], float outRootBindT[3]) {
+        const int idx = findByPed(ped);
+        if (idx < 0 || !slots_[idx].occupied || !slots_[idx].pose.active || !slots_[idx].pose.clip) {
+            return false;
+        }
+        const ManagedActor& ma = slots_[idx];
+        const float S = (ma.pose.entityScale > 0.25f) ? ma.pose.entityScale : 1.0f;
+        outTargetChar[0] = ma.pose.entityRootChar[0];
+        outTargetChar[1] = ma.pose.entityRootChar[1];
+        outTargetChar[2] = ma.pose.entityRootChar[2];
+        outRootBindT[0]  = ma.pose.rootBindT[0] * S;
+        outRootBindT[1]  = ma.pose.rootBindT[1] * S;
+        outRootBindT[2]  = ma.pose.rootBindT[2] * S;
+        return true;
+    }
+
+    void setActorScaleParams(Ped ped, float entityScale, float actorScale, float sceneScale, float alignScale) {
+        const int idx = findByPed(ped);
+        if (idx < 0 || !slots_[idx].occupied) return;
+        ManagedActor& ma = slots_[idx];
+        const float eS  = std::clamp(entityScale, 0.80f, 1.25f);
+        const float aS  = std::clamp(actorScale,  0.80f, 1.25f);
+        const float sS  = std::clamp(sceneScale,  0.75f, 1.15f);
+        const float alS = std::clamp(alignScale,  0.70f, 1.30f);
+        if (std::fabs(ma.pose.entityScale - eS)  < 1e-4f &&
+            std::fabs(ma.pose.actorScale  - aS)  < 1e-4f &&
+            std::fabs(ma.pose.sceneScale  - sS)  < 1e-4f &&
+            std::fabs(ma.pose.alignScale  - alS) < 1e-4f) {
+            return;
+        }
+        ma.pose.entityScale = eS;
+        ma.pose.actorScale  = aS;
+        ma.pose.sceneScale  = sS;
+        ma.pose.alignScale  = alS;
+        recomputeEntityRootMean(ma);
+        publishAll();
+    }
+
+    bool getActorBindMetrics(Ped ped, float& outBindHeadH, float& outBindMouthH, float& outBindHipToSole) const {
+        const int idx = findByPed(ped);
+        if (idx < 0 || !slots_[idx].occupied || !slots_[idx].pose.active) return false;
+        const ActorPoseSlot& p = slots_[idx].pose;
+        outBindHeadH     = p.bindHeadHeight;
+        outBindMouthH    = p.bindMouthHeight;
+        outBindHipToSole = p.hipToSole;
+        return true;
+    }
+
+    bool getActorHeadWorldPos(Ped ped, Vector3& outPos) const {
+        if (!isReady()) return false;
+        const int idx = findByPed(ped);
+        if (idx < 0 || !slots_[idx].occupied || !slots_[idx].pose.active) return false;
+        const ActorPoseSlot& p = slots_[idx].pose;
+        if (p.skelObj < 0x10000) return false;
+        int headBoneIdx = -1;
+        for (int b = 0; b < p.boneCount; ++b) {
+            const MappedBoneEntry& e = p.bones[b];
+            if (e.oanimSlotA == SLOT_HEAD && e.oanimSlotB == SLOT_HEAD) {
+                headBoneIdx = e.boneIdx;
+                break;
+            }
+        }
+        if (headBoneIdx < 0) return false;
+        float pos[3] = {};
+        if (!guardedWorldPos(p.skelObj, headBoneIdx, pos)) return false;
+        if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) return false;
+        outPos = {pos[0], pos[1], pos[2]};
+        return true;
+    }
+
+    void setActorScale(Ped ped, float scale) {
+        const int idx = findByPed(ped);
+        if (idx < 0 || !slots_[idx].occupied) return;
+        const float clamped = std::clamp(scale, 0.5f, 1.5f);
+        if (std::fabs(slots_[idx].pose.alignScale - clamped) < 1e-4f) return;
+        slots_[idx].pose.alignScale = clamped;
+        recomputeEntityRootMean(slots_[idx]);
+        publishAll();
+    }
+
+    void setActorSceneTransform(Ped ped, float offX, float offY, float offZ, float yawRad) {
+        const int idx = findByPed(ped);
+        if (idx < 0 || !slots_[idx].occupied) return;
+        ActorPoseSlot& p = slots_[idx].pose;
+        if (!std::isfinite(offX) || !std::isfinite(offY) || !std::isfinite(offZ) || !std::isfinite(yawRad)) {
+            return;
+        }
+        if (std::fabs(p.sceneLocalOff[0] - offX)   < 1e-4f &&
+            std::fabs(p.sceneLocalOff[1] - offY)   < 1e-4f &&
+            std::fabs(p.sceneLocalOff[2] - offZ)   < 1e-4f &&
+            std::fabs(p.sceneLocalYawRad - yawRad) < 1e-4f) {
+            return;
+        }
+        p.sceneLocalOff[0] = offX;
+        p.sceneLocalOff[1] = offY;
+        p.sceneLocalOff[2] = offZ;
+        p.sceneLocalYawRad = yawRad;
+        publishAll();
+    }
+
+    void setActorSosBend(Ped ped, int sosBend) {
+        const int idx = findByPed(ped);
+        if (idx < 0 || !slots_[idx].occupied) return;
+        const int clamped = std::clamp(sosBend, -10, 9);
+        if (slots_[idx].pose.penis.sosBend == clamped) return;
+        slots_[idx].pose.penis.sosBend = clamped;
+        publishAll();
+    }
+
+    // Rebinds any active actor whose crSkeleton pointer or bone/slot count changed (e.g. after undress/anatomy equip).
+    // Uses member scratchPose_ so fiber stack stays < 1 KB (eliminating 17.1 KB ActorPoseSlot stack copies).
+    void syncActorSkeletons() {
+        if (!isReady()) return;
+        bool changed = false;
+        for (int i = 0; i < kMaxActors; ++i) {
+            ManagedActor& ma = slots_[i];
+            if (!ma.occupied || !ma.ped.valid() || !ma.clip) continue;
+            SkelView curSv{};
+            if (!openSkeleton(ma.ped, curSv)) continue;
+            if (curSv.obj != ma.pose.skelObj ||
+                curSv.n != ma.pose.posedSlots ||
+                static_cast<int>(curSv.totalBones) != ma.pose.totalBones) {
+                // Save only scalar playback/transform/facial state (~100 B) before rebinding into scratchPose_
+                const double             anchorQpcSec     = ma.pose.anchorQpcSec;
+                const float              anchorClipTime   = ma.pose.anchorClipTime;
+                const float              prevClipTime     = ma.pose.prevClipTime;
+                const double             fadeStartQpcSec  = ma.pose.fadeStartQpcSec;
+                const float              fadeDurationSec  = ma.pose.fadeDurationSec;
+                const float              speed            = ma.pose.speed;
+                const bool               looping          = ma.pose.looping;
+                const bool               playing          = ma.pose.playing;
+                const FacialControlState facial           = ma.pose.facial;
+                const float              offsetX          = ma.pose.offsetX;
+                const float              offsetY          = ma.pose.offsetY;
+                const float              heightOffset     = ma.pose.heightOffset;
+                const float              entityScale      = ma.pose.entityScale;
+                const float              actorScale       = ma.pose.actorScale;
+                const float              sceneScale       = ma.pose.sceneScale;
+                const float              alignScale       = ma.pose.alignScale;
+                const float              sceneOff0        = ma.pose.sceneLocalOff[0];
+                const float              sceneOff1        = ma.pose.sceneLocalOff[1];
+                const float              sceneOff2        = ma.pose.sceneLocalOff[2];
+                const float              sceneYaw         = ma.pose.sceneLocalYawRad;
+                const bool               useEntityRootPos = ma.pose.useEntityRootPos;
+                const int                sosBend          = ma.pose.penis.sosBend;
+                const bool               isMale           = ma.pose.penis.isMale;
+
+                if (!bindActorSkeleton(ma.ped, scratchPose_)) continue;
+                scratchPose_.clip             = ma.clip.get();
+                scratchPose_.prevClip         = ma.prevClip ? ma.prevClip.get() : nullptr;
+                scratchPose_.anchorQpcSec     = anchorQpcSec;
+                scratchPose_.anchorClipTime   = anchorClipTime;
+                scratchPose_.prevClipTime     = prevClipTime;
+                scratchPose_.fadeStartQpcSec  = fadeStartQpcSec;
+                scratchPose_.fadeDurationSec  = fadeDurationSec;
+                scratchPose_.speed            = speed;
+                scratchPose_.looping          = looping;
+                scratchPose_.playing          = playing;
+                scratchPose_.facial           = facial;
+                scratchPose_.offsetX          = offsetX;
+                scratchPose_.offsetY          = offsetY;
+                scratchPose_.heightOffset     = heightOffset;
+                scratchPose_.entityScale      = entityScale;
+                scratchPose_.actorScale       = actorScale;
+                scratchPose_.sceneScale       = sceneScale;
+                scratchPose_.alignScale       = alignScale;
+                scratchPose_.sceneLocalOff[0] = sceneOff0;
+                scratchPose_.sceneLocalOff[1] = sceneOff1;
+                scratchPose_.sceneLocalOff[2] = sceneOff2;
+                scratchPose_.sceneLocalYawRad = sceneYaw;
+                scratchPose_.useEntityRootPos = useEntityRootPos;
+                scratchPose_.penis.sosBend    = sosBend;
+                scratchPose_.penis.isMale     = isMale;
+                ma.pose = scratchPose_;
+                recomputeEntityRootMean(ma);
+                changed = true;
+            }
+        }
+        if (changed) {
+            publishAll();
+        }
+    }
+
+    void setActorFacial(Ped ped,
+                        float jawOpen,
+                        float eyePitch,
+                        float eyeYaw,
+                        float blink,
+                        float brow = 0.0f,
+                        float tongueOut = 0.0f,
+                        bool moodDrivesJaw = false) {
+        const int idx = findByPed(ped);
+        if (idx < 0) return;
+        FacialControlState& fc = slots_[idx].pose.facial;
+        fc.jawOpen       = std::clamp(jawOpen, 0.0f, 1.0f);
+        fc.eyePitch      = std::clamp(eyePitch, -1.0f, 1.0f);
+        fc.eyeYaw        = std::clamp(eyeYaw, -1.0f, 1.0f);
+        fc.blink         = std::clamp(blink, 0.0f, 1.0f);
+        fc.brow          = std::clamp(brow, -1.0f, 1.0f);
+        fc.tongueOut     = std::clamp(tongueOut, 0.0f, 1.0f);
+        fc.moodDrivesJaw = moodDrivesJaw;
+        publishAll();
+    }
+
+    void updateHairFloors(const Ped* peds, const hair::Floor* floors, int count) {
+        if (!peds || !floors || count <= 0) {
+            hair::clearTargets();
+            return;
+        }
+        hair::ActorFloor targets[hair::kMaxActors];
+        int outCount = 0;
+        const int limit = (count < hair::kMaxActors) ? count : hair::kMaxActors;
+        for (int i = 0; i < limit; ++i) {
+            const uintptr_t cped = resolvePed(peds[i]);
+            if (cped <= 0x10000) continue;
+            targets[outCount].cped  = cped;
+            targets[outCount].floor = floors[i];
+            ++outCount;
+        }
+        hair::publishTargets(targets, outCount);
+    }
+
+    void clearHairFloors() {
+        hair::clearTargets();
+    }
+
+    void clearActor(Ped ped) {
+        const int idx = findByPed(ped);
+        if (idx < 0) return;
+        slots_[idx].reset();
+        publishAll();
+        clearFrameSyncAll();
+        resetSoftDamperAll();
+    }
+
+    void clearAll() {
+        for (int i = 0; i < kMaxActors; ++i) {
+            slots_[i].reset();
+        }
+        clearAllActors();
+        resetSoftDamperAll();
+        clearHairFloors();
+        clearAllOrigBodySizeForReload();
+    }
+
+    int activeActorCount() const {
+        int c = 0;
+        for (int i = 0; i < kMaxActors; ++i) {
+            if (slots_[i].occupied && slots_[i].pose.active && slots_[i].clip) ++c;
+        }
+        return c;
+    }
+
+private:
+    struct ManagedActor {
+        bool                             occupied = false;
+        Ped                              ped{};
+        ActorPoseSlot                    pose{};
+        std::shared_ptr<const OAnimClip> clip;
+        std::shared_ptr<const OAnimClip> prevClip;
+
+        void reset() {
+            occupied = false;
+            ped      = Ped{};
+            new (&pose) ActorPoseSlot();
+            clip.reset();
+            prevClip.reset();
+        }
+    };
+
+    static void recomputeEntityRootMean(ManagedActor& ma) {
+        if (!ma.clip || !ma.clip->valid()) {
+            const float S = (ma.pose.entityScale > 0.25f) ? ma.pose.entityScale : 1.0f;
+            ma.pose.entityRootChar[0] = 0.0f;
+            ma.pose.entityRootChar[1] = 0.0f;
+            ma.pose.entityRootChar[2] = ma.pose.gtaPelvisHeight * S;
+            return;
+        }
+        const uint32_t nf = ma.clip->header.numFrames;
+        double sx = 0.0, sy = 0.0, sz = 0.0;
+        for (uint32_t f = 0; f < nf; ++f) {
+            const float* rp = &ma.clip->rootPos[static_cast<size_t>(f) * 3];
+            const float* rr = &ma.clip->rootRotDelta[static_cast<size_t>(f) * 4];
+            float tp[3];
+            computeTargetPelvChar(ma.pose, rp, rr, tp);
+            sx += tp[0];
+            sy += tp[1];
+            sz += tp[2];
+        }
+        const double inv = 1.0 / static_cast<double>(nf);
+        ma.pose.entityRootChar[0] = static_cast<float>(sx * inv);
+        ma.pose.entityRootChar[1] = static_cast<float>(sy * inv);
+        ma.pose.entityRootChar[2] = static_cast<float>(sz * inv);
+    }
+
+    int findByPed(Ped ped) const {
+        if (!ped.valid()) return -1;
+        for (int i = 0; i < kMaxActors; ++i) {
+            if (slots_[i].occupied && slots_[i].ped == ped) return i;
+        }
+        return -1;
+    }
+
+    int findFreeSlot() const {
+        for (int i = 0; i < kMaxActors; ++i) {
+            if (!slots_[i].occupied) return i;
+        }
+        return -1;
+    }
+
+    void publishAll() {
+        ActivePoseState* state = acquireWriteBuffer();
+        state->actorCount = 0;
+        for (auto& sp : state->keepAlive) sp.reset();
+
+        int outIdx = 0;
+        for (int i = 0; i < kMaxActors && outIdx < kMaxActors; ++i) {
+            const ManagedActor& ma = slots_[i];
+            if (!ma.occupied || !ma.pose.active || !ma.clip) continue;
+            state->actors[outIdx]            = ma.pose;
+            state->keepAlive[outIdx * 2]     = ma.clip;
+            state->keepAlive[outIdx * 2 + 1] = ma.prevClip;
+            ++outIdx;
+        }
+        state->actorCount = outIdx;
+        publishState(state);
+    }
+
+    ManagedActor  slots_[kMaxActors];
+    ActorPoseSlot scratchPose_{};
+};
+
+}  // namespace ostim::skel

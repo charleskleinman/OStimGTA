@@ -1,0 +1,13 @@
+*.obj
+*.asi
+*.exe
+*.zip
+_ref/
+dist/
+release/
+tools/build/
+tools/dist/
+__pycache__/
+*.spec
+*.ini
+*.log

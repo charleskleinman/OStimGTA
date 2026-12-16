@@ -1,0 +1,2229 @@
+// src/ostim_thread.h — Core OStim scene playback thread: actor locking, transition queue,
+// annotation dispatch, excitement/climax, AutoMode, rhythmic foley & thread-safe UI snapshot.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "config.h"
+#include "i18n.h"
+#include "natives.h"
+#include "ostim_alignment.h"
+#include "ostim_furniture.h"
+#include "ostim_graph.h"
+#include "saved_characters.h"
+
+namespace ostim {
+
+// Publishes __OSTIMGTA_SCENE_ACTIVE ("1"/"0") for sibling ViceHook mods (e.g. BodyDetails)
+// strictly on state transition (zero OS calls while idle).
+inline void setSceneActiveEnv(bool active) {
+    static std::atomic<int> s_sceneEnvState{-1};
+    const int want = active ? 1 : 0;
+    if (s_sceneEnvState.exchange(want, std::memory_order_relaxed) != want) {
+        SetEnvironmentVariableA("__OSTIMGTA_SCENE_ACTIVE", want ? "1" : "0");
+    }
+}
+
+// ============================================================================
+//  Engine Integration Callbacks (decouples thread from Skeleton/Audio/UI/etc.)
+// ============================================================================
+struct ActorFloorDef {
+    Ped   ped{};
+    float point[3]  = {0.0f, 0.0f, 0.0f};
+    float normal[3] = {0.0f, 0.0f, 1.0f};
+};
+
+struct ThreadCallbacks {
+    std::function<void(int actorSlot, Ped ped, const std::string& animStem,
+                       float phaseSec, float speed, bool looping, bool crossfade)> onPlayAnim;
+    std::function<void(Ped ped)>                                                   onReleaseAnim;
+    std::function<void(Ped ped, uint32_t stripMask, bool fullStrip,
+                       const FemaleAppearance& femApp,
+                       const MaleAppearance& maleApp)>                             onUndress;
+    std::function<void(Ped ped)>                                                   onRedress;
+    std::function<bool(Ped ped, bool isFemale, bool isPlayer,
+                       const FemaleAppearance& femApp,
+                       const MaleAppearance& maleApp)>                             onApplyAppearance;
+    std::function<void(Ped ped, const std::string& exprName, float excitement,
+                       float speed, float lookPitch, float lookYaw)>               onFacialUpdate;
+    std::function<void(const std::string& category, Vector3 pos, bool isFemale)>   onPlaySound;
+    std::function<void(const std::string& msg)>                                    onNotify;
+    std::function<bool(Ped ped, float outTargetChar[3], float outRootBindT[3])>    onQueryActorRoot;
+    std::function<void(Ped ped, int sosBend)>                                      onSetSosBend;
+    std::function<void(Ped ped, float scale)>                                      onSetScale;
+    std::function<float(Ped ped)>                                                  onReadBodySize;
+    std::function<bool(Ped ped, float scale)>                                      onWriteBodySize;
+    std::function<bool(Ped ped, float& outHeadH, float& outMouthH,
+                       float& outHipToSole)>                                       onQueryActorBindMetrics;
+    std::function<void(Ped ped, float entityScale, float actorScale,
+                       float sceneScale, float alignScale)>                        onSetScaleParams;
+    std::function<void(Ped ped, float offX, float offY, float offZ, float yawRad)> onSetActorSceneTransform;
+    std::function<void(const ActorFloorDef* floors, int count)>                    onUpdateHairFloors;
+    std::function<void(Ped ped, const std::vector<SavedCharacterExpr>& exprs)>     onReapplyExprs;
+    std::function<void(Ped ped)>                                                   onDeleteSpawnedPed;
+};
+
+enum class AutoModeStage : uint8_t {
+    None = 0,
+    Foreplay,
+    Main,
+    Pullout
+};
+
+// ============================================================================
+//  Live Actor State & Thread-Safe UI Snapshot
+// ============================================================================
+struct ThreadActorState {
+    Ped         ped{};
+    int         origSlot      = 0;
+    std::string name;
+    bool        isPlayer       = false;
+    bool        isFemale       = true;
+    bool        spawnedByOStim = false;
+    std::vector<SavedCharacterExpr> savedExprs;
+
+    float       excitement    = 0.0f;
+    float       maxExcitement = 100.0f;
+    float       baseExcInc    = 0.0f;
+    int         climaxCount   = 0;
+    bool        isClimaxing   = false;
+    float       climaxTimer   = 0.0f;
+
+    float            moanCooldown  = 2.0f;
+    bool             undressed     = false;
+    uint32_t         strippedMask  = 0;
+    FemaleAppearance femaleApp{};
+    MaleAppearance   maleApp{};
+
+    Vector3     savedPos{};
+    float       savedHeading  = 0.0f;
+    float       originZOffset = 0.95f;  // entity center height above ground Z
+
+    float       origBodySize     = 1.0f;
+    bool        hasOrigBodySize  = false;
+    float       targetBodySize   = 1.0f;
+    float       lastAppliedSize  = 1.0f;
+    float       sceneActorScale  = 1.0f;
+
+    float       lookPitch     = 0.0f;   // normalized -1..1 (+up, -down)
+    float       lookYaw           = 0.0f;   // normalized -1..1 (+left, -right)
+    int         sosOffset         = 0;      // per-clip annotation OStimBendSoS offset (reset on enterNode)
+    float       coordsZShift      = 0.95f;  // auto-calibrated SET_ENTITY_COORDS Z offset (capsule half-height)
+    bool        coordsZCalibrated = false;
+    Vector3     lastAppliedPos{};
+    float       lastAppliedHdg    = 0.0f;
+    bool        hasAppliedPos     = false;
+    float       lastSceneOffX     = 0.0f;
+    float       lastSceneOffY     = 0.0f;
+    float       lastSceneOffZ     = 0.0f;
+    float       lastSceneYawRad   = 0.0f;
+    bool        hasSceneTransform = false;
+
+    // Per-actor animation tracking
+    std::string animStem;
+    float       clipDuration  = 2.0f;
+    bool        clipLooping   = true;
+    float       animPhaseSec  = 0.0f;
+    bool        roleMoan      = false;
+    bool        roleTalk      = false;
+    bool        roleMuffled   = false;
+    std::string roleExpr;
+    std::string actionExpr;
+};
+
+struct ActorSnapshot {
+    std::string name;
+    bool        isPlayer      = false;
+    bool        isFemale      = true;
+    float       excitement    = 0.0f;
+    float       maxExcitement = 100.0f;
+    int         climaxCount   = 0;
+    bool        isClimaxing   = false;
+    bool             undressed     = false;
+    ActorAlign       align{};
+    int              effectiveSosBend = 0;
+    FemaleAppearance femaleApp{};
+    MaleAppearance   maleApp{};
+};
+
+struct NavSnapshot {
+    std::string destination;
+    std::string label;
+    std::string icon;
+    int         priority     = 0;
+    bool        hasAnimation = true;
+};
+
+struct ThreadSnapshot {
+    bool                       active         = false;
+    std::string                sceneId;
+    std::string                sceneName;
+    std::string                furnitureType;
+    std::string                furnitureLabel;
+    std::string                comboKey;
+    int                        speedIndex     = 0;
+    int                        speedCount     = 1;
+    int                        rolePermIndex  = 0;
+    int                        rolePermTotal  = 1;
+    float                      displaySpeed   = 1.0f;
+    float                      playbackSpeed  = 1.0f;
+    float                      phaseSec       = 0.0f;
+    float                      durationSec    = 2.0f;
+    bool                       isTransition   = false;
+    bool                       autoMode       = false;
+    AutoModeStage              autoStage      = AutoModeStage::None;
+    std::vector<ActorSnapshot> actors;
+    std::vector<NavSnapshot>   navigations;
+};
+
+// ============================================================================
+//  OStimThread — Scene Lifecycle, Playback & Simulation Controller
+// ============================================================================
+class OStimThread {
+public:
+    static constexpr int   kMaxActors = 8;
+    static constexpr float kPi        = 3.14159265358979323846f;
+    static constexpr float kDegToRad = kPi / 180.0f;
+    static constexpr float kRadToDeg = 180.0f / kPi;
+
+    bool isActive() const { return active_; }
+    const SceneNode* currentNode() const { return currentNode_; }
+    // Logical destination node for UI navigation options: during a transition or multi-hop route,
+    // immediately expose the destination node's navigations so the menu never goes blank for 1-3s.
+    const SceneNode* navigationSourceNode() const {
+        if (!currentNode_) return nullptr;
+        if (!nodeQueue_.empty() && nodeQueue_.back() != nullptr) {
+            return nodeQueue_.back();
+        }
+        if (currentNode_->isTransition && !currentNode_->destination.empty() && graph_) {
+            if (const SceneNode* dst = graph_->findNode(currentNode_->destination)) {
+                return dst;
+            }
+        }
+        return currentNode_;
+    }
+    int actorCount() const { return static_cast<int>(actors_.size()); }
+    const std::vector<ThreadActorState>& actors() const { return actors_; }
+    const std::string& comboKey() const { return comboKey_; }
+    const FurnitureSpot& furniture() const { return furniture_; }
+    Vector3 anchorPos() const { return anchorPos_; }
+    float anchorHeadingRad() const { return anchorHeadingRad_; }
+    bool isAutoMode() const { return autoMode_; }
+    AutoModeStage autoStage() const { return autoStage_; }
+    int speedIndex() const { return speedIdx_; }
+    int speedCount() const { return currentNode_ ? std::max(1, static_cast<int>(currentNode_->speeds.size())) : 1; }
+    bool autoScaleActors() const { return autoScaleActors_; }
+    void setAutoScaleActors(bool enabled) {
+        if (autoScaleActors_ == enabled) return;
+        autoScaleActors_ = enabled;
+        if (active_ && currentNode_) {
+            recomputeActorScales(true);
+            applyAllActorTransforms();
+            holdAllActorBodySizes();
+        }
+    }
+
+    void applyConfig(const OStimConfig& cfg) {
+        resetPositionOnEnd_          = cfg.resetPositionOnEnd;
+        setAutoScaleActors(cfg.autoScaleActors);
+        autoUndress_                 = cfg.autoUndress;
+        undressAtStart_              = cfg.undressAtStart;
+        partialUndressing_           = cfg.partialUndressing;
+        redressOnEnd_                = cfg.redressOnEnd;
+        rememberAppearance_          = cfg.rememberAppearance;
+        defaultFemale_               = cfg.defaultFemale;
+        defaultMale_                 = cfg.defaultMale;
+        defaultFemale_.clamp();
+        defaultMale_.clamp();
+        maleExcitementMult_          = std::clamp(cfg.maleExcitementMult, 0.1f, 5.0f);
+        femaleExcitementMult_        = std::clamp(cfg.femaleExcitementMult, 0.1f, 5.0f);
+        excitementDecayRate_         = std::clamp(cfg.excitementDecayRate, 0.0f, 5.0f);
+        postOrgasmExcitement_        = std::clamp(cfg.postOrgasmExcitement, 0.0f, 80.0f);
+        climaxDurationSec_           = std::clamp(cfg.climaxDurationSec, 1.0f, 20.0f);
+        useAutoClimaxAnims_          = cfg.useAutoClimaxAnims;
+        endOnPlayerOrgasm_           = cfg.endOnPlayerOrgasm;
+        endOnAllOrgasm_              = cfg.endOnAllOrgasm;
+        autoSpeedControl_            = cfg.autoSpeedControl;
+        autoModeAnimDurationSec_     = std::clamp(cfg.autoModeAnimDurationSec, 5.0f, 90.0f);
+        autoModeForeplayThreshold_   = std::clamp(cfg.autoModeForeplayThreshold, 10.0f, 90.0f);
+        autoModeForeplayDurationSec_ = std::clamp(cfg.autoModeForeplayDurationSec, 4.0f, 90.0f);
+        autoModePullout_             = cfg.autoModePullout;
+        autoModePulloutThreshold_    = std::clamp(cfg.autoModePulloutThreshold, 50.0f, 98.0f);
+        moanIntervalScale_           = std::clamp(cfg.moanIntervalScale, 0.3f, 3.0f);
+        enableStrokeFoley_           = cfg.enableStrokeFoley;
+    }
+
+    bool start(const std::vector<Ped>& peds,
+               const FurnitureSpot* furn,
+               const SceneNode* startNode,
+               GraphTable& graph,
+               AlignmentDB& align,
+               const ThreadCallbacks& cb) {
+        if (active_) {
+            stop(true);
+        }
+        if (peds.empty()) {
+            if (cb.onNotify) cb.onNotify(i18n::tr(i18n::Str::MsgThreadNoActors));
+            return false;
+        }
+
+        // Strict adult-only safety check on EVERY actor before starting
+        for (const Ped& p : peds) {
+            if (!safety::isAdultLivingHumanPed(p)) {
+                if (cb.onNotify) cb.onNotify(i18n::tr(i18n::Str::MsgAdultOnlyBlocked));
+                return false;
+            }
+        }
+
+        graph_ = &graph;
+        align_ = &align;
+        cb_    = cb;
+
+        // Build actor states
+        actors_.clear();
+        actors_.reserve(peds.size());
+        int partnerNum = 0;
+        for (size_t i = 0; i < peds.size(); ++i) {
+            const bool isPl = nat::isPedAPlayer(peds[i]);
+            if (!isPl) ++partnerNum;
+            actors_.push_back(initActorState(
+                peds[i], static_cast<int>(i), false, {}, nullptr, nullptr, nullptr,
+                partnerNum, peds.size()));
+        }
+
+        for (ThreadActorState& a : actors_) {
+            a.hasSceneTransform = false;
+        }
+        rebuildComboKey();
+
+        // Setup furniture anchor
+        if (furn && furn->valid) {
+            furniture_        = *furn;
+            anchorPos_        = {furn->pos.x, furn->pos.y, furn->surfaceZ};
+            anchorHeadingRad_ = furn->headingRad;
+        } else {
+            const ThreadActorState& lead = actors_[0];
+            float gZ = lead.savedPos.z - lead.originZOffset;
+            nat::getGroundZAndNormal({lead.savedPos.x, lead.savedPos.y, lead.savedPos.z + 0.5f}, gZ);
+            furniture_            = FurnitureSpot{};
+            furniture_.type       = "none";
+            furniture_.label      = "Current Ground";
+            furniture_.pos        = {lead.savedPos.x, lead.savedPos.y, gZ};
+            // Note: GET_ENTITY_HEADING returns RADIANS in GTA VI 1.0.2.1.
+            furniture_.headingRad = lead.savedHeading;
+            furniture_.surfaceZ   = gZ;
+            furniture_.valid      = true;
+            anchorPos_            = furniture_.pos;
+            anchorHeadingRad_     = furniture_.headingRad;
+        }
+
+        // Resolve initial scene node
+        const SceneNode* initial = startNode;
+        if (!initial || !initial->hasAnimation || initial->actorCount() != static_cast<int>(actors_.size())) {
+            initial = graph_->getRandomStartNode(static_cast<int>(actors_.size()), furniture_.type);
+        }
+        if (!initial) {
+            if (cb_.onNotify) cb_.onNotify(i18n::tr(i18n::Str::MsgNoCompatScene));
+            actors_.clear();
+            return false;
+        }
+
+        // Lock & prepare peds cleanly
+        for (const ThreadActorState& a : actors_) {
+            lockPedForScene(a.ped);
+        }
+
+        active_              = true;
+        resetRolePermutations();
+        autoMode_            = false;
+        autoStage_           = AutoModeStage::None;
+        autoStageTimer_      = 0.0f;
+        autoNavTimer_        = 0.0f;
+        strokeFoleyAccum_    = 0.0f;
+        peakAnnCooldown_     = 0.0f;
+        facialAccum_         = 0.0f;
+        hairFloorAccum_      = 0.0f;
+        hairFloorDirty_      = true;
+        nodeQueue_.clear();
+
+        setSceneActiveEnv(true);
+        enterNode(initial, false);
+
+        // Optional full undress immediately at scene start (if undressAtStart is enabled)
+        if (undressAtStart_ && cb_.onUndress) {
+            for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+                const bool noStrip = (currentNode_ && i < static_cast<int>(currentNode_->actors.size())) &&
+                                     currentNode_->actors[static_cast<size_t>(i)].noStrip;
+                if (noStrip) continue;
+                ThreadActorState& a = actors_[static_cast<size_t>(i)];
+                if (!a.undressed) {
+                    a.undressed     = true;
+                    a.strippedMask  = 0xFFFFFFFFu;
+                    cb_.onUndress(a.ped, 0xFFFFFFFFu, true, a.femaleApp, a.maleApp);
+                    if (!a.savedExprs.empty() && cb_.onReapplyExprs) {
+                        cb_.onReapplyExprs(a.ped, a.savedExprs);
+                    }
+                    a.hasAppliedPos = false;
+                }
+            }
+        }
+
+        publishSnapshot();
+
+        if (cb_.onNotify) {
+            cb_.onNotify(std::string(i18n::tr(i18n::Str::MsgThreadSceneStarted)) + currentNode_->displayName);
+        }
+        return true;
+    }
+
+    void stop(bool redress = true) {
+        if (!active_ && actors_.empty()) return;
+
+        for (ThreadActorState& a : actors_) {
+            if (nat::doesEntityExist(a.ped)) {
+                if (cb_.onReleaseAnim) cb_.onReleaseAnim(a.ped);
+                if (a.spawnedByOStim) {
+                    if (cb_.onDeleteSpawnedPed) cb_.onDeleteSpawnedPed(a.ped);
+                } else {
+                    if (a.hasOrigBodySize && cb_.onWriteBodySize) {
+                        cb_.onWriteBodySize(a.ped, a.origBodySize);
+                    }
+                    if (redress && cb_.onRedress) {
+                        cb_.onRedress(a.ped);
+                    }
+                    unlockPedAfterScene(a, resetPositionOnEnd_);
+                }
+            }
+        }
+
+        active_         = false;
+        currentNode_    = nullptr;
+        rolePermIndex_  = 0;
+        rolePermTotal_  = 1;
+        autoMode_       = false;
+        autoStage_      = AutoModeStage::None;
+        hairFloorAccum_ = 0.0f;
+        hairFloorDirty_ = true;
+        nodeQueue_.clear();
+        actors_.clear();
+        if (cb_.onUpdateHairFloors) cb_.onUpdateHairFloors(nullptr, 0);
+        publishSnapshot();
+        setSceneActiveEnv(false);
+
+        if (cb_.onNotify) cb_.onNotify(i18n::tr(i18n::Str::MsgThreadSceneEnded));
+    }
+
+    // Must be called every script fiber tick while active.
+    void tick(float dtSec) {
+        if (!active_ || !currentNode_ || !graph_) return;
+        dtSec = std::clamp(dtSec, 0.0f, 0.25f);
+        if (dtSec <= 0.0f) return;
+
+        // 1. Validate actors are still alive and valid
+        for (const ThreadActorState& a : actors_) {
+            if (!safety::isAdultLivingHumanPed(a.ped)) {
+                stop(redressOnEnd_);
+                return;
+            }
+        }
+
+        // 2. Maintain actor alignment, lock & body size (single post-transform pass)
+        applyAllActorTransforms();
+        holdAllActorBodySizes();
+
+        // 2b. Refresh hair floor collider planes (throttled ~4 Hz unless invalidated)
+        hairFloorAccum_ += dtSec;
+        if (hairFloorDirty_ || hairFloorAccum_ >= 0.25f) {
+            publishHairFloors();
+        }
+
+        // 3. Advance scene & per-actor animation phase + fire timed annotations
+        const float playSpeed = currentPlaybackSpeed();
+        const float prevPhase = phaseSec_;
+        phaseSec_ += dtSec * playSpeed;
+
+        if (peakAnnCooldown_ > 0.0f) peakAnnCooldown_ = std::max(0.0f, peakAnnCooldown_ - dtSec);
+
+        for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+            ThreadActorState& a = actors_[static_cast<size_t>(i)];
+            const float actorPrev = a.animPhaseSec;
+            float actorNext = actorPrev + dtSec * playSpeed;
+            const float dur = std::max(0.1f, a.clipDuration);
+
+            if (a.clipLooping && dur > 0.0f) {
+                while (actorNext >= dur) {
+                    processClipAnnotations(i, a.animStem, actorPrev, dur);
+                    actorNext -= dur;
+                    processClipAnnotations(i, a.animStem, -0.0001f, actorNext);
+                }
+                if (actorNext >= actorPrev) {
+                    processClipAnnotations(i, a.animStem, actorPrev, actorNext);
+                }
+            } else {
+                const float clampedNext = std::min(actorNext, dur);
+                processClipAnnotations(i, a.animStem, actorPrev, clampedNext);
+                actorNext = clampedNext;
+            }
+            a.animPhaseSec = actorNext;
+        }
+
+        // 4. Transition queue progression
+        const float nodeDur = std::max(0.15f, sceneDurationSec_);
+        if (currentNode_->isTransition) {
+            if (phaseSec_ >= nodeDur) {
+                advanceTransitionQueue();
+            }
+        } else if (!nodeQueue_.empty() && phaseSec_ >= std::min(nodeDur, 0.45f)) {
+            advanceTransitionQueue();
+        } else if (phaseSec_ >= nodeDur) {
+            phaseSec_ = std::fmod(phaseSec_, nodeDur);
+        }
+
+        // 5. Rhythmic stroke peak foley (fallback when clip lacks explicit OStimPeak annotations)
+        updateStrokeFoley(dtSec, prevPhase);
+
+        // 6. Excitement, Climax & Voice Moans (may end scene if endOnPlayerOrgasm / endOnAllOrgasm)
+        updateExcitementAndVocals(dtSec);
+        if (!active_) return;
+
+        // 7. Facial Expression & Eye Look updates (20 Hz)
+        facialAccum_ += dtSec;
+        if (facialAccum_ >= 0.05f) {
+            facialAccum_ = 0.0f;
+            pushFacialUpdates();
+        }
+
+        // 8. AutoMode AI director
+        if (autoMode_) {
+            updateAutoMode(dtSec);
+        }
+
+        publishSnapshot();
+    }
+
+    bool changeNode(const SceneNode* node) {
+        if (!active_ || !node || !node->hasAnimation) return false;
+        if (node->actorCount() != static_cast<int>(actors_.size())) return false;
+        nodeQueue_.clear();
+        enterNode(node, true);
+        publishSnapshot();
+        return true;
+    }
+
+    bool navigateTo(const SceneNode* dest) {
+        if (!active_ || !graph_ || !dest || !dest->hasAnimation) return false;
+        if (dest->actorCount() != static_cast<int>(actors_.size())) return false;
+        if (currentNode_ && dest->id == currentNode_->id) return true;
+
+        nodeQueue_.clear();
+        std::vector<const SceneNode*> route;
+        if (currentNode_) {
+            route = graph_->findRoute(currentNode_, dest, 6);
+        }
+        if (route.empty()) {
+            enterNode(dest, true);
+            publishSnapshot();
+            return true;
+        }
+        for (const SceneNode* step : route) {
+            if (step && step->hasAnimation) nodeQueue_.push_back(step);
+        }
+        if (!nodeQueue_.empty()) {
+            const SceneNode* first = nodeQueue_.front();
+            nodeQueue_.pop_front();
+            enterNode(first, true);
+        }
+        publishSnapshot();
+        return true;
+    }
+
+    bool navigateOption(size_t navIdx) {
+        if (!active_ || !currentNode_ || !graph_) return false;
+        return navigateOptionFrom(currentNode_, navIdx);
+    }
+
+    bool navigateOptionFrom(const SceneNode* src, size_t navIdx) {
+        if (!active_ || !src || !graph_) return false;
+        if (navIdx >= src->navigations.size()) return false;
+
+        const NavOption& opt = src->navigations[navIdx];
+        nodeQueue_.clear();
+        for (const std::string& nid : opt.routeNodes) {
+            if (const SceneNode* step = graph_->findNode(nid)) {
+                if (step->hasAnimation) nodeQueue_.push_back(step);
+            }
+        }
+        if (nodeQueue_.empty()) {
+            if (const SceneNode* dst = graph_->findNode(opt.destination)) {
+                if (dst->hasAnimation) nodeQueue_.push_back(dst);
+            }
+        }
+        if (nodeQueue_.empty()) return false;
+
+        const SceneNode* first = nodeQueue_.front();
+        nodeQueue_.pop_front();
+        enterNode(first, true);
+        publishSnapshot();
+        return true;
+    }
+
+    void setSpeed(int idx) {
+        if (!active_ || !currentNode_ || currentNode_->speeds.empty()) return;
+        const int clamped = std::clamp(idx, 0, static_cast<int>(currentNode_->speeds.size()) - 1);
+        if (clamped == speedIdx_) return;
+        speedIdx_ = clamped;
+        startAnimationsForCurrentSpeed(true);
+        publishSnapshot();
+    }
+
+    void speedUp() {
+        if (!active_ || !currentNode_) return;
+        setSpeed(speedIdx_ + 1);
+    }
+
+    void speedDown() {
+        if (!active_ || !currentNode_) return;
+        setSpeed(speedIdx_ - 1);
+    }
+
+    void toggleAutoMode() {
+        if (!active_) return;
+        autoMode_ = !autoMode_;
+        if (autoMode_) {
+            autoStage_      = (currentNode_ && graph_ && graph_->isNodeSexual(*currentNode_))
+                                  ? AutoModeStage::Main
+                                  : AutoModeStage::Foreplay;
+            autoStageTimer_ = 0.0f;
+            autoNavTimer_   = 4.0f;
+            if (cb_.onNotify) cb_.onNotify(i18n::tr(i18n::Str::MsgThreadAutoOn));
+        } else {
+            autoStage_ = AutoModeStage::None;
+            if (cb_.onNotify) cb_.onNotify(i18n::tr(i18n::Str::MsgThreadAutoOff));
+        }
+        publishSnapshot();
+    }
+
+    bool triggerPullout() {
+        if (!active_ || !currentNode_ || !graph_) return false;
+
+        // 1. Explicit autoTransition "pullout"
+        auto it = currentNode_->autoTransitions.find("pullout");
+        if (it != currentNode_->autoTransitions.end()) {
+            if (const SceneNode* dst = graph_->findNode(it->second)) {
+                if (dst->hasAnimation) return changeNode(dst);
+            }
+        }
+
+        // 2. Search current navigations for pullout / masturbate / cum / return
+        for (size_t i = 0; i < currentNode_->navigations.size(); ++i) {
+            const NavOption& nav = currentNode_->navigations[i];
+            const std::string dLow = strutil::toLower(nav.destination + " " + nav.description);
+            if (dLow.find("pullout") != std::string::npos ||
+                dLow.find("jerk") != std::string::npos ||
+                dLow.find("cum") != std::string::npos ||
+                dLow.find("masturbat") != std::string::npos) {
+                if (navigateOption(i)) return true;
+            }
+        }
+
+        // 3. Fallback: return navigation (priority <= -1000) or random idle node
+        for (size_t i = 0; i < currentNode_->navigations.size(); ++i) {
+            if (currentNode_->navigations[i].priority <= -1000) {
+                if (navigateOption(i)) return true;
+            }
+        }
+        if (const SceneNode* idle = graph_->getRandomStartNode(actorCount(), furniture_.type)) {
+            return changeNode(idle);
+        }
+        return false;
+    }
+
+    void triggerClimax(int actorIdx) {
+        if (!active_ || actorIdx < 0 || actorIdx >= static_cast<int>(actors_.size())) return;
+        ThreadActorState& a = actors_[static_cast<size_t>(actorIdx)];
+        if (a.isClimaxing) return;
+
+        a.isClimaxing  = true;
+        a.climaxTimer  = climaxDurationSec_;
+        a.excitement   = 100.0f;
+        a.climaxCount += 1;
+
+        if (cb_.onPlaySound) {
+            cb_.onPlaySound("climax", nat::getEntityCoords(a.ped), a.isFemale);
+        }
+        if (cb_.onNotify) {
+            char msgBuf[128];
+            std::snprintf(msgBuf, sizeof(msgBuf), i18n::tr(i18n::Str::MsgThreadClimaxFmt), a.name.c_str());
+            cb_.onNotify(msgBuf);
+        }
+
+        // Trigger climax auto-transition if enabled and current scene defines one for this actor
+        if (useAutoClimaxAnims_ && currentNode_ && graph_ && !currentNode_->isTransition) {
+            std::string climaxTarget;
+            if (actorIdx < static_cast<int>(currentNode_->actors.size())) {
+                const auto& aat = currentNode_->actors[static_cast<size_t>(actorIdx)].autoTransitions;
+                auto it = aat.find("climax");
+                if (it != aat.end()) climaxTarget = it->second;
+            }
+            if (climaxTarget.empty()) {
+                auto it = currentNode_->autoTransitions.find("climax");
+                if (it != currentNode_->autoTransitions.end()) climaxTarget = it->second;
+            }
+            if (!climaxTarget.empty() && climaxTarget != currentNode_->id) {
+                if (const SceneNode* cn = graph_->findNode(climaxTarget)) {
+                    if (cn->hasAnimation && cn->actorCount() == actorCount()) {
+                        changeNode(cn);
+                    }
+                }
+            }
+        }
+
+        publishSnapshot();
+    }
+
+    void swapActors(int delta = +1) {
+        if (!active_ || actors_.size() < 2) return;
+        auto cmpOrigSlot = [](const ThreadActorState& a, const ThreadActorState& b) {
+            return a.origSlot < b.origSlot;
+        };
+        if (delta >= 0) {
+            if (std::next_permutation(actors_.begin(), actors_.end(), cmpOrigSlot)) {
+                ++rolePermIndex_;
+            } else {
+                rolePermIndex_ = 0;
+            }
+        } else {
+            if (std::prev_permutation(actors_.begin(), actors_.end(), cmpOrigSlot)) {
+                --rolePermIndex_;
+            } else {
+                rolePermIndex_ = std::max(0, rolePermTotal_ - 1);
+            }
+        }
+        for (ThreadActorState& a : actors_) {
+            a.hasSceneTransform = false;
+            a.sosOffset         = 0;
+        }
+        rebuildComboKey();
+        if (currentNode_) {
+            recomputeActorRolesFromNode();
+            startAnimationsForCurrentSpeed(true);
+            recomputeActorScales(true);
+            pushAllActorSosBend();
+            applyAllActorTransforms();
+            holdAllActorBodySizes();
+            publishHairFloors();
+        }
+        publishSnapshot();
+    }
+
+    void setFurniture(const FurnitureSpot& spot) {
+        if (!active_ || !spot.valid) return;
+        furniture_        = spot;
+        anchorPos_        = {spot.pos.x, spot.pos.y, spot.surfaceZ};
+        anchorHeadingRad_ = spot.headingRad;
+
+        if (graph_ && currentNode_ &&
+            !strutil::furnitureMatches(currentNode_->furnitureType, furniture_.type)) {
+            if (const SceneNode* compatible = graph_->getRandomStartNode(actorCount(), furniture_.type)) {
+                changeNode(compatible);
+                return;
+            }
+        }
+        recomputeActorScales(false);
+        applyAllActorTransforms();
+        holdAllActorBodySizes();
+        publishHairFloors();
+        publishSnapshot();
+    }
+
+    void applyAlignment(int actorIdx, const ActorAlign& a) {
+        if (!active_ || !currentNode_ || !align_) return;
+        if (actorIdx < 0 || actorIdx >= static_cast<int>(actors_.size())) return;
+        align_->set(comboKey_, currentNode_->id, actorIdx, a);
+        recomputeActorScales(false);
+        pushActorSosBend(actorIdx);
+        applyActorTransform(actorIdx);
+        holdAllActorBodySizes();
+        publishHairFloors();
+        publishSnapshot();
+    }
+
+    int baseSosBendForActor(int actorIdx) const {
+        int base = 0;
+        if (currentNode_ && actorIdx >= 0 && actorIdx < static_cast<int>(currentNode_->actors.size())) {
+            base += currentNode_->actors[static_cast<size_t>(actorIdx)].sosBend;
+        }
+        if (actorIdx >= 0 && actorIdx < static_cast<int>(actors_.size())) {
+            base += actors_[static_cast<size_t>(actorIdx)].sosOffset;
+        }
+        return base;
+    }
+
+    void toggleAllUndress() {
+        if (!active_ || actors_.empty()) return;
+        // Match UI state (ActorSnapshot::undressed): if actors are not fully undressed (even if
+        // partialUndressing stripped a minor slot like gloves/shoes), toggle UNDRESSES them first.
+        bool anyUndressed = false;
+        for (const auto& a : actors_) {
+            if (a.undressed) {
+                anyUndressed = true;
+                break;
+            }
+        }
+        {
+            char logBuf[192];
+            std::snprintf(logBuf, sizeof(logBuf),
+                          "[OStimGTA] toggleAllUndress: action=%s actors=%zu",
+                          anyUndressed ? "redress" : "undress", actors_.size());
+            logLine(logBuf);
+        }
+        for (ThreadActorState& a : actors_) {
+            if (!nat::doesEntityExist(a.ped)) continue;
+            if (anyUndressed) {
+                a.undressed    = false;
+                a.strippedMask = 0u;
+                if (cb_.onRedress) cb_.onRedress(a.ped);
+            } else {
+                a.undressed    = true;
+                a.strippedMask = 0xFFFFFFFFu;
+                if (cb_.onUndress) cb_.onUndress(a.ped, 0xFFFFFFFFu, true, a.femaleApp, a.maleApp);
+                if (!a.savedExprs.empty() && cb_.onReapplyExprs) {
+                    cb_.onReapplyExprs(a.ped, a.savedExprs);
+                }
+            }
+            a.hasAppliedPos = false;  // Re-verify Z on next transform (e.g. shoe height change)
+        }
+        publishSnapshot();
+        if (cb_.onNotify) {
+            cb_.onNotify(i18n::tr(anyUndressed ? i18n::Str::MsgThreadDressed : i18n::Str::MsgThreadUndressed));
+        }
+    }
+
+    bool setActorAppearance(int slotIdx, const FemaleAppearance& f, const MaleAppearance& m, bool applyLive = true) {
+        if (!active_ || slotIdx < 0 || slotIdx >= static_cast<int>(actors_.size())) return false;
+        ThreadActorState& a = actors_[static_cast<size_t>(slotIdx)];
+        a.femaleApp = f;
+        a.maleApp   = m;
+        a.femaleApp.clamp();
+        a.maleApp.clamp();
+        if (applyLive && cb_.onApplyAppearance && nat::doesEntityExist(a.ped)) {
+            cb_.onApplyAppearance(a.ped, a.isFemale, a.isPlayer, a.femaleApp, a.maleApp);
+        }
+        publishSnapshot();
+        return true;
+    }
+
+    bool getActorAppearance(int slotIdx, FemaleAppearance& f, MaleAppearance& m) const {
+        if (!active_ || slotIdx < 0 || slotIdx >= static_cast<int>(actors_.size())) return false;
+        const ThreadActorState& a = actors_[static_cast<size_t>(slotIdx)];
+        f = a.femaleApp;
+        m = a.maleApp;
+        return true;
+    }
+
+    bool getActorInfo(int slotIdx,
+                      Ped& outPed,
+                      bool& outIsPlayer,
+                      bool& outIsFemale,
+                      std::string& outName,
+                      FemaleAppearance& outFem,
+                      MaleAppearance& outMale) const {
+        if (!active_ || slotIdx < 0 || slotIdx >= static_cast<int>(actors_.size())) return false;
+        const ThreadActorState& a = actors_[static_cast<size_t>(slotIdx)];
+        outPed      = a.ped;
+        outIsPlayer = a.isPlayer;
+        outIsFemale = a.isFemale;
+        outName     = a.name;
+        outFem      = a.femaleApp;
+        outMale     = a.maleApp;
+        return true;
+    }
+
+    bool hasAnyActorUndressed() const {
+        for (const auto& a : actors_) {
+            if (a.undressed) return true;
+        }
+        return false;
+    }
+
+    // Replaces the actor at slotIdx with newPed while keeping the active scene node & origSlot.
+    // Release contract for the displaced old actor:
+    //   - Always releases skeleton/facial hooks (onReleaseAnim).
+    //   - If old.spawnedByOStim: deletes via onDeleteSpawnedPed (no redress, no unlock).
+    //   - If old.isPlayer: restores origBodySize & redresses (if redressOnEnd_), leaves ped
+    //     locked/frozen so caller (OStimGTA.cpp) can immediately hide/park the player cleanly.
+    //   - Otherwise (world NPC): immediately hides ped, restores origBodySize, redresses (if
+    //     redressOnEnd_), returns ped to savedPos/savedHeading, and leaves it invisible/frozen/no-collision
+    //     until OStimGTA.cpp restores hidden scene NPCs on stopActiveScene().
+    bool replaceActor(int slotIdx,
+                      Ped newPed,
+                      bool newSpawnedByOStim,
+                      const std::string& customName,
+                      const FemaleAppearance* femOpt,
+                      const MaleAppearance* maleOpt,
+                      const std::vector<SavedCharacterExpr>* exprsOpt,
+                      Ped& outOldPed,
+                      bool& outOldWasPlayer,
+                      bool& outOldSpawned,
+                      Vector3& outOldSavedPos,
+                      float& outOldSavedHeading) {
+        if (!active_ || slotIdx < 0 || slotIdx >= static_cast<int>(actors_.size())) return false;
+        if (!safety::isAdultLivingHumanPed(newPed)) return false;
+        for (const auto& a : actors_) {
+            if (a.ped == newPed) return false;
+        }
+
+        const ThreadActorState old = actors_[static_cast<size_t>(slotIdx)];
+        outOldPed          = old.ped;
+        outOldWasPlayer    = old.isPlayer;
+        outOldSpawned      = old.spawnedByOStim;
+        outOldSavedPos     = old.savedPos;
+        outOldSavedHeading = old.savedHeading;
+
+        releaseRemovedActor(old);
+
+        ThreadActorState st = initActorState(
+            newPed, old.origSlot, newSpawnedByOStim, customName, femOpt, maleOpt, exprsOpt,
+            slotIdx + 1, actors_.size());
+        lockPedForScene(newPed);
+
+        if ((old.undressed || undressAtStart_) && cb_.onUndress) {
+            st.undressed     = true;
+            st.strippedMask  = 0xFFFFFFFFu;
+            cb_.onUndress(newPed, 0xFFFFFFFFu, true, st.femaleApp, st.maleApp);
+            if (!st.savedExprs.empty() && cb_.onReapplyExprs) {
+                cb_.onReapplyExprs(newPed, st.savedExprs);
+            }
+            st.hasAppliedPos = false;
+        }
+
+        actors_[static_cast<size_t>(slotIdx)] = std::move(st);
+
+        for (ThreadActorState& a : actors_) {
+            a.hasSceneTransform = false;
+            a.sosOffset         = 0;
+        }
+        rebuildComboKey();
+        if (currentNode_) {
+            recomputeActorRolesFromNode();
+            startAnimationsForCurrentSpeed(true);
+            recomputeActorScales(true);
+            pushAllActorSosBend();
+            applyAllActorTransforms();
+            holdAllActorBodySizes();
+            publishHairFloors();
+            pushFacialUpdates();
+        }
+        publishSnapshot();
+        return true;
+    }
+
+    // Appends newPed to the active scene and transitions immediately to nextNode (N+1 actors).
+    bool addActor(Ped newPed,
+                  bool newSpawnedByOStim,
+                  const std::string& customName,
+                  const FemaleAppearance* femOpt,
+                  const MaleAppearance* maleOpt,
+                  const std::vector<SavedCharacterExpr>* exprsOpt,
+                  const SceneNode* nextNode) {
+        if (!active_ || !nextNode || !nextNode->hasAnimation) return false;
+        if (static_cast<int>(actors_.size()) >= kMaxActors) return false;
+        if (nextNode->actorCount() != static_cast<int>(actors_.size()) + 1) return false;
+        if (!safety::isAdultLivingHumanPed(newPed)) return false;
+        for (const auto& a : actors_) {
+            if (a.ped == newPed) return false;
+        }
+
+        const bool shouldUndress = hasAnyActorUndressed() || undressAtStart_;
+        const int newSlot = static_cast<int>(actors_.size());
+        ThreadActorState st = initActorState(
+            newPed, newSlot, newSpawnedByOStim, customName, femOpt, maleOpt, exprsOpt,
+            newSlot + 1, actors_.size() + 1);
+        lockPedForScene(newPed);
+
+        if (shouldUndress && cb_.onUndress) {
+            st.undressed     = true;
+            st.strippedMask  = 0xFFFFFFFFu;
+            cb_.onUndress(newPed, 0xFFFFFFFFu, true, st.femaleApp, st.maleApp);
+            if (!st.savedExprs.empty() && cb_.onReapplyExprs) {
+                cb_.onReapplyExprs(newPed, st.savedExprs);
+            }
+            st.hasAppliedPos = false;
+        }
+
+        actors_.push_back(std::move(st));
+        for (size_t i = 0; i < actors_.size(); ++i) {
+            actors_[i].origSlot = static_cast<int>(i);
+        }
+        resetRolePermutations();
+        nodeQueue_.clear();
+        rebuildComboKey();
+        enterNode(nextNode, true);
+        publishSnapshot();
+        return true;
+    }
+
+    // Removes the actor at slotIdx and transitions immediately to nextNode (N-1 actors).
+    // Uses the same release contract as replaceActor() for the removed actor.
+    bool removeActor(int slotIdx,
+                     const SceneNode* nextNode,
+                     Ped& outOldPed,
+                     bool& outOldWasPlayer,
+                     bool& outOldSpawned,
+                     Vector3& outOldSavedPos,
+                     float& outOldSavedHeading) {
+        if (!active_ || actors_.size() <= 1) return false;
+        if (slotIdx < 0 || slotIdx >= static_cast<int>(actors_.size())) return false;
+        if (!nextNode || !nextNode->hasAnimation) return false;
+        if (nextNode->actorCount() != static_cast<int>(actors_.size()) - 1) return false;
+
+        const ThreadActorState old = actors_[static_cast<size_t>(slotIdx)];
+        outOldPed          = old.ped;
+        outOldWasPlayer    = old.isPlayer;
+        outOldSpawned      = old.spawnedByOStim;
+        outOldSavedPos     = old.savedPos;
+        outOldSavedHeading = old.savedHeading;
+
+        releaseRemovedActor(old);
+
+        actors_.erase(actors_.begin() + static_cast<std::ptrdiff_t>(slotIdx));
+        for (size_t i = 0; i < actors_.size(); ++i) {
+            actors_[i].origSlot = static_cast<int>(i);
+        }
+        resetRolePermutations();
+        nodeQueue_.clear();
+        rebuildComboKey();
+        enterNode(nextNode, true);
+        publishSnapshot();
+        return true;
+    }
+
+    int applyAppearanceToGender(bool isFemale, const FemaleAppearance& f, const MaleAppearance& m, bool applyLive = true) {
+        if (!active_ || actors_.empty()) return 0;
+        FemaleAppearance fc = f;
+        MaleAppearance   mc = m;
+        fc.clamp();
+        mc.clamp();
+        int updated = 0;
+        for (ThreadActorState& a : actors_) {
+            if (a.isFemale != isFemale) continue;
+            if (isFemale) a.femaleApp = fc;
+            else          a.maleApp   = mc;
+            if (applyLive && cb_.onApplyAppearance && nat::doesEntityExist(a.ped)) {
+                cb_.onApplyAppearance(a.ped, a.isFemale, a.isPlayer, a.femaleApp, a.maleApp);
+            }
+            ++updated;
+        }
+        if (updated > 0) {
+            publishSnapshot();
+        }
+        return updated;
+    }
+
+    ThreadSnapshot getSnapshot() const {
+        std::lock_guard<std::mutex> lock(snapshotMtx_);
+        return snapshot_;
+    }
+
+private:
+    bool                          active_           = false;
+    GraphTable*                   graph_            = nullptr;
+    AlignmentDB*                  align_            = nullptr;
+    ThreadCallbacks               cb_{};
+
+    std::vector<ThreadActorState> actors_;
+    int                           rolePermIndex_    = 0;
+    int                           rolePermTotal_    = 1;
+    std::string                   comboKey_;
+    FurnitureSpot                 furniture_{};
+    Vector3                       anchorPos_{};
+    float                         anchorHeadingRad_ = 0.0f;
+
+    const SceneNode*              currentNode_      = nullptr;
+    std::deque<const SceneNode*>  nodeQueue_;
+    int                           speedIdx_         = 0;
+    float                         phaseSec_         = 0.0f;
+    float                         sceneDurationSec_ = 2.0f;
+    std::string                   activeSoundKind_  = "none";
+
+    bool                          autoMode_                    = false;
+    bool                          autoScaleActors_             = true;
+    bool                          resetPositionOnEnd_          = true;
+    bool                          autoUndress_                 = true;
+    bool                          undressAtStart_              = false;
+    bool                          partialUndressing_           = true;
+    bool                          redressOnEnd_                = true;
+    bool                          rememberAppearance_          = false;
+    FemaleAppearance              defaultFemale_{};
+    MaleAppearance                defaultMale_{};
+    float                         maleExcitementMult_          = 1.0f;
+    float                         femaleExcitementMult_        = 1.0f;
+    float                         excitementDecayRate_         = 0.35f;
+    float                         postOrgasmExcitement_        = 15.0f;
+    float                         climaxDurationSec_           = 5.0f;
+    bool                          useAutoClimaxAnims_          = true;
+    bool                          endOnPlayerOrgasm_           = false;
+    bool                          endOnAllOrgasm_              = false;
+    bool                          autoSpeedControl_            = true;
+    float                         autoModeAnimDurationSec_     = 20.0f;
+    float                         autoModeForeplayThreshold_   = 35.0f;
+    float                         autoModeForeplayDurationSec_ = 16.0f;
+    bool                          autoModePullout_             = true;
+    float                         autoModePulloutThreshold_    = 88.0f;
+    float                         moanIntervalScale_           = 1.0f;
+    bool                          enableStrokeFoley_           = true;
+    AutoModeStage                 autoStage_                   = AutoModeStage::None;
+    float                         autoStageTimer_   = 0.0f;
+    float                         autoNavTimer_     = 0.0f;
+
+    float                         strokeFoleyAccum_ = 0.0f;
+    float                         peakAnnCooldown_  = 0.0f;
+    float                         facialAccum_      = 0.0f;
+    float                         hairFloorAccum_   = 0.0f;
+    bool                          hairFloorDirty_   = true;
+
+    mutable std::mutex            snapshotMtx_;
+    ThreadSnapshot                snapshot_{};
+
+    static float normalizeDeg(float deg) {
+        deg = std::fmod(deg, 360.0f);
+        if (deg < 0.0f) deg += 360.0f;
+        return deg;
+    }
+
+    void rebuildComboKey() {
+        std::vector<bool> fems;
+        fems.reserve(actors_.size());
+        for (const auto& a : actors_) fems.push_back(a.isFemale);
+        comboKey_ = AlignmentDB::makeComboKey(fems);
+    }
+
+    void resetRolePermutations() {
+        rolePermIndex_ = 0;
+        rolePermTotal_ = 1;
+        for (int k = 2; k <= static_cast<int>(actors_.size()); ++k) {
+            if (rolePermTotal_ > (std::numeric_limits<int>::max() / k)) {
+                rolePermTotal_ = std::numeric_limits<int>::max();
+                break;
+            }
+            rolePermTotal_ *= k;
+        }
+    }
+
+    ThreadActorState initActorState(Ped ped,
+                                    int origSlot,
+                                    bool spawnedByOStim,
+                                    const std::string& customName,
+                                    const FemaleAppearance* femOpt,
+                                    const MaleAppearance* maleOpt,
+                                    const std::vector<SavedCharacterExpr>* exprsOpt,
+                                    int partnerNum = 0,
+                                    size_t totalActorCount = 2) const {
+        ThreadActorState st{};
+        st.ped            = ped;
+        st.origSlot       = origSlot;
+        st.isPlayer       = nat::isPedAPlayer(st.ped);
+        st.isFemale       = !nat::isPedMale(st.ped);
+        st.spawnedByOStim = spawnedByOStim;
+        if (exprsOpt) {
+            st.savedExprs = *exprsOpt;
+        }
+        st.savedPos     = nat::getEntityCoords(st.ped);
+        st.savedHeading = nat::getEntityHeading(st.ped);
+
+        float gZ = st.savedPos.z - 0.95f;
+        if (nat::getGroundZAndNormal({st.savedPos.x, st.savedPos.y, st.savedPos.z + 0.5f}, gZ)) {
+            const float dz = st.savedPos.z - gZ;
+            if (std::isfinite(dz) && dz >= 0.60f && dz <= 1.25f) {
+                st.originZOffset = dz;
+            }
+        }
+        st.coordsZShift      = st.originZOffset;
+        st.coordsZCalibrated = false;
+
+        const float curBodySize = cb_.onReadBodySize ? cb_.onReadBodySize(st.ped) : 0.0f;
+        if (curBodySize > 0.70f && curBodySize < 1.30f) {
+            st.origBodySize    = curBodySize;
+            st.targetBodySize  = curBodySize;
+            st.lastAppliedSize = curBodySize;
+            st.hasOrigBodySize = true;
+        } else {
+            st.origBodySize    = 1.0f;
+            st.targetBodySize  = 1.0f;
+            st.lastAppliedSize = 1.0f;
+            st.hasOrigBodySize = false;
+        }
+
+        if (!customName.empty()) {
+            st.name = customName;
+        } else if (st.isPlayer) {
+            st.name = st.isFemale ? "Lucia" : "Jason";
+        } else {
+            const std::string pLbl = i18n::tr(i18n::Str::Partner);
+            const int num = (partnerNum > 0) ? partnerNum : (origSlot + 1);
+            st.name = (totalActorCount <= 2) ? pLbl : (pLbl + " " + std::to_string(num));
+        }
+
+        st.moanCooldown = 2.0f + static_cast<float>(origSlot) * 0.7f;
+        st.femaleApp    = femOpt  ? *femOpt  : (rememberAppearance_ ? defaultFemale_ : FemaleAppearance{});
+        st.maleApp      = maleOpt ? *maleOpt : (rememberAppearance_ ? defaultMale_   : MaleAppearance{});
+        st.femaleApp.clamp();
+        st.maleApp.clamp();
+        return st;
+    }
+
+    void releaseRemovedActor(const ThreadActorState& old) {
+        if (!nat::doesEntityExist(old.ped)) return;
+        nat::setEntityVisible(old.ped, false);
+        if (cb_.onReleaseAnim) cb_.onReleaseAnim(old.ped);
+        if (old.spawnedByOStim) {
+            if (cb_.onDeleteSpawnedPed) cb_.onDeleteSpawnedPed(old.ped);
+            return;
+        }
+        if (old.hasOrigBodySize && old.origBodySize > 0.0f && cb_.onWriteBodySize) {
+            cb_.onWriteBodySize(old.ped, old.origBodySize);
+        }
+        if (redressOnEnd_ && cb_.onRedress) {
+            cb_.onRedress(old.ped);
+        }
+        if (!old.isPlayer) {
+            const Vector3 standCmd{old.savedPos.x, old.savedPos.y, old.savedPos.z - old.originZOffset};
+            nat::setEntityCoords(old.ped, standCmd, false, false, false, false, -1.0f);
+            nat::setEntityHeading(old.ped, old.savedHeading);
+            nat::freezeEntityPosition(old.ped, true);
+            nat::setEntityCollision(old.ped, false, false, false);
+            nat::setEntityVelocity(old.ped, {0.0f, 0.0f, 0.0f});
+            nat::setEntityVisible(old.ped, false);
+        }
+    }
+
+    std::vector<std::string> actorNamesList() const {
+        std::vector<std::string> names;
+        names.reserve(actors_.size());
+        for (const auto& a : actors_) names.push_back(a.name);
+        return names;
+    }
+
+    float currentPlaybackSpeed() const {
+        if (!currentNode_ || currentNode_->speeds.empty()) return 1.0f;
+        const int idx = std::clamp(speedIdx_, 0, static_cast<int>(currentNode_->speeds.size()) - 1);
+        return std::max(0.1f, currentNode_->speeds[static_cast<size_t>(idx)].playbackSpeed);
+    }
+
+    float currentDisplaySpeed() const {
+        if (!currentNode_ || currentNode_->speeds.empty()) return 1.0f;
+        const int idx = std::clamp(speedIdx_, 0, static_cast<int>(currentNode_->speeds.size()) - 1);
+        return std::max(0.1f, currentNode_->speeds[static_cast<size_t>(idx)].displaySpeed);
+    }
+
+    static void lockPedForScene(Ped ped) {
+        nat::clearPedTasksImmediately(ped, false, true);
+        nat::taskClearLookAt(ped);
+        nat::setPedCanUseAutoConversationLookat(ped, false);
+        nat::setBlockingOfNonTemporaryEvents(ped, true);
+        nat::setPedKeepTask(ped, true);
+        nat::setPedCanRagdoll(ped, false);
+        nat::setPedCanRagdollFromPlayerImpact(ped, false);
+        nat::setEntityCollision(ped, false, false, false);
+        nat::freezeEntityPosition(ped, true);
+        nat::setEntityInvincible(ped, true);
+        nat::setEntityVelocity(ped, {0.0f, 0.0f, 0.0f});
+        nat::taskStandStill(ped, -1);
+    }
+
+    static void unlockPedAfterScene(const ThreadActorState& a, bool resetPosition) {
+        // Restore ped to standing height at savedPos before re-enabling collision & gravity
+        // (origBodySize has already been restored, so use original pre-scene originZOffset)
+        if (resetPosition) {
+            const Vector3 standCmd{a.savedPos.x, a.savedPos.y, a.savedPos.z - a.originZOffset};
+            nat::setEntityCoords(a.ped, standCmd, false, false, false, false, -1.0f);
+            nat::setEntityHeading(a.ped, a.savedHeading);
+        }
+        nat::freezeEntityPosition(a.ped, false);
+        nat::setEntityCollision(a.ped, true, true, false);
+        nat::setEntityInvincible(a.ped, false);
+        nat::setPedCanRagdoll(a.ped, true);
+        nat::setPedCanRagdollFromPlayerImpact(a.ped, true);
+        nat::setBlockingOfNonTemporaryEvents(a.ped, false);
+        nat::setPedKeepTask(a.ped, false);
+        nat::setPedCanUseAutoConversationLookat(a.ped, true);
+        nat::clearPedTasks(a.ped, true, true);
+        nat::setEntityVelocity(a.ped, {0.0f, 0.0f, 0.0f});
+    }
+
+    int computeEffectiveSosBend(int slot) const {
+        if (slot < 0 || slot >= static_cast<int>(actors_.size())) return 0;
+        const int sceneSosBend = (currentNode_ && slot < static_cast<int>(currentNode_->actors.size()))
+                                     ? currentNode_->actors[static_cast<size_t>(slot)].sosBend
+                                     : 0;
+        const int alignOffset = (align_ && currentNode_)
+                                    ? align_->get(comboKey_, currentNode_->id, slot).sosBendOffset
+                                    : 0;
+        const int annOffset = actors_[static_cast<size_t>(slot)].sosOffset;
+        return std::clamp(sceneSosBend + alignOffset + annOffset, -10, 9);
+    }
+
+    void pushActorSosBend(int slot) {
+        if (!cb_.onSetSosBend || slot < 0 || slot >= static_cast<int>(actors_.size())) return;
+        cb_.onSetSosBend(actors_[static_cast<size_t>(slot)].ped, computeEffectiveSosBend(slot));
+    }
+
+    void pushAllActorSosBend() {
+        for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+            pushActorSosBend(i);
+        }
+    }
+
+    void holdAllActorBodySizes() {
+        if (!cb_.onWriteBodySize) return;
+        for (const ThreadActorState& a : actors_) {
+            if (a.hasOrigBodySize && std::fabs(a.targetBodySize - a.origBodySize) > 1e-4f) {
+                cb_.onWriteBodySize(a.ped, a.targetBodySize);
+            }
+        }
+    }
+
+    void recomputeActorScales(bool forceLog = false) {
+        if (!currentNode_ || actors_.empty()) return;
+
+        constexpr float kSkyHipH   = 0.981864f;
+        constexpr float kSkyMouthH = 1.6641f;
+        const size_t n = actors_.size();
+
+        std::vector<float> normH(n, 1.0f);
+        std::vector<float> sScene(n, 1.0f);
+        std::vector<float> sAlign(n, 1.0f);
+
+        for (size_t i = 0; i < n; ++i) {
+            const ThreadActorState& a = actors_[i];
+            float headH = 1.6487f, mouthH = 1.6340f, hipToSole = 0.96f;
+            if (cb_.onQueryActorBindMetrics &&
+                cb_.onQueryActorBindMetrics(a.ped, headH, mouthH, hipToSole)) {
+                const float rawNorm = 0.5f * (hipToSole / kSkyHipH + mouthH / kSkyMouthH);
+                if (std::isfinite(rawNorm)) {
+                    normH[i] = std::clamp(rawNorm, 0.75f, 1.25f);
+                }
+            }
+            if (i < currentNode_->actors.size()) {
+                const float sc = currentNode_->actors[i].scale;
+                if (std::isfinite(sc) && sc > 0.1f) {
+                    sScene[i] = std::clamp(sc, 0.85f, 1.15f);
+                }
+            }
+            if (align_) {
+                const float alS = align_->get(comboKey_, currentNode_->id, static_cast<int>(i)).scale;
+                if (std::isfinite(alS) && alS > 0.1f) {
+                    sAlign[i] = std::clamp(alS, 0.80f, 1.25f);
+                }
+            }
+        }
+
+        float sceneScale = 0.96f;
+        std::vector<float> targetSize(n, 1.0f);
+
+        if (autoScaleActors_ && n >= 2) {
+            size_t anchorIdx = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (actors_[i].isPlayer) {
+                    anchorIdx = i;
+                    break;
+                }
+            }
+            // Player-anchored sceneScale keeps player at exact origBodySize (zero writes, 100% Kerosene coexistence)
+            // even on elevated furniture (for Jason ~0.978, within 2% of 1.00).
+            sceneScale = std::clamp((actors_[anchorIdx].origBodySize * normH[anchorIdx]) / sScene[anchorIdx],
+                                    0.88f, 1.04f);
+            for (size_t i = 0; i < n; ++i) {
+                if (i == anchorIdx && std::fabs(sAlign[i] - 1.0f) < 1e-4f) {
+                    targetSize[i] = actors_[i].origBodySize;
+                } else {
+                    targetSize[i] = std::clamp((sceneScale * sScene[i] * sAlign[i]) / normH[i],
+                                               0.80f, 1.25f);
+                }
+            }
+        } else {
+            sceneScale = std::clamp((actors_[0].origBodySize * normH[0]) / sScene[0], 0.88f, 1.04f);
+            for (size_t i = 0; i < n; ++i) {
+                targetSize[i] = std::clamp(actors_[i].origBodySize * sAlign[i], 0.80f, 1.25f);
+            }
+        }
+
+        for (size_t i = 0; i < n; ++i) {
+            ThreadActorState& a = actors_[i];
+            const float target  = targetSize[i];
+            const bool sizeChanged = std::fabs(target - a.lastAppliedSize) > 1e-3f;
+            a.targetBodySize  = target;
+            a.sceneActorScale = sScene[i];
+
+            if (cb_.onSetScaleParams) {
+                cb_.onSetScaleParams(a.ped, target, sScene[i], sceneScale, sAlign[i]);
+            }
+            const bool wantWrite = a.hasOrigBodySize &&
+                                   (std::fabs(target - a.origBodySize) > 1e-4f ||
+                                    std::fabs(target - a.lastAppliedSize) > 1e-4f);
+            if (wantWrite && cb_.onWriteBodySize) {
+                cb_.onWriteBodySize(a.ped, target);
+            }
+            if (sizeChanged) {
+                a.hasAppliedPos     = false;
+                a.coordsZCalibrated = false;
+                a.lastAppliedSize   = target;
+            } else if (wantWrite) {
+                a.lastAppliedSize = target;
+            }
+
+            if (forceLog || sizeChanged) {
+                char logBuf[256];
+                std::snprintf(logBuf, sizeof(logBuf),
+                              "[OStimGTA] Scale[%zu]: orig=%.3f target=%.3f normH=%.3f sScene=%.3f sAlign=%.3f sceneSc=%.3f%s",
+                              i, a.origBodySize, target, normH[i], sScene[i], sAlign[i], sceneScale,
+                              a.hasOrigBodySize ? "" : " (noSize)");
+                logLine(logBuf);
+            }
+        }
+    }
+
+    void applyActorTransform(int slot) {
+        if (!currentNode_ || !align_ || slot < 0 || slot >= static_cast<int>(actors_.size())) return;
+        ThreadActorState& a = actors_[static_cast<size_t>(slot)];
+        const ActorAlign al = align_->get(comboKey_, currentNode_->id, slot);
+
+        // Anchor basis in GTA world coordinates: forward = (-sin(h), cos(h)), right = (cos(h), sin(h))
+        // Negate scene offset X/Y because GTA VI crSkeleton has qBasis = R_z(180 deg) (Right=-X_ent, Fwd=-Y_ent).
+        const float aSin = std::sin(anchorHeadingRad_);
+        const float aCos = std::cos(anchorHeadingRad_);
+        const float offEntX = -currentNode_->offset.x;
+        const float offEntY = -currentNode_->offset.y;
+        const Vector3 sceneOrigin{
+            anchorPos_.x + aCos * offEntX - aSin * offEntY,
+            anchorPos_.y + aSin * offEntX + aCos * offEntY,
+            anchorPos_.z + currentNode_->offset.z
+        };
+
+        // Skyrim offset.rot is clockwise while GTA VI heading is counter-clockwise
+        const float sceneRad = anchorHeadingRad_ - currentNode_->offset.rot * kDegToRad;
+        const float sSin     = std::sin(sceneRad);
+        const float sCos     = std::cos(sceneRad);
+
+        // Optional per-actor SceneActorDef::offset
+        float actorOffX = 0.0f, actorOffY = 0.0f, actorOffZ = 0.0f, actorOffRot = 0.0f;
+        if (slot < static_cast<int>(currentNode_->actors.size())) {
+            const SceneOffset& ao = currentNode_->actors[static_cast<size_t>(slot)].offset;
+            actorOffX   = ao.x;
+            actorOffY   = ao.y;
+            actorOffZ   = ao.z;
+            actorOffRot = ao.rot;
+        }
+
+        // Unified 1:1 world placement: targetChar is already scaled & hip-pivot compensated;
+        // subtract all 3 components of SKEL_ROOT bind translation so CPed aligns 1:1 with posed pelvis.
+        float targetChar[3] = {0.0f, 0.0f, a.originZOffset};
+        float rootBindT[3]  = {0.0f, 0.0f, 0.056f};
+        const bool hasRoot = cb_.onQueryActorRoot && cb_.onQueryActorRoot(a.ped, targetChar, rootBindT);
+
+        const float localRight = (hasRoot ? targetChar[0] : 0.0f) + actorOffX + al.x;
+        const float localFwd   = (hasRoot ? targetChar[1] : 0.0f) + actorOffY + al.y;
+        const float entX       = -localRight - rootBindT[0];
+        const float entY       = -localFwd   - rootBindT[1];
+        const float targetX    = sceneOrigin.x + sCos * entX - sSin * entY;
+        const float targetY    = sceneOrigin.y + sSin * entX + sCos * entY;
+
+        const float desiredCenterZ = hasRoot
+            ? (sceneOrigin.z + targetChar[2] + actorOffZ + al.z - rootBindT[2])
+            : (sceneOrigin.z + a.originZOffset + actorOffZ + al.z);
+        const float cmdZ = desiredCenterZ - a.coordsZShift;
+
+        // SET_ENTITY_HEADING takes RADIANS on GTA VI 1.0.2.1.
+        const float sceneOffX        = actorOffX + al.x;
+        const float sceneOffY        = actorOffY + al.y;
+        const float sceneOffZ        = actorOffZ + al.z;
+        const float sceneYawRad      = -actorOffRot * kDegToRad + al.rotDeg * kDegToRad;
+        const float targetHeadingRad = sceneRad + sceneYawRad;
+
+        if (cb_.onSetActorSceneTransform &&
+            (!a.hasSceneTransform ||
+             std::fabs(sceneOffX   - a.lastSceneOffX)   > 1e-4f ||
+             std::fabs(sceneOffY   - a.lastSceneOffY)   > 1e-4f ||
+             std::fabs(sceneOffZ   - a.lastSceneOffZ)   > 1e-4f ||
+             std::fabs(sceneYawRad - a.lastSceneYawRad) > 1e-4f)) {
+            cb_.onSetActorSceneTransform(a.ped, sceneOffX, sceneOffY, sceneOffZ, sceneYawRad);
+            a.lastSceneOffX     = sceneOffX;
+            a.lastSceneOffY     = sceneOffY;
+            a.lastSceneOffZ     = sceneOffZ;
+            a.lastSceneYawRad   = sceneYawRad;
+            a.hasSceneTransform = true;
+        }
+
+        nat::freezeEntityPosition(a.ped, true);
+        nat::setEntityCollision(a.ped, false, false, false);
+        nat::setEntityVelocity(a.ped, {0.0f, 0.0f, 0.0f});
+
+        // Only issue SET_ENTITY_COORDS / SET_ENTITY_HEADING when delta > 2mm / 0.002 rad
+        // OR when live entity coords/heading drifted (e.g. player ped turning toward camera during scenes/FreeCam)!
+        const float dx = targetX - a.lastAppliedPos.x;
+        const float dy = targetY - a.lastAppliedPos.y;
+        const float dz = cmdZ    - a.lastAppliedPos.z;
+        const float dPosSq = dx * dx + dy * dy + dz * dz;
+        const float dHdg   = std::fabs(targetHeadingRad - a.lastAppliedHdg);
+
+        const float liveHdg = nat::getEntityHeading(a.ped);
+        float hdgDiff = targetHeadingRad - liveHdg;
+        if (std::isfinite(hdgDiff)) {
+            hdgDiff = std::fmod(hdgDiff + kPi, 2.0f * kPi);
+            if (hdgDiff < 0.0f) hdgDiff += 2.0f * kPi;
+            hdgDiff -= kPi;
+        } else {
+            hdgDiff = 0.0f;
+        }
+        const float liveHdgErr = std::fabs(hdgDiff);
+
+        float livePosErrSq = 0.0f;
+        if (a.coordsZCalibrated && a.hasAppliedPos) {
+            const Vector3 livePos = nat::getEntityCoords(a.ped);
+            const float ldx = targetX        - livePos.x;
+            const float ldy = targetY        - livePos.y;
+            const float ldz = desiredCenterZ - livePos.z;
+            if (std::isfinite(ldx + ldy + ldz)) {
+                livePosErrSq = ldx * ldx + ldy * ldy + ldz * ldz;
+            }
+        }
+
+        const bool needCoords  = !a.coordsZCalibrated || !a.hasAppliedPos ||
+                                 dPosSq > (0.002f * 0.002f) ||
+                                 livePosErrSq > (0.008f * 0.008f);
+        const bool needHeading = !a.hasAppliedPos || liveHdgErr > 0.004f ||
+                                 dHdg > 0.002f || dPosSq > (0.002f * 0.002f);
+
+        if (needCoords) {
+            if (!a.hasAppliedPos || (dx * dx + dy * dy) > (0.02f * 0.02f)) {
+                hairFloorDirty_ = true;
+            }
+            nat::setEntityCoords(a.ped, {targetX, targetY, cmdZ}, false, false, false, false, -1.0f);
+            a.lastAppliedPos = {targetX, targetY, cmdZ};
+            a.hasAppliedPos  = true;
+            if (!a.coordsZCalibrated) {
+                const Vector3 actual = nat::getEntityCoords(a.ped);
+                const float err = actual.z - desiredCenterZ;
+                if (std::isfinite(err) && std::fabs(err) < 2.5f) {
+                    a.coordsZShift += err;
+                    a.coordsZCalibrated = true;
+                    if (std::fabs(err) > 0.003f) {
+                        const float fixedZ = desiredCenterZ - a.coordsZShift;
+                        nat::setEntityCoords(a.ped, {targetX, targetY, fixedZ},
+                                             false, false, false, false, -1.0f);
+                        a.lastAppliedPos.z = fixedZ;
+                    }
+                    const Vector3 finalPos = nat::getEntityCoords(a.ped);
+                    char logBuf[256];
+                    std::snprintf(logBuf, sizeof(logBuf),
+                                  "[OStimGTA] Actor[%d] Z-cal: surfZ=%.3f rootZ=%.3f shift=%.3f desired=%.3f final=%.3f hdg=%.3f",
+                                  slot, sceneOrigin.z, hasRoot ? targetChar[2] : -1.0f, a.coordsZShift,
+                                  desiredCenterZ, finalPos.z, targetHeadingRad);
+                    logLine(logBuf);
+                }
+            } else {
+                // Re-verify Z after SET_ENTITY_COORDS (catches capsule/heel shift after undressing shoes or scale change)
+                const Vector3 actual = nat::getEntityCoords(a.ped);
+                const float err = actual.z - desiredCenterZ;
+                if (std::isfinite(err) && std::fabs(err) > 0.003f && std::fabs(err) < 1.5f) {
+                    a.coordsZShift += err;
+                    const float fixedZ = desiredCenterZ - a.coordsZShift;
+                    nat::setEntityCoords(a.ped, {targetX, targetY, fixedZ},
+                                         false, false, false, false, -1.0f);
+                    a.lastAppliedPos.z = fixedZ;
+                }
+            }
+        }
+        if (needHeading) {
+            nat::setEntityHeading(a.ped, targetHeadingRad);
+            nat::setPedDesiredHeading(a.ped, targetHeadingRad);
+            nat::forceAllHeadingValuesToAlign(a.ped);
+            a.lastAppliedHdg = targetHeadingRad;
+        }
+    }
+
+    Vector3 computeSceneOrigin() const {
+        if (!currentNode_) return anchorPos_;
+        const float aSin    = std::sin(anchorHeadingRad_);
+        const float aCos    = std::cos(anchorHeadingRad_);
+        const float offEntX = -currentNode_->offset.x;
+        const float offEntY = -currentNode_->offset.y;
+        return {
+            anchorPos_.x + aCos * offEntX - aSin * offEntY,
+            anchorPos_.y + aSin * offEntX + aCos * offEntY,
+            anchorPos_.z + currentNode_->offset.z
+        };
+    }
+
+    void publishHairFloors() {
+        if (!cb_.onUpdateHairFloors) return;
+        if (!active_ || !currentNode_ || actors_.empty()) {
+            cb_.onUpdateHairFloors(nullptr, 0);
+            hairFloorAccum_ = 0.0f;
+            hairFloorDirty_ = false;
+            return;
+        }
+
+        const Vector3 sceneOrigin = computeSceneOrigin();
+        const std::string fType = strutil::canonicalFurniture(furniture_.type);
+        // Elevated furniture (bed/bench/chair/table) uses calibrated surfaceZ so hair rests
+        // on the furniture top instead of falling through to the ground below.
+        const bool isElevatedFurniture = furniture_.valid && !fType.empty() && fType != "wall";
+
+        ActorFloorDef out[8]{};
+        int outCount = 0;
+        for (size_t i = 0; i < actors_.size() && outCount < 8; ++i) {
+            const ThreadActorState& a = actors_[i];
+            if (!a.ped.valid()) continue;
+
+            const float ax = a.hasAppliedPos ? a.lastAppliedPos.x : sceneOrigin.x;
+            const float ay = a.hasAppliedPos ? a.lastAppliedPos.y : sceneOrigin.y;
+            float az = sceneOrigin.z;
+            float nx = 0.0f, ny = 0.0f, nz = 1.0f;
+
+            if (!isElevatedFurniture) {
+                float gz = sceneOrigin.z;
+                Vector3 gn{0.0f, 0.0f, 1.0f};
+                if (nat::getGroundZAndNormal({ax, ay, sceneOrigin.z + 1.5f}, gz, &gn) &&
+                    std::fabs(gz - sceneOrigin.z) <= 0.45f) {
+                    az = gz;
+                    const float len = std::sqrt(gn.x * gn.x + gn.y * gn.y + gn.z * gn.z);
+                    if (std::isfinite(len) && len > 0.5f) {
+                        float ux = gn.x / len;
+                        float uy = gn.y / len;
+                        float uz = gn.z / len;
+                        if (uz < 0.0f) { ux = -ux; uy = -uy; uz = -uz; }
+                        if (uz > 0.7f) {
+                            nx = ux; ny = uy; nz = uz;
+                        }
+                    }
+                }
+            }
+
+            ActorFloorDef& dst = out[outCount++];
+            dst.ped       = a.ped;
+            dst.point[0]  = ax;
+            dst.point[1]  = ay;
+            dst.point[2]  = az;
+            dst.normal[0] = nx;
+            dst.normal[1] = ny;
+            dst.normal[2] = nz;
+        }
+        cb_.onUpdateHairFloors(out, outCount);
+        hairFloorAccum_ = 0.0f;
+        hairFloorDirty_ = false;
+    }
+
+    void applyAllActorTransforms() {
+        for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+            applyActorTransform(i);
+        }
+    }
+
+    void recomputeActorRolesFromNode() {
+        activeSoundKind_ = "none";
+        for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+            ThreadActorState& a = actors_[static_cast<size_t>(i)];
+            a.baseExcInc    = 0.0f;
+            a.maxExcitement = 100.0f;
+            a.roleMoan      = false;
+            a.roleTalk      = false;
+            a.roleMuffled   = false;
+            a.roleExpr.clear();
+            a.actionExpr.clear();
+
+            if (currentNode_ && i < static_cast<int>(currentNode_->actors.size())) {
+                const SceneActorDef& ad = currentNode_->actors[static_cast<size_t>(i)];
+                a.roleMoan    = ad.moan;
+                a.roleTalk    = ad.talk;
+                a.roleMuffled = ad.muffled;
+                a.roleExpr    = ad.expressionOverride;
+                a.lookPitch   = std::clamp((ad.lookUp - ad.lookDown) / 90.0f, -1.0f, 1.0f);
+                a.lookYaw     = std::clamp((ad.lookLeft - ad.lookRight) / 90.0f, -1.0f, 1.0f);
+            }
+        }
+
+        if (!currentNode_ || !graph_) return;
+
+        std::vector<uint32_t> pendingStripMask(actors_.size(), 0u);
+        std::vector<bool>     pendingFullStrip(actors_.size(), false);
+        std::vector<bool>     hasActionMax(actors_.size(), false);
+
+        auto applyRole = [&](int slot, const ActionRoleDef& role) {
+            if (slot < 0 || slot >= static_cast<int>(actors_.size())) return;
+            ThreadActorState& a = actors_[static_cast<size_t>(slot)];
+            a.baseExcInc += std::max(0.0f, role.stimulation);
+            if (!hasActionMax[static_cast<size_t>(slot)]) {
+                a.maxExcitement = role.maxStimulation;
+                hasActionMax[static_cast<size_t>(slot)] = true;
+            } else {
+                a.maxExcitement = std::max(a.maxExcitement, role.maxStimulation);
+            }
+            if (role.moan)    a.roleMoan    = true;
+            if (role.talk)    a.roleTalk    = true;
+            if (role.muffled) a.roleMuffled = true;
+            if (a.roleExpr.empty() && !role.expressionOverride.empty()) {
+                a.roleExpr = role.expressionOverride;
+            }
+            pendingStripMask[static_cast<size_t>(slot)] |= role.strippingMask;
+            if (role.fullStrip) pendingFullStrip[static_cast<size_t>(slot)] = true;
+        };
+
+        for (const SceneActionRef& ref : currentNode_->actions) {
+            const ActionDef* ad = graph_->findAction(ref.type);
+            if (!ad) continue;
+            applyRole(ref.actor, ad->actor);
+            if (ref.target != ref.actor) applyRole(ref.target, ad->target);
+            if (ref.performer >= 0 && ref.performer != ref.actor && ref.performer != ref.target) {
+                applyRole(ref.performer, ad->performer);
+            }
+            if (activeSoundKind_ == "none" && ad->soundKind != "none") {
+                activeSoundKind_ = ad->soundKind;
+            }
+        }
+
+        // Resolve per-actor action-derived expression (target role takes precedence over actor role)
+        auto setActionExprIfEmpty = [&](int slot, const char* exprName) {
+            if (slot < 0 || slot >= static_cast<int>(actors_.size())) return;
+            ThreadActorState& a = actors_[static_cast<size_t>(slot)];
+            if (a.actionExpr.empty()) a.actionExpr = exprName;
+        };
+        auto canonicalActionId = [&](const SceneActionRef& ref) -> std::string {
+            if (const ActionDef* ad = graph_->findAction(ref.type)) return ad->id;
+            return ref.type;
+        };
+        // Pass 1: target roles
+        for (const SceneActionRef& ref : currentNode_->actions) {
+            const std::string aid = canonicalActionId(ref);
+            if (aid.rfind("kissing", 0) == 0 && aid != "frenchkissing") {
+                setActionExprIfEmpty(ref.target, "kissing");
+            } else if (aid == "vaginalsex" || aid == "analsex" ||
+                       aid == "vaginalfisting" || aid == "analfisting") {
+                setActionExprIfEmpty(ref.target, "penetrated");
+            } else if (aid == "blowjob" || aid == "cunnilingus" || aid == "handjob" ||
+                       aid == "boobjob" || aid == "footjob" || aid == "thighjob" ||
+                       aid == "vaginalfingering" || aid == "analfingering" ||
+                       aid == "femalemasturbation" || aid == "malemasturbation" ||
+                       aid == "rimjob" || aid == "suckingnipple" ||
+                       aid == "vulvallicking" || aid == "penilelicking") {
+                setActionExprIfEmpty(ref.target, "stimulated");
+            } else if (aid == "ticklingfeet") {
+                setActionExprIfEmpty(ref.target, "tickled");
+            }
+        }
+        // Pass 2: actor roles
+        for (const SceneActionRef& ref : currentNode_->actions) {
+            const std::string aid = canonicalActionId(ref);
+            if (aid.rfind("kissing", 0) == 0 && aid != "frenchkissing") {
+                setActionExprIfEmpty(ref.actor, "kissing");
+            } else if (aid == "teasing") {
+                setActionExprIfEmpty(ref.actor, "teasing");
+            } else if (aid == "sleeping") {
+                setActionExprIfEmpty(ref.actor, "sleeping");
+            }
+        }
+
+        // Apply automatic undressing required by scene actions (unless actor has noStrip)
+        if (autoUndress_) {
+            for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+                const bool noStrip = (i < static_cast<int>(currentNode_->actors.size())) &&
+                                     currentNode_->actors[static_cast<size_t>(i)].noStrip;
+                if (noStrip) continue;
+                ThreadActorState& a = actors_[static_cast<size_t>(i)];
+                const uint32_t reqMask  = pendingStripMask[static_cast<size_t>(i)];
+                const bool     wantFull = pendingFullStrip[static_cast<size_t>(i)] ||
+                                          (!partialUndressing_ && reqMask != 0u);
+                const uint32_t effMask  = wantFull ? 0xFFFFFFFFu : reqMask;
+                const uint32_t newMask  = effMask & (~a.strippedMask);
+                if ((wantFull && !a.undressed) || newMask != 0u) {
+                    a.strippedMask |= effMask;
+                    if (wantFull) a.undressed = true;
+                    if (cb_.onUndress) cb_.onUndress(a.ped, effMask, wantFull, a.femaleApp, a.maleApp);
+                    if (!a.savedExprs.empty() && cb_.onReapplyExprs) {
+                        cb_.onReapplyExprs(a.ped, a.savedExprs);
+                    }
+                    a.hasAppliedPos = false;  // Re-verify Z after clothing/shoe change
+                }
+            }
+        }
+    }
+
+    void startAnimationsForCurrentSpeed(bool crossfade) {
+        if (!currentNode_ || !graph_) return;
+
+        const float playSpeed = currentPlaybackSpeed();
+        const bool  loopNode  = !currentNode_->isTransition;
+        float       maxDur    = currentNode_->lengthSec;
+
+        for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+            ThreadActorState& a = actors_[static_cast<size_t>(i)];
+            const std::string stem = graph_->animFileFor(*currentNode_, speedIdx_, i);
+            a.animStem     = stem;
+            a.animPhaseSec = 0.0f;
+            a.clipDuration = currentNode_->lengthSec;
+            a.clipLooping  = loopNode;
+
+            if (const AnimClipMeta* meta = graph_->findAnimMeta(stem)) {
+                if (meta->duration > 0.05f) {
+                    a.clipDuration = meta->duration;
+                    if (currentNode_->isTransition) maxDur = std::max(maxDur, meta->duration);
+                }
+                a.clipLooping = loopNode && meta->looping;
+            }
+
+            if (cb_.onPlayAnim && !stem.empty()) {
+                cb_.onPlayAnim(i, a.ped, stem, 0.0f, playSpeed, a.clipLooping, crossfade);
+            }
+        }
+        sceneDurationSec_ = std::max(0.15f, maxDur);
+    }
+
+    void enterNode(const SceneNode* node, bool crossfade) {
+        if (!node) return;
+        currentNode_      = node;
+        speedIdx_         = node->defaultSpeed;
+        phaseSec_         = 0.0f;
+        strokeFoleyAccum_ = 0.0f;
+        for (ThreadActorState& a : actors_) {
+            a.sosOffset         = 0;
+            a.hasSceneTransform = false;
+        }
+        {
+            char logBuf[256];
+            std::snprintf(logBuf, sizeof(logBuf), "[OStimGTA] Scene -> id='%s' actors=%d",
+                          node->id.c_str(), static_cast<int>(actors_.size()));
+            logLine(logBuf);
+        }
+        recomputeActorRolesFromNode();
+        startAnimationsForCurrentSpeed(crossfade);
+        recomputeActorScales(true);
+        pushAllActorSosBend();
+        applyAllActorTransforms();
+        holdAllActorBodySizes();
+        publishHairFloors();
+        pushFacialUpdates();
+    }
+
+    void advanceTransitionQueue() {
+        if (!nodeQueue_.empty()) {
+            const SceneNode* next = nodeQueue_.front();
+            nodeQueue_.pop_front();
+            enterNode(next, true);
+            return;
+        }
+        if (currentNode_ && currentNode_->isTransition && !currentNode_->destination.empty() && graph_) {
+            if (const SceneNode* dst = graph_->findNode(currentNode_->destination)) {
+                if (dst->hasAnimation && dst->actorCount() == actorCount()) {
+                    enterNode(dst, true);
+                    return;
+                }
+            }
+        }
+        phaseSec_ = 0.0f;
+    }
+
+    void processClipAnnotations(int actorSlot, const std::string& animStem, float prevT, float currT) {
+        if (!graph_ || animStem.empty()) return;
+        const AnimClipMeta* meta = graph_->findAnimMeta(animStem);
+        if (!meta || meta->annotations.empty()) return;
+
+        for (const AnimAnnotationMeta& ann : meta->annotations) {
+            if (ann.time > prevT && ann.time <= currT) {
+                dispatchAnnotation(actorSlot, ann.text);
+            }
+        }
+    }
+
+    void dispatchAnnotation(int actorSlot, const std::string& rawText) {
+        if (actorSlot < 0 || actorSlot >= static_cast<int>(actors_.size())) return;
+        ThreadActorState& a = actors_[static_cast<size_t>(actorSlot)];
+        const std::string text = strutil::trim(rawText);
+        if (text.empty()) return;
+
+        if (text == "OStimClimax") {
+            triggerClimax(actorSlot);
+            return;
+        }
+        if (text == "OStimPeak") {
+            peakAnnCooldown_ = 0.8f;
+            if (enableStrokeFoley_ && cb_.onPlaySound && activeSoundKind_ != "none") {
+                cb_.onPlaySound(activeSoundKind_, nat::getEntityCoords(a.ped), a.isFemale);
+            }
+            return;
+        }
+        if (text == "OStimUndress") {
+            if (autoUndress_) {
+                a.undressed    = true;
+                a.strippedMask = 0xFFFFFFFFu;
+                if (cb_.onUndress) cb_.onUndress(a.ped, 0xFFFFFFFFu, true, a.femaleApp, a.maleApp);
+                if (!a.savedExprs.empty() && cb_.onReapplyExprs) {
+                    cb_.onReapplyExprs(a.ped, a.savedExprs);
+                }
+            }
+            return;
+        }
+        if (text.rfind("OStimUndressPartial.", 0) == 0) {
+            if (autoUndress_) {
+                const std::string arg = text.substr(20);
+                const uint32_t mask = static_cast<uint32_t>(std::strtoul(arg.c_str(), nullptr, 0));
+                if (!partialUndressing_) {
+                    a.undressed    = true;
+                    a.strippedMask = 0xFFFFFFFFu;
+                    if (cb_.onUndress) cb_.onUndress(a.ped, 0xFFFFFFFFu, true, a.femaleApp, a.maleApp);
+                } else {
+                    a.strippedMask |= mask;
+                    if (cb_.onUndress) cb_.onUndress(a.ped, mask, false, a.femaleApp, a.maleApp);
+                }
+                if (!a.savedExprs.empty() && cb_.onReapplyExprs) {
+                    cb_.onReapplyExprs(a.ped, a.savedExprs);
+                }
+            }
+            return;
+        }
+        if (text == "OStimRedress" || text.rfind("OStimRedressPartial.", 0) == 0) {
+            a.undressed    = false;
+            a.strippedMask = 0;
+            if (cb_.onRedress) cb_.onRedress(a.ped);
+            return;
+        }
+        if (text == "OStimResetLooking" || text == "OStimUnsetLooking") {
+            if (currentNode_ && actorSlot < static_cast<int>(currentNode_->actors.size())) {
+                const SceneActorDef& ad = currentNode_->actors[static_cast<size_t>(actorSlot)];
+                a.lookPitch = std::clamp((ad.lookUp - ad.lookDown) / 90.0f, -1.0f, 1.0f);
+                a.lookYaw   = std::clamp((ad.lookLeft - ad.lookRight) / 90.0f, -1.0f, 1.0f);
+            } else {
+                a.lookPitch = 0.0f;
+                a.lookYaw   = 0.0f;
+            }
+            return;
+        }
+        if (text.rfind("OStimSetLooking.", 0) == 0) {
+            const std::string args = text.substr(16);
+            const size_t comma = args.find(',');
+            if (comma != std::string::npos) {
+                const float upDeg   = std::strtof(args.substr(0, comma).c_str(), nullptr);
+                const float leftDeg = std::strtof(args.substr(comma + 1).c_str(), nullptr);
+                if (std::isfinite(upDeg))   a.lookPitch = std::clamp(upDeg / 90.0f, -1.0f, 1.0f);
+                if (std::isfinite(leftDeg)) a.lookYaw   = std::clamp(leftDeg / 90.0f, -1.0f, 1.0f);
+            }
+            return;
+        }
+        if (text == "OStimResetSoS") {
+            a.sosOffset = 0;
+            pushActorSosBend(actorSlot);
+            return;
+        }
+        if (text.rfind("OStimBendSoS", 0) == 0 && text.size() > 12 &&
+            (text[12] == ' ' || text[12] == '.' || text[12] == ':' || text[12] == '\t')) {
+            const std::string arg = strutil::trim(text.substr(13));
+            if (!arg.empty()) {
+                a.sosOffset = std::clamp(std::atoi(arg.c_str()), -19, 19);
+                pushActorSosBend(actorSlot);
+            }
+            return;
+        }
+        if (text.rfind("OStimEvent.", 0) == 0) {
+            std::string evName = text.substr(11);
+            const size_t comma = evName.find(',');
+            if (comma != std::string::npos) evName.resize(comma);
+            evName = strutil::toLower(strutil::trim(evName));
+            if (cb_.onPlaySound && !evName.empty()) {
+                std::string cat = evName;
+                if (evName.find("spank") != std::string::npos || evName.find("slap") != std::string::npos) {
+                    cat = "spank";
+                }
+                cb_.onPlaySound(cat, nat::getEntityCoords(a.ped), a.isFemale);
+            }
+            return;
+        }
+    }
+
+    void updateStrokeFoley(float dtSec, float /*prevPhase*/) {
+        if (!enableStrokeFoley_ || !cb_.onPlaySound || activeSoundKind_ == "none" || peakAnnCooldown_ > 0.0f) return;
+        const float strokesPerSec = std::clamp(currentDisplaySpeed() * 0.95f, 0.45f, 4.0f);
+        const float interval      = 1.0f / strokesPerSec;
+        strokeFoleyAccum_ += dtSec;
+        if (strokeFoleyAccum_ >= interval) {
+            strokeFoleyAccum_ -= interval;
+            const Vector3 pos = !actors_.empty() ? nat::getEntityCoords(actors_[0].ped) : anchorPos_;
+            const bool isFem  = !actors_.empty() ? actors_[0].isFemale : true;
+            cb_.onPlaySound(activeSoundKind_, pos, isFem);
+        }
+    }
+
+    void updateExcitementAndVocals(float dtSec) {
+        const float dispSpeed  = currentDisplaySpeed();
+        const float speedBoost = 0.55f + 0.45f * dispSpeed;
+
+        for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+            ThreadActorState& a = actors_[static_cast<size_t>(i)];
+
+            if (a.isClimaxing) {
+                a.climaxTimer -= dtSec;
+                if (a.climaxTimer <= 0.0f) {
+                    a.isClimaxing = false;
+                    a.climaxTimer = 0.0f;
+                    a.excitement  = postOrgasmExcitement_;
+                    if (endOnPlayerOrgasm_ && a.isPlayer) {
+                        stop(redressOnEnd_);
+                        return;
+                    }
+                    if (endOnAllOrgasm_) {
+                        bool allClimaxed = !actors_.empty();
+                        for (const auto& act : actors_) {
+                            if (act.climaxCount <= 0 || act.isClimaxing) {
+                                allClimaxed = false;
+                                break;
+                            }
+                        }
+                        if (allClimaxed) {
+                            stop(redressOnEnd_);
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (a.baseExcInc > 0.0f) {
+                const float sexMult = a.isFemale ? femaleExcitementMult_ : maleExcitementMult_;
+                const float gain = a.baseExcInc * speedBoost * 1.6f * sexMult * dtSec;
+                if (a.excitement < a.maxExcitement) {
+                    a.excitement = std::min(a.maxExcitement, a.excitement + gain);
+                }
+                if (a.excitement >= 100.0f) {
+                    triggerClimax(i);
+                    continue;
+                }
+            } else if (a.excitement > 0.0f && excitementDecayRate_ > 0.0f) {
+                // Slow natural cooldown during idle scenes
+                a.excitement = std::max(0.0f, a.excitement - excitementDecayRate_ * dtSec);
+            }
+
+            // Periodic vocal moans when aroused or performing a moan action
+            if (a.roleMoan || a.excitement >= 18.0f) {
+                a.moanCooldown -= dtSec;
+                if (a.moanCooldown <= 0.0f) {
+                    const float arousalFactor = std::clamp(a.excitement / 100.0f, 0.0f, 1.0f);
+                    const float baseInterval  = std::max(1.1f, 5.2f - arousalFactor * 3.4f - dispSpeed * 0.35f);
+                    a.moanCooldown            = baseInterval * moanIntervalScale_ * rng::nextFloat(0.80f, 1.25f);
+
+                    if (cb_.onPlaySound) {
+                        const std::string cat = a.roleMuffled ? "moan_muffled" : "moan";
+                        cb_.onPlaySound(cat, nat::getEntityCoords(a.ped), a.isFemale);
+                    }
+                }
+            }
+        }
+    }
+
+    void pushFacialUpdates() {
+        if (!cb_.onFacialUpdate) return;
+        const float dispSpeed = currentDisplaySpeed();
+        for (const ThreadActorState& a : actors_) {
+            std::string expr = "neutral";
+            if (a.isClimaxing) {
+                expr = "climax";
+            } else if (!a.roleExpr.empty()) {
+                expr = a.roleExpr;
+            } else if (!a.actionExpr.empty()) {
+                expr = a.actionExpr;
+            } else if (a.roleMoan) {
+                expr = "moan";
+            } else if (a.excitement >= 80.0f) {
+                expr = "tier_intense";
+            } else if (a.excitement >= 55.0f) {
+                expr = "tier_moan";
+            } else if (a.excitement >= 25.0f) {
+                expr = "tier_pleasure";
+            } else if (a.excitement >= 10.0f) {
+                expr = "tier_happy";
+            }
+            cb_.onFacialUpdate(a.ped, expr, a.excitement, dispSpeed, a.lookPitch, a.lookYaw);
+        }
+    }
+
+    void updateAutoMode(float dtSec) {
+        if (!currentNode_ || !graph_ || currentNode_->isTransition) return;
+
+        autoStageTimer_ += dtSec;
+        autoNavTimer_   -= dtSec;
+
+        float maxExc = 0.0f;
+        float avgExc = 0.0f;
+        for (const auto& a : actors_) {
+            maxExc = std::max(maxExc, a.excitement);
+            avgExc += a.excitement;
+        }
+        if (!actors_.empty()) avgExc /= static_cast<float>(actors_.size());
+
+        // Adjust speed organically with excitement in Main stage
+        if (autoSpeedControl_ && autoStage_ == AutoModeStage::Main && currentNode_->speeds.size() > 1) {
+            const int nSpeeds = static_cast<int>(currentNode_->speeds.size());
+            const int desired = std::clamp(static_cast<int>(std::floor((maxExc / 95.0f) * nSpeeds)), 0, nSpeeds - 1);
+            if (desired > speedIdx_ && autoStageTimer_ > 5.0f) {
+                setSpeed(speedIdx_ + 1);
+            }
+        }
+
+        if (autoNavTimer_ > 0.0f) return;
+
+        if (autoStage_ == AutoModeStage::Foreplay) {
+            if (autoStageTimer_ >= autoModeForeplayDurationSec_ || avgExc >= autoModeForeplayThreshold_) {
+                // Prefer a sexual navigation from current node
+                std::vector<size_t> sexualNavs;
+                for (size_t i = 0; i < currentNode_->navigations.size(); ++i) {
+                    const SceneNode* dst = graph_->findNode(currentNode_->navigations[i].destination);
+                    if (dst && dst->hasAnimation && graph_->isNodeSexual(*dst)) {
+                        sexualNavs.push_back(i);
+                    }
+                }
+                if (!sexualNavs.empty()) {
+                    navigateOption(sexualNavs[rng::nextIndex(sexualNavs.size())]);
+                    autoStage_      = AutoModeStage::Main;
+                    autoStageTimer_ = 0.0f;
+                    autoNavTimer_   = autoModeAnimDurationSec_;
+                    return;
+                }
+                // Or pick any non-return forward navigation toward main action
+                std::vector<size_t> forwardNavs;
+                for (size_t i = 0; i < currentNode_->navigations.size(); ++i) {
+                    if (currentNode_->navigations[i].priority >= 0) {
+                        const SceneNode* dst = graph_->findNode(currentNode_->navigations[i].destination);
+                        if (dst && dst->hasAnimation) forwardNavs.push_back(i);
+                    }
+                }
+                if (!forwardNavs.empty()) {
+                    navigateOption(forwardNavs[rng::nextIndex(forwardNavs.size())]);
+                }
+                autoNavTimer_ = std::max(5.0f, autoModeAnimDurationSec_ * 0.6f);
+            } else {
+                autoNavTimer_ = std::max(4.0f, autoModeForeplayDurationSec_ * 0.5f);
+            }
+        } else if (autoStage_ == AutoModeStage::Main) {
+            if (autoModePullout_ && maxExc >= autoModePulloutThreshold_) {
+                autoStage_      = AutoModeStage::Pullout;
+                autoStageTimer_ = 0.0f;
+                autoNavTimer_   = 4.0f;
+                return;
+            }
+            // Occasionally switch between valid sexual positions
+            std::vector<size_t> choices;
+            for (size_t i = 0; i < currentNode_->navigations.size(); ++i) {
+                if (currentNode_->navigations[i].priority < 0) continue;
+                const SceneNode* dst = graph_->findNode(currentNode_->navigations[i].destination);
+                if (dst && dst->hasAnimation && graph_->isNodeSexual(*dst)) {
+                    choices.push_back(i);
+                }
+            }
+            if (!choices.empty()) {
+                navigateOption(choices[rng::nextIndex(choices.size())]);
+            }
+            autoNavTimer_ = autoModeAnimDurationSec_;
+        } else if (autoStage_ == AutoModeStage::Pullout) {
+            const float triggerAt = std::min(98.0f, std::max(autoModePulloutThreshold_ + 4.0f, 95.0f));
+            if (maxExc >= triggerAt) {
+                triggerPullout();
+                autoStage_      = AutoModeStage::Foreplay;
+                autoStageTimer_ = 0.0f;
+                autoNavTimer_   = autoModeForeplayDurationSec_;
+            } else {
+                autoNavTimer_ = 3.0f;
+            }
+        }
+    }
+
+    void publishSnapshot() {
+        ThreadSnapshot snap{};
+        snap.active         = active_;
+        snap.furnitureType  = furniture_.type;
+        snap.furnitureLabel = furniture_.label;
+        snap.comboKey       = comboKey_;
+        snap.speedIndex     = speedIdx_;
+        snap.speedCount     = speedCount();
+        snap.rolePermIndex  = rolePermIndex_;
+        snap.rolePermTotal  = rolePermTotal_;
+        snap.displaySpeed   = currentDisplaySpeed();
+        snap.playbackSpeed  = currentPlaybackSpeed();
+        snap.phaseSec       = phaseSec_;
+        snap.durationSec    = sceneDurationSec_;
+        snap.autoMode       = autoMode_;
+        snap.autoStage      = autoStage_;
+
+        const std::vector<std::string> names = actorNamesList();
+
+        if (currentNode_) {
+            const SceneNode* navSrc    = navigationSourceNode();
+            const SceneNode* titleNode = navSrc ? navSrc : currentNode_;
+            snap.sceneId      = titleNode->id;
+            snap.sceneName    = titleNode->displayName;
+            snap.isTransition = currentNode_->isTransition;
+
+            if (navSrc) {
+                const int curActors = actorCount();
+                const std::string spotFurn = strutil::canonicalFurniture(furniture_.type);
+                snap.navigations.reserve(navSrc->navigations.size());
+                for (const NavOption& nav : navSrc->navigations) {
+                    NavSnapshot ns{};
+                    ns.destination = nav.destination;
+                    ns.label       = strutil::formatActorPlaceholders(nav.description, names);
+                    ns.icon        = nav.icon;
+                    ns.priority    = nav.priority;
+                    if (graph_) {
+                        const SceneNode* dst = graph_->findNode(nav.destination);
+                        bool ok = (dst != nullptr && dst->hasAnimation && dst->actorCount() == curActors);
+                        if (ok) {
+                            // Filter out furniture-mismatched transitions (e.g., never show "sit on bed" hubs on ground,
+                            // while still allowing shared ground hubs when on furniture or returning from explicit furniture scenes).
+                            const bool matchSpot = strutil::furnitureMatches(dst->furnitureType, spotFurn);
+                            const bool matchCurr = !navSrc->furnitureType.empty() &&
+                                                   strutil::furnitureMatches(dst->furnitureType, navSrc->furnitureType);
+                            const bool sharedGroundHub = dst->furnitureType.empty() &&
+                                                         (!spotFurn.empty() || !navSrc->furnitureType.empty());
+                            ok = matchSpot || matchCurr || sharedGroundHub;
+                        }
+                        ns.hasAnimation = ok;
+                    }
+                    snap.navigations.push_back(std::move(ns));
+                }
+            }
+        }
+
+        snap.actors.reserve(actors_.size());
+        for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+            const ThreadActorState& a = actors_[static_cast<size_t>(i)];
+            ActorSnapshot as{};
+            as.name          = a.name;
+            as.isPlayer      = a.isPlayer;
+            as.isFemale      = a.isFemale;
+            as.excitement    = a.excitement;
+            as.maxExcitement = a.maxExcitement;
+            as.climaxCount   = a.climaxCount;
+            as.isClimaxing   = a.isClimaxing;
+            as.undressed     = a.undressed;
+            if (align_ && currentNode_) {
+                as.align = align_->get(comboKey_, currentNode_->id, i);
+            }
+            as.effectiveSosBend = computeEffectiveSosBend(i);
+            as.femaleApp        = a.femaleApp;
+            as.maleApp          = a.maleApp;
+            snap.actors.push_back(std::move(as));
+        }
+
+        std::lock_guard<std::mutex> lock(snapshotMtx_);
+        snapshot_ = std::move(snap);
+    }
+};
+
+}  // namespace ostim

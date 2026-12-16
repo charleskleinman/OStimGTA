@@ -1,0 +1,1181 @@
+// src/hook_stub.h — Process-persistent, reload-safe, chainable x64 detour & IAT filter stubs.
+//
+// Coexistence & Reload Guarantees:
+//   - Both stubs live on VirtualAlloc(PAGE_EXECUTE_READWRITE) pages that stay mapped for the
+//     lifetime of the game process and are rediscovered across ViceHook Insert reloads via
+//     process environment variables (__OSTIMGTA_POSE_STUB_V1, __OSTIMGTA_KB_STUB_V1).
+//   - Both register valid x64 RUNTIME_FUNCTION + UNWIND_INFO via RtlAddFunctionTable.
+//   - On DLL unload, activeHook is atomically nulled and we spin-wait until inFlight == 0;
+//     the persistent stub immediately falls through to the original/chained routine so
+//     unloading OStimGTA.asi NEVER crashes even if Kerosene.asi or BodyDetails.asi chained on top.
+//   - PoseHookStub detects existing FF 25 00 00 00 00 <addr> or E9 <rel32> detours at 0x04DA5740
+//     and chains cleanly to them instead of failing or clobbering them.
+#pragma once
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <tlhelp32.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+
+namespace ostim::hooks {
+
+// ============================================================================
+//  Pure-C SEH Memory Helpers (NO C++ destructors in __try functions!)
+// ============================================================================
+inline bool guardedPeek(uintptr_t addr, void* out, size_t n) {
+    if (addr < 0x10000 || !out || n == 0) return false;
+    __try {
+        std::memcpy(out, reinterpret_cast<const void*>(addr), n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool isReadable(uintptr_t addr, size_t n) {
+    if (addr < 0x10000 || n == 0 || addr + n < addr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        return false;
+    }
+    return addr + n <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+}
+
+// ============================================================================
+//  1. PoseHookStub — Chainable Persistent Detour on SkeletonPose (0x04DA5740)
+// ============================================================================
+namespace pose_hook {
+
+using PoseCallback = void (*)(uintptr_t skel, uintptr_t frame, uintptr_t map);
+
+static constexpr uint32_t kSkelPoseRva = 0x04DA5740u;
+static constexpr size_t   kPatchSize   = 19;
+static constexpr uint8_t  kOrigProlog[kPatchSize] = {
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+    0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xEC, 0x28, 0x01, 0x00, 0x00,
+};
+
+static constexpr uint64_t    kMagic  = 0x32534F504D54534FULL;  // "OSTMPOS2"
+static constexpr const char* kEnvVar = "__OSTIMGTA_POSE_STUB_V2";
+
+struct alignas(16) PoseStubPage {
+    uint64_t         magic;
+    uint64_t         target;
+    void* volatile   activeHook;
+    volatile LONG    inFlight;
+    uint32_t         installed;
+    uint8_t          saved[24];
+    uint64_t         tramp;
+    RUNTIME_FUNCTION rf;
+    uint8_t          unwind[16];
+    uint8_t          stub[0x68];
+    uint8_t          trampCode[0x40];
+};
+static_assert(offsetof(PoseStubPage, unwind) % 4 == 0, "UNWIND_INFO must be 4-byte aligned");
+static_assert(sizeof(PoseStubPage) <= 0x1000, "PoseStubPage must fit in one 4KB page");
+
+inline PoseStubPage* g_stub = nullptr;
+
+inline void emitBytes(uint8_t*& p, std::initializer_list<uint8_t> bytes) {
+    for (uint8_t b : bytes) *p++ = b;
+}
+
+inline void emitRel32(uint8_t*& p, const volatile void* dest) {
+    const int32_t rel = static_cast<int32_t>(
+        reinterpret_cast<intptr_t>(const_cast<void*>(dest)) - reinterpret_cast<intptr_t>(p + 4));
+    std::memcpy(p, &rel, 4);
+    p += 4;
+}
+
+inline void buildStubPage(PoseStubPage* h, uintptr_t target, uint64_t chainTarget) {
+    std::memset(h, 0, sizeof(*h));
+    h->magic  = kMagic;
+    h->target = target;
+    std::memcpy(h->saved, reinterpret_cast<const void*>(target), kPatchSize);
+
+    // Build trampoline: either chains to existing detour or runs original 19-byte prologue + jumps back.
+    uint8_t* t = h->trampCode;
+    if (chainTarget != 0) {
+        emitBytes(t, {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
+        std::memcpy(t, &chainTarget, 8);
+    } else {
+        std::memcpy(t, h->saved, kPatchSize);
+        t += kPatchSize;
+        emitBytes(t, {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
+        const uint64_t resumeAddr = target + kPatchSize;
+        std::memcpy(t, &resumeAddr, 8);
+    }
+    h->tramp = reinterpret_cast<uint64_t>(h->trampCode);
+
+    // Verified x64 post-hook wrapper (SkeletonPose takes 3 register args: RCX=crSkeleton*, RDX=crFrame*, R8=boneFrameMap*):
+    //   00: 53                    push rbx
+    //   01: 56                    push rsi
+    //   02: 57                    push rdi
+    //   03: 41 54                 push r12
+    //   05: 48 83 EC 28           sub  rsp, 0x28          ; 16-byte stack alignment + 32B shadow
+    //   09: 48 89 CB              mov  rbx, rcx           ; save crSkeleton*
+    //   0C: 48 89 D7              mov  rdi, rdx           ; save crFrame*
+    //   0F: 4D 89 C4              mov  r12, r8            ; save boneFrameMap*
+    //   12: FF 15 [tramp]         call qword ptr [tramp]  ; invoke original / chained SkeletonPose(rcx, rdx, r8)
+    //   18: 48 89 C6              mov  rsi, rax           ; preserve return value
+    //   1B: F0 FF 05 [inFlight]   lock inc dword ptr [inFlight]
+    //   22: 48 8B 05 [activeHook] mov  rax, qword ptr [activeHook]
+    //   29: 48 85 C0              test rax, rax
+    //   2C: 74 0B                 jz   +11
+    //   2E: 48 89 D9              mov  rcx, rbx           ; arg1 = crSkeleton*
+    //   31: 48 89 FA              mov  rdx, rdi           ; arg2 = crFrame*
+    //   34: 4D 89 E0              mov  r8, r12            ; arg3 = boneFrameMap*
+    //   37: FF D0                 call rax                ; invoke activeHook(skel, frame, map)
+    //   39: F0 FF 0D [inFlight]   lock dec dword ptr [inFlight]
+    //   40: 48 89 F0              mov  rax, rsi
+    //   43: 48 83 C4 28           add  rsp, 0x28
+    //   47: 41 5C                 pop  r12
+    //   49: 5F                    pop  rdi
+    //   4A: 5E                    pop  rsi
+    //   4B: 5B                    pop  rbx
+    //   4C: C3                    ret
+    uint8_t* p = h->stub;
+    emitBytes(p, {0x53, 0x56, 0x57, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x28,
+                  0x48, 0x89, 0xCB, 0x48, 0x89, 0xD7, 0x4D, 0x89, 0xC4});
+    emitBytes(p, {0xFF, 0x15}); emitRel32(p, &h->tramp);
+    emitBytes(p, {0x48, 0x89, 0xC6, 0xF0, 0xFF, 0x05}); emitRel32(p, &h->inFlight);
+    emitBytes(p, {0x48, 0x8B, 0x05}); emitRel32(p, &h->activeHook);
+    emitBytes(p, {0x48, 0x85, 0xC0, 0x74, 0x0B,
+                  0x48, 0x89, 0xD9, 0x48, 0x89, 0xFA, 0x4D, 0x89, 0xE0, 0xFF, 0xD0});
+    emitBytes(p, {0xF0, 0xFF, 0x0D}); emitRel32(p, &h->inFlight);
+    emitBytes(p, {0x48, 0x89, 0xF0, 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3});
+
+    // UNWIND_INFO: Version=1, Flags=0, PrologSize=9, Codes=5:
+    //   ALLOC_SMALL 0x28 @9, PUSH R12 @5, PUSH RDI @3, PUSH RSI @2, PUSH RBX @1
+    const uint8_t uw[16] = {
+        0x01, 0x09, 0x05, 0x00,
+        0x09, 0x42,
+        0x05, 0xC0,
+        0x03, 0x70,
+        0x02, 0x60,
+        0x01, 0x30,
+        0x00, 0x00,
+    };
+    std::memcpy(h->unwind, uw, sizeof(uw));
+
+    const uintptr_t base = reinterpret_cast<uintptr_t>(h);
+    h->rf.BeginAddress = static_cast<DWORD>(reinterpret_cast<uintptr_t>(h->stub) - base);
+    h->rf.EndAddress   = static_cast<DWORD>(reinterpret_cast<uintptr_t>(p) - base);
+    h->rf.UnwindData   = static_cast<DWORD>(reinterpret_cast<uintptr_t>(h->unwind) - base);
+}
+
+struct CodePatch {
+    uintptr_t      target   = 0;
+    const uint8_t* bytes    = nullptr;
+    size_t         len      = 0;
+    size_t         guardLen = 0;
+};
+
+// Suspends all other threads in the process ONCE to atomically check RIP safety
+// and apply up to N code patches (eliminates N-1 redundant SuspendThread stalls).
+// Returns: >=0 (number of threads seen) on success, -1 snapshot error, -2 RIP collision (retry), -3 VirtualProtect error.
+inline int patchCodeBatchSuspended(const CodePatch* patches, int patchCount, bool* outApplied = nullptr) {
+    if (!patches || patchCount <= 0) return 0;
+    if (outApplied) {
+        for (int p = 0; p < patchCount; ++p) outApplied[p] = false;
+    }
+
+    HANDLE threads[1024] = {};
+    char   held[1024]    = {};
+    int    count         = 0;
+    const DWORD pid = GetCurrentProcessId();
+    const DWORD me  = GetCurrentThreadId();
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.th32OwnerProcessID == pid && te.th32ThreadID != me && count < 1024) {
+                HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+                if (th) threads[count++] = th;
+            }
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+
+    int result = 0;
+    for (int i = 0; i < count; ++i) {
+        held[i] = (SuspendThread(threads[i]) != static_cast<DWORD>(-1)) ? 1 : 0;
+    }
+    for (int i = 0; i < count && result == 0; ++i) {
+        if (!held[i]) continue;
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        if (GetThreadContext(threads[i], &ctx)) {
+            for (int p = 0; p < patchCount; ++p) {
+                const uintptr_t t = patches[p].target;
+                if (t && ctx.Rip >= t && ctx.Rip < t + patches[p].guardLen) {
+                    result = -2;  // Retry: a thread's RIP is inside one of the patched prologues
+                    break;
+                }
+            }
+        }
+    }
+    if (result == 0) {
+        bool anyFailed = false;
+        const HANDLE proc = GetCurrentProcess();
+        for (int p = 0; p < patchCount; ++p) {
+            const CodePatch& cp = patches[p];
+            if (!cp.target || !cp.bytes || cp.len == 0) continue;
+            DWORD oldProt = 0;
+            if (VirtualProtect(reinterpret_cast<void*>(cp.target), cp.len, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                std::memcpy(reinterpret_cast<void*>(cp.target), cp.bytes, cp.len);
+                VirtualProtect(reinterpret_cast<void*>(cp.target), cp.len, oldProt, &oldProt);
+                FlushInstructionCache(proc, reinterpret_cast<void*>(cp.target), cp.len);
+                if (outApplied) outApplied[p] = true;
+            } else {
+                anyFailed = true;
+            }
+        }
+        result = anyFailed ? -3 : 1;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (held[i]) ResumeThread(threads[i]);
+        CloseHandle(threads[i]);
+    }
+    return (result == 1) ? count : result;
+}
+
+inline int patchCodeSuspended(uintptr_t target, const uint8_t* bytes, size_t n, size_t guardLen) {
+    const CodePatch cp{target, bytes, n, guardLen};
+    return patchCodeBatchSuspended(&cp, 1);
+}
+
+inline PoseStubPage* findExistingStub(uintptr_t target) {
+    char envBuf[48] = {};
+    const DWORD n = GetEnvironmentVariableA(kEnvVar, envBuf, static_cast<DWORD>(sizeof(envBuf)));
+    if (n == 0 || n >= sizeof(envBuf)) return nullptr;
+    const uintptr_t addr = static_cast<uintptr_t>(_strtoui64(envBuf, nullptr, 16));
+    PoseStubPage probe{};
+    if (addr < 0x10000 || !isReadable(addr, sizeof(PoseStubPage)) ||
+        !guardedPeek(addr, &probe, sizeof(probe))) {
+        return nullptr;
+    }
+    if (probe.magic != kMagic || probe.target != target) return nullptr;
+    return reinterpret_cast<PoseStubPage*>(addr);
+}
+
+// Prepares the persistent stub page & jump bytes without suspending threads.
+// Sets *outNeedsPatch=false if already installed from this or a previous reload.
+inline bool prepareInstall(uintptr_t gameBase, uint8_t outJmp[24], bool* outNeedsPatch, bool* outChained = nullptr) {
+    if (outNeedsPatch) *outNeedsPatch = false;
+    if (outChained) *outChained = false;
+    if (!gameBase) return false;
+    const uintptr_t target = gameBase + kSkelPoseRva;
+
+    if (!g_stub) g_stub = findExistingStub(target);
+    if (g_stub && g_stub->installed) {
+        return true;
+    }
+
+    uint8_t curBytes[24] = {};
+    if (!guardedPeek(target, curBytes, kPatchSize)) return false;
+
+    uint64_t chainTarget = 0;
+    const bool isOrig = (std::memcmp(curBytes, kOrigProlog, kPatchSize) == 0);
+    if (!isOrig) {
+        // Case A: 14-byte FF 25 00 00 00 00 <abs64> (Kerosene / BodyDetails)
+        if (curBytes[0] == 0xFF && curBytes[1] == 0x25 &&
+            curBytes[2] == 0x00 && curBytes[3] == 0x00 &&
+            curBytes[4] == 0x00 && curBytes[5] == 0x00) {
+            std::memcpy(&chainTarget, curBytes + 6, 8);
+            if (chainTarget < 0x10000ULL || !isReadable(static_cast<uintptr_t>(chainTarget), 8)) {
+                return false;
+            }
+        }
+        // Case B: 5-byte E9 <rel32> near jump detour
+        else if (curBytes[0] == 0xE9) {
+            int32_t rel = 0;
+            std::memcpy(&rel, curBytes + 1, 4);
+            const uintptr_t dest = static_cast<uintptr_t>(
+                static_cast<intptr_t>(target + 5) + static_cast<intptr_t>(rel));
+            if (dest < 0x10000 || !isReadable(dest, 8)) return false;
+            chainTarget = static_cast<uint64_t>(dest);
+        } else {
+            return false;  // Unknown prologue bytes — refuse to patch
+        }
+        if (outChained) *outChained = true;
+    }
+
+    if (!g_stub) {
+        auto* h = static_cast<PoseStubPage*>(
+            VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (!h) return false;
+        buildStubPage(h, target, chainTarget);
+        FlushInstructionCache(GetCurrentProcess(), h, 0x1000);
+        RtlAddFunctionTable(&h->rf, 1, reinterpret_cast<DWORD64>(h));
+        char envBuf[48] = {};
+        std::snprintf(envBuf, sizeof(envBuf), "%llX",
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h)));
+        SetEnvironmentVariableA(kEnvVar, envBuf);
+        g_stub = h;
+    }
+
+    std::memset(outJmp, 0x90, 24);
+    outJmp[0] = 0xFF;
+    outJmp[1] = 0x25;
+    outJmp[2] = outJmp[3] = outJmp[4] = outJmp[5] = 0x00;
+    const uint64_t stubAddr = reinterpret_cast<uint64_t>(g_stub->stub);
+    std::memcpy(outJmp + 6, &stubAddr, 8);
+    if (outNeedsPatch) *outNeedsPatch = true;
+    return true;
+}
+
+// Lazily installs (or reattaches across reload) the persistent detour on SkeletonPose (0x04DA5740).
+// Returns true if ready to accept callbacks.
+inline bool install(uintptr_t gameBase, bool* outChained = nullptr) {
+    uint8_t jmp[24] = {};
+    bool needsPatch = false;
+    if (!prepareInstall(gameBase, jmp, &needsPatch, outChained)) return false;
+    if (!needsPatch) return true;
+
+    const uintptr_t target = gameBase + kSkelPoseRva;
+    int res = -2;
+    for (int attempt = 0; attempt < 24 && res == -2; ++attempt) {
+        res = patchCodeSuspended(target, jmp, kPatchSize, kPatchSize);
+        if (res == -2) SwitchToThread();
+    }
+    if (res < 0) return false;
+    g_stub->installed = 1;
+    return true;
+}
+
+inline void setCallback(PoseCallback cb) {
+    if (g_stub && g_stub->installed) {
+        InterlockedExchangePointer(&g_stub->activeHook, reinterpret_cast<void*>(cb));
+    }
+}
+
+inline void detach(uintptr_t gameBase, bool waitForDrain) {
+    if (!g_stub && gameBase) {
+        g_stub = findExistingStub(gameBase + kSkelPoseRva);
+    }
+    if (!g_stub) return;
+    InterlockedExchangePointer(&g_stub->activeHook, nullptr);
+    if (!waitForDrain) return;
+    const ULONGLONG t0 = GetTickCount64();
+    uint32_t spins = 0;
+    while (InterlockedCompareExchange(&g_stub->inFlight, 0, 0) > 0 &&
+           (GetTickCount64() - t0) < 1000ULL) {
+        if (spins < 256u) {
+            ++spins;
+            SwitchToThread();
+        } else {
+            Sleep(1);
+        }
+    }
+}
+
+inline bool isInstalled() { return g_stub != nullptr && g_stub->installed != 0; }
+
+}  // namespace pose_hook
+
+// ============================================================================
+//  1b. JobHook — Persistent Chainable Post-Hooks on PoseJob (0x048AB3F0),
+//      CopyJob (0x048ADB00), and CollectHairColliders (0x0518B610)!
+// ============================================================================
+namespace job_hook {
+
+using JobCallback = void (*)(uintptr_t job);
+
+static constexpr uint32_t kPoseJobRva = 0x048AB3F0u;
+static constexpr size_t   kPoseJobLen = 15;
+static constexpr uint8_t  kPoseJobOrig[kPoseJobLen] = {
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53,
+    0x48, 0x83, 0xEC, 0x30,
+    0x48, 0x8B, 0x41, 0x40,
+};
+
+static constexpr uint32_t kCopyJobRva = 0x048ADB00u;
+static constexpr size_t   kCopyJobLen = 16;
+static constexpr uint8_t  kCopyJobOrig[kCopyJobLen] = {
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+    0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83, 0xEC, 0x38,
+};
+
+// CollectHairColliders (RVA 0x0518B610):
+//   push rsi; push rdi; sub rsp, 0x128; mov dword ptr [rcx+0xC4], 0  (19 bytes, zero RIP-rel)
+static constexpr uint32_t kHairCollectRva = 0x0518B610u;
+static constexpr size_t   kHairCollectLen = 19;
+static constexpr uint8_t  kHairCollectOrig[kHairCollectLen] = {
+    0x56, 0x57,
+    0x48, 0x81, 0xEC, 0x28, 0x01, 0x00, 0x00,
+    0xC7, 0x81, 0xC4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+struct alignas(16) JobStubPage {
+    uint64_t         magic;
+    uint64_t         target;
+    void* volatile   activeHook;
+    volatile LONG    inFlight;
+    uint32_t         installed;
+    uint8_t          saved[24];
+    uint64_t         tramp;
+    RUNTIME_FUNCTION rf;
+    uint8_t          unwind[12];
+    uint8_t          stub[0x68];
+    uint8_t          trampCode[0x40];
+};
+static_assert(offsetof(JobStubPage, unwind) % 4 == 0, "UNWIND_INFO must be 4-byte aligned");
+static_assert(sizeof(JobStubPage) <= 0x1000, "JobStubPage must fit in one 4KB page");
+
+struct Slot {
+    const char*    envVar;
+    uint64_t       magic;
+    uint32_t       rva;
+    size_t         patchLen;
+    const uint8_t* origBytes;
+    JobStubPage*   stub;
+};
+
+inline Slot g_poseJob = {
+    "__OSTIMGTA_PJOB_STUB_V1", 0x31424F4A504D544FULL, kPoseJobRva, kPoseJobLen, kPoseJobOrig, nullptr
+};
+inline Slot g_copyJob = {
+    "__OSTIMGTA_CJOB_STUB_V1", 0x31424F4A434D544FULL, kCopyJobRva, kCopyJobLen, kCopyJobOrig, nullptr
+};
+inline Slot g_hairCollectJob = {
+    "__OSTIMGTA_HAIRCOL_STUB_V1", 0x314C4F4352494148ULL, kHairCollectRva, kHairCollectLen, kHairCollectOrig, nullptr
+};
+
+inline void buildJobStub(JobStubPage* h, uint64_t magic, uintptr_t target, size_t patchLen, uint64_t chainTarget) {
+    std::memset(h, 0, sizeof(*h));
+    h->magic  = magic;
+    h->target = target;
+    std::memcpy(h->saved, reinterpret_cast<const void*>(target), patchLen);
+
+    uint8_t* t = h->trampCode;
+    if (chainTarget != 0) {
+        pose_hook::emitBytes(t, {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
+        std::memcpy(t, &chainTarget, 8);
+    } else {
+        std::memcpy(t, h->saved, patchLen);
+        t += patchLen;
+        pose_hook::emitBytes(t, {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
+        const uint64_t resumeAddr = target + patchLen;
+        std::memcpy(t, &resumeAddr, 8);
+    }
+    h->tramp = reinterpret_cast<uint64_t>(h->trampCode);
+
+    // Verified 1-arg x64 post-hook (preserves RCX=job, RAX=return value):
+    //   push rbx; push rsi; sub rsp, 0x28; mov rbx, rcx
+    //   call [tramp]; mov rsi, rax
+    //   lock inc [inFlight]; mov rax, [activeHook]; test rax, rax; jz +5; mov rcx, rbx; call rax
+    //   lock dec [inFlight]; mov rax, rsi; add rsp, 0x28; pop rsi; pop rbx; ret
+    uint8_t* p = h->stub;
+    pose_hook::emitBytes(p, {0x53, 0x56, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCB});
+    pose_hook::emitBytes(p, {0xFF, 0x15}); pose_hook::emitRel32(p, &h->tramp);
+    pose_hook::emitBytes(p, {0x48, 0x89, 0xC6, 0xF0, 0xFF, 0x05}); pose_hook::emitRel32(p, &h->inFlight);
+    pose_hook::emitBytes(p, {0x48, 0x8B, 0x05}); pose_hook::emitRel32(p, &h->activeHook);
+    pose_hook::emitBytes(p, {0x48, 0x85, 0xC0, 0x74, 0x05, 0x48, 0x89, 0xD9, 0xFF, 0xD0});
+    pose_hook::emitBytes(p, {0xF0, 0xFF, 0x0D}); pose_hook::emitRel32(p, &h->inFlight);
+    pose_hook::emitBytes(p, {0x48, 0x89, 0xF0, 0x48, 0x83, 0xC4, 0x28, 0x5E, 0x5B, 0xC3});
+
+    const uint8_t uw[12] = {0x01, 0x06, 0x03, 0x00, 0x06, 0x42, 0x02, 0x60, 0x01, 0x30, 0x00, 0x00};
+    std::memcpy(h->unwind, uw, sizeof(uw));
+
+    const uintptr_t base = reinterpret_cast<uintptr_t>(h);
+    h->rf.BeginAddress = static_cast<DWORD>(reinterpret_cast<uintptr_t>(h->stub) - base);
+    h->rf.EndAddress   = static_cast<DWORD>(reinterpret_cast<uintptr_t>(p) - base);
+    h->rf.UnwindData   = static_cast<DWORD>(reinterpret_cast<uintptr_t>(h->unwind) - base);
+}
+
+inline JobStubPage* findExisting(const Slot& s, uintptr_t target) {
+    char envBuf[48] = {};
+    const DWORD n = GetEnvironmentVariableA(s.envVar, envBuf, static_cast<DWORD>(sizeof(envBuf)));
+    if (n == 0 || n >= sizeof(envBuf)) return nullptr;
+    const uintptr_t addr = static_cast<uintptr_t>(_strtoui64(envBuf, nullptr, 16));
+    JobStubPage probe{};
+    if (addr < 0x10000 || !isReadable(addr, sizeof(JobStubPage)) || !guardedPeek(addr, &probe, sizeof(probe))) {
+        return nullptr;
+    }
+    if (probe.magic != s.magic || probe.target != target) return nullptr;
+    return reinterpret_cast<JobStubPage*>(addr);
+}
+
+inline bool prepareSlot(Slot& s, uintptr_t gameBase, uint8_t outJmp[24], bool* outNeedsPatch) {
+    if (outNeedsPatch) *outNeedsPatch = false;
+    if (!gameBase || s.patchLen < 14 || s.patchLen > sizeof(JobStubPage::saved)) return false;
+    const uintptr_t target = gameBase + s.rva;
+    if (!s.stub) s.stub = findExisting(s, target);
+    if (s.stub && s.stub->installed) {
+        return true;
+    }
+
+    uint8_t curBytes[24] = {};
+    if (!guardedPeek(target, curBytes, s.patchLen)) return false;
+
+    uint64_t chainTarget = 0;
+    if (std::memcmp(curBytes, s.origBytes, s.patchLen) != 0) {
+        if (curBytes[0] == 0xFF && curBytes[1] == 0x25 &&
+            curBytes[2] == 0x00 && curBytes[3] == 0x00 &&
+            curBytes[4] == 0x00 && curBytes[5] == 0x00) {
+            std::memcpy(&chainTarget, curBytes + 6, 8);
+            if (chainTarget < 0x10000ULL || !isReadable(static_cast<uintptr_t>(chainTarget), 8)) return false;
+        } else if (curBytes[0] == 0xE9) {
+            int32_t rel = 0;
+            std::memcpy(&rel, curBytes + 1, 4);
+            const uintptr_t dest = static_cast<uintptr_t>(
+                static_cast<intptr_t>(target + 5) + static_cast<intptr_t>(rel));
+            if (dest < 0x10000 || !isReadable(dest, 8)) return false;
+            chainTarget = static_cast<uint64_t>(dest);
+        } else {
+            return false;
+        }
+    }
+
+    if (!s.stub) {
+        auto* h = static_cast<JobStubPage*>(
+            VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (!h) return false;
+        buildJobStub(h, s.magic, target, s.patchLen, chainTarget);
+        FlushInstructionCache(GetCurrentProcess(), h, 0x1000);
+        RtlAddFunctionTable(&h->rf, 1, reinterpret_cast<DWORD64>(h));
+        char envBuf[48] = {};
+        std::snprintf(envBuf, sizeof(envBuf), "%llX",
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h)));
+        SetEnvironmentVariableA(s.envVar, envBuf);
+        s.stub = h;
+    }
+
+    std::memset(outJmp, 0x90, 24);
+    outJmp[0] = 0xFF; outJmp[1] = 0x25;
+    outJmp[2] = outJmp[3] = outJmp[4] = outJmp[5] = 0x00;
+    const uint64_t stubAddr = reinterpret_cast<uint64_t>(s.stub->stub);
+    std::memcpy(outJmp + 6, &stubAddr, 8);
+    if (outNeedsPatch) *outNeedsPatch = true;
+    return true;
+}
+
+inline bool installSlot(Slot& s, uintptr_t gameBase, JobCallback cb) {
+    uint8_t jmp[24] = {};
+    bool needsPatch = false;
+    if (!prepareSlot(s, gameBase, jmp, &needsPatch)) return false;
+    if (needsPatch) {
+        const uintptr_t target = gameBase + s.rva;
+        int res = -2;
+        for (int attempt = 0; attempt < 24 && res == -2; ++attempt) {
+            res = pose_hook::patchCodeSuspended(target, jmp, s.patchLen, s.patchLen);
+            if (res == -2) SwitchToThread();
+        }
+        if (res < 0) return false;
+        s.stub->installed = 1;
+    }
+    InterlockedExchangePointer(&s.stub->activeHook, reinterpret_cast<void*>(cb));
+    return true;
+}
+
+inline void detachSlot(Slot& s, uintptr_t gameBase, bool waitForDrain) {
+    if (!s.stub && gameBase) s.stub = findExisting(s, gameBase + s.rva);
+    if (!s.stub) return;
+    InterlockedExchangePointer(&s.stub->activeHook, nullptr);
+    if (!waitForDrain) return;
+    const ULONGLONG t0 = GetTickCount64();
+    uint32_t spins = 0;
+    while (InterlockedCompareExchange(&s.stub->inFlight, 0, 0) > 0 &&
+           (GetTickCount64() - t0) < 1000ULL) {
+        if (spins < 256u) {
+            ++spins;
+            SwitchToThread();
+        } else {
+            Sleep(1);
+        }
+    }
+}
+
+}  // namespace job_hook
+
+// Atomically installs SkeletonPose + PoseJob + CopyJob + CollectHairColliders in ONE
+// SuspendThread pass (cutting the 4x ~80ms DX12/Streamline stall down to a single pass).
+inline bool installAllHooksBatch(uintptr_t gameBase,
+                                 pose_hook::PoseCallback poseCb,
+                                 job_hook::JobCallback poseJobCb,
+                                 job_hook::JobCallback copyJobCb,
+                                 job_hook::JobCallback hairColCb,
+                                 bool* outChained = nullptr,
+                                 bool* outHairColOk = nullptr) {
+    if (outChained) *outChained = false;
+    if (outHairColOk) *outHairColOk = false;
+    if (!gameBase) return false;
+
+    uint8_t jmp[4][24] = {};
+    bool ok[4]    = {};
+    bool needs[4] = {};
+
+    ok[0] = pose_hook::prepareInstall(gameBase, jmp[0], &needs[0], outChained);
+    if (!ok[0]) return false;
+
+    job_hook::Slot* slots[3] = {
+        &job_hook::g_poseJob,
+        &job_hook::g_copyJob,
+        &job_hook::g_hairCollectJob,
+    };
+    job_hook::JobCallback cbs[3] = {poseJobCb, copyJobCb, hairColCb};
+    for (int j = 0; j < 3; ++j) {
+        ok[j + 1] = job_hook::prepareSlot(*slots[j], gameBase, jmp[j + 1], &needs[j + 1]);
+    }
+
+    pose_hook::CodePatch patches[4] = {};
+    int patchOwner[4] = {};
+    int patchCount = 0;
+
+    if (needs[0]) {
+        patches[patchCount] = {
+            gameBase + pose_hook::kSkelPoseRva,
+            jmp[0], pose_hook::kPatchSize, pose_hook::kPatchSize
+        };
+        patchOwner[patchCount++] = 0;
+    }
+    for (int j = 0; j < 3; ++j) {
+        if (ok[j + 1] && needs[j + 1]) {
+            patches[patchCount] = {
+                gameBase + slots[j]->rva,
+                jmp[j + 1], slots[j]->patchLen, slots[j]->patchLen
+            };
+            patchOwner[patchCount++] = j + 1;
+        }
+    }
+
+    if (patchCount > 0) {
+        bool applied[4] = {};
+        int res = -2;
+        for (int attempt = 0; attempt < 24 && res == -2; ++attempt) {
+            res = pose_hook::patchCodeBatchSuspended(patches, patchCount, applied);
+            if (res == -2) SwitchToThread();
+        }
+        if (res < 0 && needs[0] && !applied[0]) {
+            return false;
+        }
+        for (int p = 0; p < patchCount; ++p) {
+            if (!applied[p]) continue;
+            const int owner = patchOwner[p];
+            if (owner == 0) {
+                if (pose_hook::g_stub) pose_hook::g_stub->installed = 1;
+            } else {
+                job_hook::Slot* s = slots[owner - 1];
+                if (s->stub) s->stub->installed = 1;
+            }
+        }
+    }
+
+    if (!pose_hook::isInstalled()) return false;
+    pose_hook::setCallback(poseCb);
+
+    for (int j = 0; j < 3; ++j) {
+        if (slots[j]->stub && slots[j]->stub->installed) {
+            InterlockedExchangePointer(&slots[j]->stub->activeHook, reinterpret_cast<void*>(cbs[j]));
+        }
+    }
+    if (outHairColOk) {
+        *outHairColOk = (job_hook::g_hairCollectJob.stub && job_hook::g_hairCollectJob.stub->installed != 0);
+    }
+    return true;
+}
+
+// ============================================================================
+//  2. KbFilterStub — Persistent IAT Input Filter (vodka.exe + SDL3.dll)
+// ============================================================================
+namespace kb_filter {
+
+enum class FilterMode : uint32_t {
+    None           = 0u,
+    MenuKeys       = 1u << 0,  // Swallow menu navigation keys (arrows/Enter/Backspace/Esc/custom)
+    FreeCamKeys    = 1u << 1,  // Swallow movement keys (WASD/QE/Space/Ctrl/Shift/Alt/arrows) during FreeCam
+    MenuAndFreeCam = (1u << 0) | (1u << 1),
+    AllKeys        = 1u << 2,  // Swallow all keyboard keys (except mouse buttons)
+};
+
+inline constexpr FilterMode operator|(FilterMode a, FilterMode b) {
+    return static_cast<FilterMode>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+}
+
+inline constexpr FilterMode operator&(FilterMode a, FilterMode b) {
+    return static_cast<FilterMode>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b));
+}
+
+inline constexpr bool hasMode(FilterMode m, FilterMode flag) {
+    return (static_cast<uint32_t>(m) & static_cast<uint32_t>(flag)) != 0u;
+}
+
+using CustomKeyPredicate = bool (*)(int vk);
+
+inline std::atomic<uint32_t>           g_mode{static_cast<uint32_t>(FilterMode::None)};
+inline std::atomic<DWORD>              g_toggleVk{0};
+inline std::atomic<CustomKeyPredicate> g_customPred{nullptr};
+
+inline void setMode(FilterMode m) { g_mode.store(static_cast<uint32_t>(m), std::memory_order_relaxed); }
+inline FilterMode getMode()       { return static_cast<FilterMode>(g_mode.load(std::memory_order_relaxed)); }
+inline void setToggleVk(DWORD vk) { g_toggleVk.store(vk, std::memory_order_relaxed); }
+inline void setCustomPredicate(CustomKeyPredicate fn) { g_customPred.store(fn, std::memory_order_relaxed); }
+
+inline bool shouldBlockKey(int vk) {
+    const FilterMode mode = getMode();
+    if (mode == FilterMode::None) return false;
+    if (vk <= 0 || vk >= 256) return false;
+    // Never block mouse buttons here
+    if (vk >= VK_LBUTTON && vk <= VK_XBUTTON2) return false;
+
+    const CustomKeyPredicate pred = g_customPred.load(std::memory_order_relaxed);
+    if (pred && pred(vk)) return true;
+
+    const DWORD tVk = g_toggleVk.load(std::memory_order_relaxed);
+    if (tVk && static_cast<DWORD>(vk) == tVk) return true;
+
+    if (hasMode(mode, FilterMode::AllKeys)) return true;
+
+    if (hasMode(mode, FilterMode::MenuKeys)) {
+        switch (vk) {
+        case VK_UP:
+        case VK_DOWN:
+        case VK_LEFT:
+        case VK_RIGHT:
+        case VK_RETURN:
+        case VK_SPACE:
+        case VK_BACK:
+        case VK_ESCAPE:
+        case VK_OEM_COMMA:
+        case VK_OEM_PERIOD:
+        case VK_END:
+            return true;
+        default:
+            break;
+        }
+    }
+
+    if (hasMode(mode, FilterMode::FreeCamKeys)) {
+        switch (vk) {
+        case 'W': case 'A': case 'S': case 'D':
+        case 'Q': case 'E': case 'R': case 'F':
+        case 'C': case 'Z': case 'X':
+        case VK_SPACE:
+        case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+        case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+        case VK_MENU: case VK_LMENU: case VK_RMENU:
+        case VK_UP: case VK_DOWN: case VK_LEFT: case VK_RIGHT:
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+using AsyncKeyFn = SHORT(WINAPI*)(int);
+using KeyStateFn = SHORT(WINAPI*)(int);
+using KbdStateFn = BOOL(WINAPI*)(PBYTE);
+using RawInputFn = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+using PeekMsgWFn = BOOL(WINAPI*)(LPMSG, HWND, UINT, UINT, UINT);
+
+// Mouse wheel capture for Normal-Mode Scene Zoom (zero-alloc, reload-safe)
+inline std::atomic<bool>      g_captureWheel{false};
+inline std::atomic<int>       g_wheelDelta{0};
+inline std::atomic<ULONGLONG> g_lastRawWheelMs{0};
+
+inline void setWheelCapture(bool enable) {
+    g_captureWheel.store(enable, std::memory_order_relaxed);
+}
+inline int consumeWheelDelta() {
+    return g_wheelDelta.exchange(0, std::memory_order_relaxed);
+}
+
+struct alignas(16) StubSlot {
+    uint8_t       code[96];    // 0x00..0x5F
+    void*         activeHook;  // 0x60
+    void*         origFn;      // 0x68
+    volatile LONG inFlight;    // 0x70
+    uint32_t      tag;         // 0x74
+    void**        iatSlot;     // 0x78
+};
+static_assert(sizeof(StubSlot) == 128, "StubSlot must be 128 bytes");
+static_assert(offsetof(StubSlot, activeHook) == 0x60, "activeHook offset");
+static_assert(offsetof(StubSlot, origFn)     == 0x68, "origFn offset");
+static_assert(offsetof(StubSlot, inFlight)   == 0x70, "inFlight offset");
+
+struct alignas(64) StubPage {
+    uint64_t         magic;
+    uint32_t         count;
+    uint32_t         rfRegistered;
+    uint8_t          unwind[8];    // Shared UNWIND_INFO for sub rsp, 0x38
+    uint8_t          reserved[40];
+    StubSlot         slots[16];    // 2048 bytes
+    RUNTIME_FUNCTION rf[16];       // 192 bytes
+};
+static_assert(offsetof(StubPage, unwind) % 4 == 0, "StubPage::unwind must be 4-byte aligned");
+static_assert(sizeof(StubPage) <= 4096, "StubPage must fit in one 4KB page");
+
+static constexpr uint64_t    kMagic  = 0x3146424B4D54534FULL;  // "OSTMKBF1"
+static constexpr const char* kEnvVar = "__OSTIMGTA_KB_STUB_V1";
+
+inline StubPage*          g_page        = nullptr;
+inline int                g_hookedCount = 0;
+inline std::atomic<void*> g_origAsync[2] = {};
+inline std::atomic<void*> g_origKey[2]   = {};
+inline std::atomic<void*> g_origKbd[2]   = {};
+inline std::atomic<void*> g_origRaw[2]   = {};
+inline std::atomic<void*> g_origPeekW[2] = {};
+
+template <int M>
+inline SHORT WINAPI hkGetAsyncKeyState(int vk) {
+    if (shouldBlockKey(vk)) return 0;
+    const auto fn = reinterpret_cast<AsyncKeyFn>(g_origAsync[M].load(std::memory_order_acquire));
+    return fn ? fn(vk) : 0;
+}
+
+template <int M>
+inline SHORT WINAPI hkGetKeyState(int vk) {
+    if (shouldBlockKey(vk)) return 0;
+    const auto fn = reinterpret_cast<KeyStateFn>(g_origKey[M].load(std::memory_order_acquire));
+    return fn ? fn(vk) : 0;
+}
+
+template <int M>
+inline BOOL WINAPI hkGetKeyboardState(PBYTE state) {
+    const auto fn = reinterpret_cast<KbdStateFn>(g_origKbd[M].load(std::memory_order_acquire));
+    const BOOL ok = fn ? fn(state) : FALSE;
+    if (ok && state && getMode() != FilterMode::None) {
+        for (int vk = 7; vk < 256; ++vk) {
+            if (shouldBlockKey(vk)) state[vk] = 0;
+        }
+    }
+    return ok;
+}
+
+template <int M>
+inline UINT WINAPI hkGetRawInputData(HRAWINPUT hRaw, UINT cmd, LPVOID pData, PUINT pcbSize, UINT cbHdr) {
+    const auto fn = reinterpret_cast<RawInputFn>(g_origRaw[M].load(std::memory_order_acquire));
+    const UINT r = fn ? fn(hRaw, cmd, pData, pcbSize, cbHdr) : static_cast<UINT>(-1);
+    if (cmd == RID_INPUT && pData && r != static_cast<UINT>(-1)) {
+        auto* ri = reinterpret_cast<RAWINPUT*>(pData);
+        if (ri->header.dwType == RIM_TYPEKEYBOARD &&
+            getMode() != FilterMode::None &&
+            r >= sizeof(RAWINPUTHEADER) + sizeof(RAWKEYBOARD)) {
+            const bool isBreak = (ri->data.keyboard.Flags & RI_KEY_BREAK) != 0;
+            if (!isBreak && shouldBlockKey(ri->data.keyboard.VKey)) {
+                ri->data.keyboard.VKey     = 0;
+                ri->data.keyboard.MakeCode = 0;
+                ri->data.keyboard.Message  = 0;
+                ri->data.keyboard.Flags   |= RI_KEY_BREAK;
+            }
+        } else if (ri->header.dwType == RIM_TYPEMOUSE &&
+                   g_captureWheel.load(std::memory_order_relaxed) &&
+                   r >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE)) {
+            if ((ri->data.mouse.usButtonFlags & RI_MOUSE_WHEEL) != 0) {
+                const SHORT delta = static_cast<SHORT>(ri->data.mouse.usButtonData);
+                if (delta != 0) {
+                    g_wheelDelta.fetch_add(static_cast<int>(delta), std::memory_order_relaxed);
+                    g_lastRawWheelMs.store(GetTickCount64(), std::memory_order_relaxed);
+                }
+                // Suppress GTA weapon-wheel switching on scroll while zooming an active scene
+                ri->data.mouse.usButtonFlags &= ~static_cast<USHORT>(RI_MOUSE_WHEEL);
+                ri->data.mouse.usButtonData   = 0;
+            }
+        }
+    }
+    return r;
+}
+
+template <int M>
+inline BOOL WINAPI hkPeekMessageW(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg) {
+    const auto fn = reinterpret_cast<PeekMsgWFn>(g_origPeekW[M].load(std::memory_order_acquire));
+    const BOOL ok = fn ? fn(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg) : FALSE;
+    if (ok && lpMsg && lpMsg->message == WM_MOUSEWHEEL &&
+        (wRemoveMsg & PM_REMOVE) != 0 &&
+        g_captureWheel.load(std::memory_order_relaxed)) {
+        const SHORT delta = static_cast<SHORT>(HIWORD(lpMsg->wParam));
+        const ULONGLONG nowMs = GetTickCount64();
+        const ULONGLONG rawMs = g_lastRawWheelMs.load(std::memory_order_relaxed);
+        // Only accumulate from WM_MOUSEWHEEL if Raw Input did not already report this wheel event
+        if (delta != 0 && (nowMs < rawMs || (nowMs - rawMs) > 50ULL)) {
+            g_wheelDelta.fetch_add(static_cast<int>(delta), std::memory_order_relaxed);
+        }
+        // Neutralize WM_MOUSEWHEEL so the game does not switch weapons while zooming
+        lpMsg->message = WM_NULL;
+    }
+    return ok;
+}
+
+inline void emitSlotStub(StubSlot* s) {
+    // Verified x64 reload-safe IAT trampoline (handles up to 5 args including GetRawInputData):
+    //   00: mov rax, [rip+0x59]          ; activeHook (0x60)
+    //   07: test rax, rax
+    //   0A: jz +0x3B                     ; -> 0x47 (jmp [origFn])
+    //   0C: lock inc dword ptr [rip+0x5D]; inFlight (0x70)
+    //   13: mov rax, [rip+0x46]          ; re-read activeHook (0x60)
+    //   1A: test rax, rax
+    //   1D: jz +0x21                     ; -> 0x40 (dec inFlight + jmp [origFn])
+    //   1F: sub rsp, 0x38                ; shadow + 5th arg + 16-byte alignment
+    //   23: mov r10, [rsp+0x60]          ; forward caller's 5th argument
+    //   28: mov [rsp+0x20], r10
+    //   2D: call rax
+    //   2F: add rsp, 0x38
+    //   33: lock dec dword ptr [rip+0x36]; inFlight (0x70)
+    //   3A: ret
+    //   3B..3F: int3 padding
+    //   40: lock dec dword ptr [rip+0x29]; inFlight (0x70)
+    //   47: jmp qword ptr [rip+0x1B]     ; origFn (0x68)
+    static const uint8_t kCode[0x4D] = {
+        0x48, 0x8B, 0x05, 0x59, 0x00, 0x00, 0x00,
+        0x48, 0x85, 0xC0,
+        0x74, 0x3B,
+        0xF0, 0xFF, 0x05, 0x5D, 0x00, 0x00, 0x00,
+        0x48, 0x8B, 0x05, 0x46, 0x00, 0x00, 0x00,
+        0x48, 0x85, 0xC0,
+        0x74, 0x21,
+        0x48, 0x83, 0xEC, 0x38,
+        0x4C, 0x8B, 0x54, 0x24, 0x60,
+        0x4C, 0x89, 0x54, 0x24, 0x20,
+        0xFF, 0xD0,
+        0x48, 0x83, 0xC4, 0x38,
+        0xF0, 0xFF, 0x0D, 0x36, 0x00, 0x00, 0x00,
+        0xC3,
+        0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+        0xF0, 0xFF, 0x0D, 0x29, 0x00, 0x00, 0x00,
+        0xFF, 0x25, 0x1B, 0x00, 0x00, 0x00,
+    };
+    std::memset(s->code, 0xCC, sizeof(s->code));
+    std::memcpy(s->code, kCode, sizeof(kCode));
+    FlushInstructionCache(GetCurrentProcess(), s->code, sizeof(s->code));
+}
+
+inline StubPage* findExistingStubPage() {
+    if (g_page) return g_page;
+    char buf[64] = {};
+    const DWORD n = GetEnvironmentVariableA(kEnvVar, buf, static_cast<DWORD>(sizeof(buf)));
+    if (n > 0 && n < sizeof(buf)) {
+        const uint64_t addr = std::strtoull(buf, nullptr, 16);
+        if (addr >= 0x10000ULL) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) &&
+                mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_EXECUTE_READWRITE) != 0) {
+                auto* p = reinterpret_cast<StubPage*>(addr);
+                if (p->magic == kMagic && p->count <= 16) {
+                    g_page = p;
+                    return g_page;
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+inline StubPage* findOrCreateStubPage() {
+    if (StubPage* existing = findExistingStubPage()) return existing;
+
+    void* mem = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!mem) return nullptr;
+    std::memset(mem, 0, 4096);
+    auto* p = reinterpret_cast<StubPage*>(mem);
+    p->magic = kMagic;
+    p->count = 0;
+
+    // Shared UNWIND_INFO for [slot.code+0x1F .. slot.code+0x33): prolog = sub rsp, 0x38 (4 bytes)
+    const uint8_t uw[8] = {0x01, 0x04, 0x01, 0x00, 0x04, 0x62, 0x00, 0x00};
+    std::memcpy(p->unwind, uw, sizeof(uw));
+
+    const uintptr_t base = reinterpret_cast<uintptr_t>(p);
+    for (int i = 0; i < 16; ++i) {
+        const uintptr_t codeBase = reinterpret_cast<uintptr_t>(p->slots[i].code);
+        p->rf[i].BeginAddress = static_cast<DWORD>((codeBase + 0x1F) - base);
+        p->rf[i].EndAddress   = static_cast<DWORD>((codeBase + 0x33) - base);
+        p->rf[i].UnwindData   = static_cast<DWORD>(reinterpret_cast<uintptr_t>(p->unwind) - base);
+    }
+    RtlAddFunctionTable(p->rf, 16, reinterpret_cast<DWORD64>(p));
+    p->rfRegistered = 1;
+
+    char buf[64] = {};
+    std::snprintf(buf, sizeof(buf), "%llX", static_cast<unsigned long long>(base));
+    SetEnvironmentVariableA(kEnvVar, buf);
+    g_page = p;
+    return g_page;
+}
+
+inline bool patchIatSlot(StubPage* page, void** iatSlot, void* newHk, uint32_t tag, std::atomic<void*>* outOrigSlot) {
+    if (!page || !iatSlot || !newHk) return false;
+    for (uint32_t i = 0; i < page->count && i < 16; ++i) {
+        StubSlot& s = page->slots[i];
+        if (s.iatSlot == iatSlot && s.tag == tag && s.origFn) {
+            // Publish original function pointer BEFORE publishing activeHook (prevents reload race!)
+            if (outOrigSlot) outOrigSlot->store(s.origFn, std::memory_order_release);
+            InterlockedExchangePointer(&s.activeHook, newHk);
+            if (*iatSlot == s.origFn) {
+                DWORD oldProt = 0;
+                if (VirtualProtect(iatSlot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+                    InterlockedExchangePointer(iatSlot, s.code);
+                    VirtualProtect(iatSlot, sizeof(void*), oldProt, &oldProt);
+                }
+            }
+            return true;
+        }
+    }
+
+    if (page->count >= 16) return false;
+    StubSlot& s = page->slots[page->count];
+    void* prev = *iatSlot;
+    if (!prev || prev == s.code) return false;
+
+    s.origFn     = prev;
+    s.activeHook = nullptr;
+    s.inFlight   = 0;
+    s.tag        = tag;
+    s.iatSlot    = iatSlot;
+    emitSlotStub(&s);
+
+    // Publish original function pointer BEFORE publishing activeHook
+    if (outOrigSlot) outOrigSlot->store(prev, std::memory_order_release);
+    InterlockedExchangePointer(&s.activeHook, newHk);
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(iatSlot, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+        InterlockedExchangePointer(&s.activeHook, nullptr);
+        return false;
+    }
+    InterlockedExchangePointer(iatSlot, s.code);
+    VirtualProtect(iatSlot, sizeof(void*), oldProt, &oldProt);
+    ++page->count;
+    return true;
+}
+
+inline int hookModuleIat(StubPage* page, HMODULE mod, int mIdx) {
+    if (!page || !mod) return 0;
+    auto* base = reinterpret_cast<uint8_t*>(mod);
+    auto* dos  = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return 0;
+
+    int hooked = 0;
+    auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+    for (; imp->Name; ++imp) {
+        const char* dll = reinterpret_cast<const char*>(base + imp->Name);
+        if (_stricmp(dll, "user32.dll") != 0) continue;
+        auto* origThunk  = reinterpret_cast<IMAGE_THUNK_DATA*>(
+            base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+        auto* firstThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
+        for (; origThunk->u1.AddressOfData; ++origThunk, ++firstThunk) {
+            if (IMAGE_SNAP_BY_ORDINAL(origThunk->u1.Ordinal)) continue;
+            auto* byName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + origThunk->u1.AddressOfData);
+            const char* fn = reinterpret_cast<const char*>(byName->Name);
+            void** slot = reinterpret_cast<void**>(&firstThunk->u1.Function);
+            const uint32_t mTag = static_cast<uint32_t>(mIdx) << 8;
+
+            if (std::strcmp(fn, "GetAsyncKeyState") == 0) {
+                void* hk = (mIdx == 0) ? reinterpret_cast<void*>(&hkGetAsyncKeyState<0>)
+                                       : reinterpret_cast<void*>(&hkGetAsyncKeyState<1>);
+                if (patchIatSlot(page, slot, hk, mTag | 0u, &g_origAsync[mIdx])) {
+                    ++hooked;
+                }
+            } else if (std::strcmp(fn, "GetKeyState") == 0) {
+                void* hk = (mIdx == 0) ? reinterpret_cast<void*>(&hkGetKeyState<0>)
+                                       : reinterpret_cast<void*>(&hkGetKeyState<1>);
+                if (patchIatSlot(page, slot, hk, mTag | 1u, &g_origKey[mIdx])) {
+                    ++hooked;
+                }
+            } else if (std::strcmp(fn, "GetKeyboardState") == 0) {
+                void* hk = (mIdx == 0) ? reinterpret_cast<void*>(&hkGetKeyboardState<0>)
+                                       : reinterpret_cast<void*>(&hkGetKeyboardState<1>);
+                if (patchIatSlot(page, slot, hk, mTag | 2u, &g_origKbd[mIdx])) {
+                    ++hooked;
+                }
+            } else if (std::strcmp(fn, "GetRawInputData") == 0) {
+                void* hk = (mIdx == 0) ? reinterpret_cast<void*>(&hkGetRawInputData<0>)
+                                       : reinterpret_cast<void*>(&hkGetRawInputData<1>);
+                if (patchIatSlot(page, slot, hk, mTag | 3u, &g_origRaw[mIdx])) {
+                    ++hooked;
+                }
+            } else if (std::strcmp(fn, "PeekMessageW") == 0) {
+                void* hk = (mIdx == 0) ? reinterpret_cast<void*>(&hkPeekMessageW<0>)
+                                       : reinterpret_cast<void*>(&hkPeekMessageW<1>);
+                if (patchIatSlot(page, slot, hk, mTag | 4u, &g_origPeekW[mIdx])) {
+                    ++hooked;
+                }
+            }
+        }
+    }
+    return hooked;
+}
+
+inline int guardedInstallImpl() {
+    __try {
+        StubPage* page = findOrCreateStubPage();
+        if (!page) return 0;
+        int n = 0;
+        n += hookModuleIat(page, GetModuleHandleW(nullptr), 0);
+        n += hookModuleIat(page, GetModuleHandleW(L"SDL3.dll"), 1);
+        return n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+inline void guardedUninstallImpl(bool waitForDrain) {
+    __try {
+        if (!g_page) g_page = findExistingStubPage();
+        if (!g_page) return;
+        const uint32_t n = (g_page->count < 16u) ? g_page->count : 16u;
+        for (uint32_t i = 0; i < n; ++i) {
+            InterlockedExchangePointer(&g_page->slots[i].activeHook, nullptr);
+        }
+        if (!waitForDrain) return;
+        const ULONGLONG t0 = GetTickCount64();
+        uint32_t spins = 0;
+        for (;;) {
+            bool busy = false;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (InterlockedCompareExchange(&g_page->slots[i].inFlight, 0, 0) > 0) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy || (GetTickCount64() - t0) >= 1000ULL) break;
+            if (spins < 256u) {
+                ++spins;
+                SwitchToThread();
+            } else {
+                Sleep(1);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+inline int install(DWORD toggleVk = 0) {
+    setToggleVk(toggleVk);
+    if (g_hookedCount > 0) return g_hookedCount;
+    g_hookedCount = guardedInstallImpl();
+    return g_hookedCount;
+}
+
+inline void uninstall(bool waitForDrain = true) {
+    setMode(FilterMode::None);
+    setWheelCapture(false);
+    consumeWheelDelta();
+    setCustomPredicate(nullptr);
+    guardedUninstallImpl(waitForDrain);
+    g_hookedCount = 0;
+}
+
+inline bool isActive() { return g_hookedCount > 0; }
+
+}  // namespace kb_filter
+
+}  // namespace ostim::hooks
