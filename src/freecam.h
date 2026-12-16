@@ -25,8 +25,9 @@ public:
     static constexpr float kMaxSpeed  = 15.0f;
     static constexpr float kMinFov    = 20.0f;
     static constexpr float kMaxFov    = 100.0f;
-    static constexpr float kMinRadius = 0.65f;
-    static constexpr float kMaxRadius = 12.0f;
+    static constexpr float kMinRadius    = 0.65f;
+    static constexpr float kMaxRadius    = 12.0f;
+    static constexpr float kMaxOrbitElev = 89.8f * kDeg2Rad;
 
     // Dynamically learns whether GET_GAMEPLAY_CAM_ROT / SET_CAM_ROT use degrees or radians
     // by comparing the gameplay camera look vector against the vector from camera to player
@@ -116,11 +117,12 @@ public:
         // Prepare candidate camera type hashes (same order as Kerosene)
         candidates_[0]  = joaat("DEFAULT_SCRIPTED_CAMERA");
         candidates_[1]  = joaat("DEFAULT_SCRIPTED_FLY_CAMERA");
-        candidateIdx_   = 0;
-        verified_       = false;
-        haveGpRot_      = false;
-        haveCursor_     = false;
-        gpStaticFrames_ = 0;
+        candidateIdx_        = 0;
+        verified_            = false;
+        haveGpRot_           = false;
+        haveCursor_          = false;
+        gpStaticFrames_      = 0;
+        gpPitchStaticFrames_ = 0;
 
         if (!tryNextCandidate()) {
             disable();
@@ -139,11 +141,12 @@ public:
         const uint32_t curMask = static_cast<uint32_t>(hooks::kb_filter::getMode());
         const uint32_t nextMask = curMask & ~static_cast<uint32_t>(hooks::kb_filter::FilterMode::FreeCamKeys);
         hooks::kb_filter::setMode(static_cast<hooks::kb_filter::FilterMode>(nextMask));
-        active_         = false;
-        verified_       = false;
-        haveGpRot_      = false;
-        haveCursor_     = false;
-        gpStaticFrames_ = 0;
+        active_              = false;
+        verified_            = false;
+        haveGpRot_           = false;
+        haveCursor_          = false;
+        gpStaticFrames_      = 0;
+        gpPitchStaticFrames_ = 0;
     }
 
     void onWheelDelta(int wheelDelta) {
@@ -187,28 +190,39 @@ public:
         if (rotUnits_ == 0 && std::isfinite(gpRot.x + gpRot.z)) {
             rotUnits_ = (std::fabs(gpRot.x) > 3.2f || std::fabs(gpRot.z) > 6.4f) ? 1 : 2;
         }
-        bool gpMoved = false;
+        bool gpYawMoved   = false;
+        bool gpPitchMoved = false;
         if (haveGpRot_ && std::isfinite(gpRot.x + gpRot.z)) {
             const float rawDYaw   = wrap180(toDeg(gpRot.z) - toDeg(lastGpRot_.z));
             const float rawDPitch = toDeg(gpRot.x) - toDeg(lastGpRot_.x);
-            if (std::fabs(rawDYaw) > 1e-4f || std::fabs(rawDPitch) > 1e-4f) {
-                gpMoved         = true;
+            if (std::fabs(rawDYaw) > 1e-4f) {
+                gpYawMoved      = true;
                 gpStaticFrames_ = 0;
                 if (allowLookInput) {
-                    dYawRad   += rawDYaw * kDeg2Rad;
+                    dYawRad += rawDYaw * kDeg2Rad;
+                }
+            } else if (gpStaticFrames_ < 100) {
+                ++gpStaticFrames_;
+            }
+            if (std::fabs(rawDPitch) > 1e-4f) {
+                gpPitchMoved         = true;
+                gpPitchStaticFrames_ = 0;
+                if (allowLookInput) {
                     dPitchRad += rawDPitch * kDeg2Rad;
                 }
-            } else {
-                if (gpStaticFrames_ < 100) ++gpStaticFrames_;
+            } else if (gpPitchStaticFrames_ < 100) {
+                ++gpPitchStaticFrames_;
             }
         }
         lastGpRot_ = gpRot;
         haveGpRot_ = true;
 
-        // Cursor fallback when gameplay cam rotation is locked/frozen by the game
+        // Cursor fallback when gameplay cam rotation is locked/frozen or hits its built-in pitch cap
         POINT pt{};
         if (GetCursorPos(&pt)) {
-            if (haveCursor_ && !gpMoved && gpStaticFrames_ >= 6 && allowLookInput) {
+            const bool needYawFallback   = !gpYawMoved && gpStaticFrames_ >= 6;
+            const bool needPitchFallback = !gpPitchMoved && gpPitchStaticFrames_ >= 2;
+            if (haveCursor_ && (needYawFallback || needPitchFallback) && allowLookInput) {
                 const int dx = pt.x - lastCursor_.x;
                 const int dy = pt.y - lastCursor_.y;
                 if ((dx != 0 || dy != 0) && std::abs(dx) < 350 && std::abs(dy) < 350) {
@@ -220,8 +234,12 @@ public:
                                           fgPid == GetCurrentProcessId());
                     if (focused) {
                         constexpr float kMouseRadPerPx = 0.0032f;
-                        dYawRad   -= static_cast<float>(dx) * kMouseRadPerPx;
-                        dPitchRad -= static_cast<float>(dy) * kMouseRadPerPx;
+                        if (needYawFallback) {
+                            dYawRad -= static_cast<float>(dx) * kMouseRadPerPx;
+                        }
+                        if (needPitchFallback) {
+                            dPitchRad -= static_cast<float>(dy) * kMouseRadPerPx;
+                        }
                     }
                 }
             }
@@ -268,7 +286,7 @@ public:
             // A/D orbit azimuth, W/S zoom radius, Q/E elevation + mouse look
             orbitAzimuthTgt_ = wrapPi(orbitAzimuthTgt_ - sideInput * angSpeed * dt + dYawRad);
             orbitElevTgt_    = std::clamp(orbitElevTgt_ + upInput * angSpeed * 0.75f * dt - dPitchRad,
-                                          -1.22f, 1.32f);
+                                          -kMaxOrbitElev, kMaxOrbitElev);
             orbitRadiusTgt_  = std::clamp(orbitRadiusTgt_ - fwdInput * radSpeed * dt,
                                           kMinRadius, kMaxRadius);
 
@@ -276,7 +294,7 @@ public:
             updateOrbitPose(sceneCenter, smooth);
         } else {
             yawRad_   = wrapPi(yawRad_ + dYawRad);
-            pitchRad_ = std::clamp(pitchRad_ + dPitchRad, -1.52f, 1.52f);
+            pitchRad_ = wrapPi(pitchRad_ + dPitchRad);
 
             const float moveStep = speed_ * speedMult * dt;
             const float cp = std::cos(pitchRad_);
@@ -329,7 +347,7 @@ public:
             const float horiz = std::sqrt(dx * dx + dy * dy);
             orbitRadius_      = std::clamp(r, kMinRadius, kMaxRadius);
             orbitRadiusTgt_   = orbitRadius_;
-            orbitElevation_   = std::clamp(std::atan2(dz, std::max(horiz, 0.01f)), -1.22f, 1.32f);
+            orbitElevation_   = std::clamp(std::atan2(dz, std::max(horiz, 0.01f)), -kMaxOrbitElev, kMaxOrbitElev);
             orbitElevTgt_     = orbitElevation_;
             orbitAzimuth_     = std::atan2(-dx, dy);
             orbitAzimuthTgt_  = orbitAzimuth_;
@@ -441,13 +459,9 @@ private:
         camPos_.y = pivot.y + ca * ce * orbitRadius_;
         camPos_.z = pivot.z + se * orbitRadius_;
 
-        // Point directly at pivot
-        const float dx    = pivot.x - camPos_.x;
-        const float dy    = pivot.y - camPos_.y;
-        const float dz    = pivot.z - camPos_.z;
-        const float horiz = std::sqrt(dx * dx + dy * dy);
-        yawRad_           = std::atan2(-dx, dy);
-        pitchRad_         = std::atan2(dz, std::max(horiz, 0.001f));
+        // Point directly at pivot (analytical — stays exact all the way to ±89.8° without pole snap)
+        yawRad_   = wrapPi(orbitAzimuth_ + kPi);
+        pitchRad_ = -orbitElevation_;
     }
 
     void applyCamTransform() {
@@ -519,8 +533,9 @@ private:
     Vector3 lastGpRot_{};
     bool    haveGpRot_      = false;
     POINT   lastCursor_{};
-    bool    haveCursor_     = false;
-    int     gpStaticFrames_ = 0;
+    bool    haveCursor_          = false;
+    int     gpStaticFrames_      = 0;
+    int     gpPitchStaticFrames_ = 0;
 };
 
 // ============================================================================
@@ -536,9 +551,10 @@ public:
     static constexpr float kPi      = FreeCam::kPi;
     static constexpr float kDeg2Rad = FreeCam::kDeg2Rad;
     static constexpr float kRad2Deg = FreeCam::kRad2Deg;
-    static constexpr float kMinDist = 0.45f;
-    static constexpr float kMaxDist = 6.0f;
-    static constexpr float kPivotZ  = 0.85f;
+    static constexpr float kMinDist     = 0.45f;
+    static constexpr float kMaxDist     = 6.0f;
+    static constexpr float kPivotZ      = 0.85f;
+    static constexpr float kMaxPitchRad = 89.8f * kDeg2Rad;
 
     bool isActive() const { return active_; }
     float distance() const { return dist_; }
@@ -558,12 +574,13 @@ public:
 
     void disable() {
         destroyScriptCam();
-        active_         = false;
-        verified_       = false;
-        haveGpRot_      = false;
-        haveCursor_     = false;
-        gpStaticFrames_ = 0;
-        blendAlpha_     = 1.0f;
+        active_              = false;
+        verified_            = false;
+        haveGpRot_           = false;
+        haveCursor_          = false;
+        gpStaticFrames_      = 0;
+        gpPitchStaticFrames_ = 0;
+        blendAlpha_          = 1.0f;
     }
 
     void tick(float dtSec, const Vector3& sceneCenter, bool rotIsDegrees, bool allowLookInput) {
@@ -575,19 +592,28 @@ public:
         float dPitchRad = 0.0f;
 
         const Vector3 gpRot = nat::getGameplayCamRot(2);
-        bool gpMoved = false;
+        bool gpYawMoved   = false;
+        bool gpPitchMoved = false;
         if (haveGpRot_ && std::isfinite(gpRot.x + gpRot.z)) {
             const float rawDYaw   = wrap180(toDeg(gpRot.z, rotIsDegrees) - toDeg(lastGpRot_.z, rotIsDegrees));
             const float rawDPitch = toDeg(gpRot.x, rotIsDegrees) - toDeg(lastGpRot_.x, rotIsDegrees);
-            if (std::fabs(rawDYaw) > 1e-4f || std::fabs(rawDPitch) > 1e-4f) {
-                gpMoved         = true;
+            if (std::fabs(rawDYaw) > 1e-4f) {
+                gpYawMoved      = true;
                 gpStaticFrames_ = 0;
                 if (allowLookInput) {
-                    dYawRad   += rawDYaw * kDeg2Rad;
+                    dYawRad += rawDYaw * kDeg2Rad;
+                }
+            } else if (gpStaticFrames_ < 100) {
+                ++gpStaticFrames_;
+            }
+            if (std::fabs(rawDPitch) > 1e-4f) {
+                gpPitchMoved         = true;
+                gpPitchStaticFrames_ = 0;
+                if (allowLookInput) {
                     dPitchRad += rawDPitch * kDeg2Rad;
                 }
-            } else {
-                if (gpStaticFrames_ < 100) ++gpStaticFrames_;
+            } else if (gpPitchStaticFrames_ < 100) {
+                ++gpPitchStaticFrames_;
             }
         }
         lastGpRot_ = gpRot;
@@ -595,7 +621,9 @@ public:
 
         POINT pt{};
         if (GetCursorPos(&pt)) {
-            if (haveCursor_ && !gpMoved && gpStaticFrames_ >= 6 && allowLookInput) {
+            const bool needYawFallback   = !gpYawMoved && gpStaticFrames_ >= 6;
+            const bool needPitchFallback = !gpPitchMoved && gpPitchStaticFrames_ >= 2;
+            if (haveCursor_ && (needYawFallback || needPitchFallback) && allowLookInput) {
                 const int dx = pt.x - lastCursor_.x;
                 const int dy = pt.y - lastCursor_.y;
                 if ((dx != 0 || dy != 0) && std::abs(dx) < 350 && std::abs(dy) < 350) {
@@ -606,8 +634,12 @@ public:
                                           fgPid == GetCurrentProcessId());
                     if (focused) {
                         constexpr float kMouseRadPerPx = 0.0032f;
-                        dYawRad   -= static_cast<float>(dx) * kMouseRadPerPx;
-                        dPitchRad -= static_cast<float>(dy) * kMouseRadPerPx;
+                        if (needYawFallback) {
+                            dYawRad -= static_cast<float>(dx) * kMouseRadPerPx;
+                        }
+                        if (needPitchFallback) {
+                            dPitchRad -= static_cast<float>(dy) * kMouseRadPerPx;
+                        }
                     }
                 }
             }
@@ -616,7 +648,7 @@ public:
         }
 
         yawRad_   = wrapPi(yawRad_ + dYawRad);
-        pitchRad_ = std::clamp(pitchRad_ + dPitchRad, -1.42f, 1.42f);
+        pitchRad_ = std::clamp(pitchRad_ + dPitchRad, -kMaxPitchRad, kMaxPitchRad);
 
         // ---- 2. Smooth distance zoom & orbit position around scene pivot ----
         const float smooth = 1.0f - std::exp(-dt * 14.0f);
@@ -629,13 +661,11 @@ public:
         const Vector3 fwd{-sy * cp, cy * cp, sp};
 
         const Vector3 pivot{sceneCenter.x, sceneCenter.y, sceneCenter.z + kPivotZ};
-        Vector3 desiredPos{
+        const Vector3 desiredPos{
             pivot.x - fwd.x * dist_,
             pivot.y - fwd.y * dist_,
             pivot.z - fwd.z * dist_,
         };
-        const float minZ = sceneCenter.z + 0.08f;
-        if (desiredPos.z < minZ) desiredPos.z = minZ;
 
         if (blendAlpha_ < 1.0f) {
             blendAlpha_ = std::min(1.0f, blendAlpha_ + dt * 6.5f);
@@ -712,15 +742,16 @@ private:
         fov_     = (std::isfinite(gpFov) && gpFov >= 25.0f && gpFov <= 100.0f) ? gpFov : 52.0f;
 
         yawRad_     = wrapPi(toRad(gpRot.z, rotIsDegrees));
-        pitchRad_   = std::clamp(toRad(gpRot.x, rotIsDegrees), -1.42f, 1.42f);
+        pitchRad_   = std::clamp(toRad(gpRot.x, rotIsDegrees), -kMaxPitchRad, kMaxPitchRad);
         startPos_   = gpPos;
         camPos_     = gpPos;
         blendAlpha_ = 0.0f;
 
-        lastGpRot_      = gpRot;
-        haveGpRot_      = true;
-        haveCursor_     = false;
-        gpStaticFrames_ = 0;
+        lastGpRot_           = gpRot;
+        haveGpRot_           = true;
+        haveCursor_          = false;
+        gpStaticFrames_      = 0;
+        gpPitchStaticFrames_ = 0;
 
         candidates_[0] = joaat("DEFAULT_SCRIPTED_CAMERA");
         candidates_[1] = joaat("DEFAULT_SCRIPTED_FLY_CAMERA");
@@ -788,8 +819,9 @@ private:
     Vector3   lastGpRot_{};
     bool      haveGpRot_      = false;
     POINT     lastCursor_{};
-    bool      haveCursor_     = false;
-    int       gpStaticFrames_ = 0;
+    bool      haveCursor_          = false;
+    int       gpStaticFrames_      = 0;
+    int       gpPitchStaticFrames_ = 0;
 };
 
 }  // namespace ostim

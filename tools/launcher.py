@@ -11,6 +11,9 @@ Features:
     plus incremental .oanim manifest cache reuse in convert_ostim.py.
   - Thread-safe live progress bar (MB/s download speed, extraction, clip conversion),
     safe cancellation, and collapsible log panel.
+  - Strict one-button Install / Update: already-installed packs are auto-checked,
+    OStimGTA.asi is auto-updated from GitHub Releases (SHA-256 verified), and pack
+    download/conversion is skipped entirely when nothing changed.
   - PyInstaller --onefile ready (multiprocessing.freeze_support()).
 """
 
@@ -18,6 +21,7 @@ from __future__ import annotations
 
 import ctypes
 import glob
+import hashlib
 import json
 import locale
 import multiprocessing
@@ -58,8 +62,10 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 APP_TITLE = "OStimGTA Installer"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.5.0"
 VICEHOOK_RELEASES_URL = "https://github.com/0x000NULL/vicehook/releases"
+OSTIMGTA_RELEASES_API = "https://api.github.com/repos/charleskleinman/OStimGTA/releases/latest"
+ASI_NAME = "OStimGTA.asi"
 USER_AGENT = f"OStimGTA-Installer/{APP_VERSION}"
 
 # OStim Dark Palette
@@ -300,10 +306,14 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "vh_found": "ViceHook.dll найден",
         "vh_missing": "ViceHook.dll не найден",
         "vh_download": "Скачать ViceHook ↗",
-        "asi_install_cb": "Установить / обновить OStimGTA.asi в папку модов",
+        "asi_install_cb": "Установить / обновить OStimGTA.asi",
+        "asi_checking": "Проверка обновлений OStimGTA.asi…",
+        "asi_gh_available": "Доступен v{ver} (GitHub)",
+        "asi_gh_current": "Актуален v{ver} (GitHub)",
+        "asi_local_only": "GitHub недоступен — будет использован OStimGTA.asi рядом с установщиком",
+        "asi_unavailable": "GitHub недоступен, OStimGTA.asi рядом с установщиком нет",
         "asi_found_in_mods": "OStimGTA.asi уже в папке модов",
-        "asi_not_bundled": "OStimGTA.asi не найден рядом с лончером (скопируйте вручную в mods\\)",
-        "asi_bundled_ok": "OStimGTA.asi найден рядом с лончером",
+        "reconvert_cb": "Переконвертировать заново",
         "sec_packs": "2. Паки анимаций",
         "preset_base": "База (1 клик, ~10 сек)",
         "preset_rec": "Рекомендуемый",
@@ -324,10 +334,13 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "tip_page": "Открыть страницу мода",
         "summary_fmt": "Выбрано паков: {n}  •  ~{scenes:,} сцен  •  ~{mb} МБ скачивания",
         "sec_install": "3. Установка и прогресс",
-        "btn_install": "Установить / Обновить выбранное",
+        "btn_install": "Установить / Обновить",
         "btn_cancel": "Отмена",
         "btn_clear_cache": "Очистить кэш ({size})",
-        "status_ready": "Готово к установке. Выберите паки и нажмите «Установить».",
+        "asi_hash_mismatch": "Ошибка проверки SHA-256 OStimGTA.asi!",
+        "status_asi_only_done": "Готово! OStimGTA.asi обновлён (паки уже установлены)",
+        "status_asi_only_current": "Готово! OStimGTA.asi уже актуален (паки уже установлены)",
+        "status_ready": "Готово. Нажмите «Установить / Обновить».",
         "status_cancelling": "Отмена операции…",
         "status_cancelled": "Установка отменена.",
         "status_done": "Готово! Установлено сцен: {scenes:,} за {sec:.1f} сек.",
@@ -356,10 +369,14 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "vh_found": "ViceHook.dll found",
         "vh_missing": "ViceHook.dll not found",
         "vh_download": "Download ViceHook ↗",
-        "asi_install_cb": "Install / update OStimGTA.asi into mods folder",
+        "asi_install_cb": "Install / update OStimGTA.asi",
+        "asi_checking": "Checking for OStimGTA.asi updates…",
+        "asi_gh_available": "Available v{ver} (GitHub)",
+        "asi_gh_current": "Up to date v{ver} (GitHub)",
+        "asi_local_only": "GitHub unreachable — bundled OStimGTA.asi will be used",
+        "asi_unavailable": "GitHub unreachable and no bundled OStimGTA.asi",
         "asi_found_in_mods": "OStimGTA.asi is already in mods folder",
-        "asi_not_bundled": "OStimGTA.asi not found next to launcher (copy manually to mods\\)",
-        "asi_bundled_ok": "OStimGTA.asi found next to launcher",
+        "reconvert_cb": "Re-convert from scratch",
         "sec_packs": "2. Animation Packs",
         "preset_base": "Base (1-Click, ~10s)",
         "preset_rec": "Recommended",
@@ -380,10 +397,13 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "tip_page": "Open mod page in browser",
         "summary_fmt": "Selected packs: {n}  •  ~{scenes:,} scenes  •  ~{mb} MB download",
         "sec_install": "3. Install & Progress",
-        "btn_install": "Install / Update Selected",
+        "btn_install": "Install / Update",
         "btn_cancel": "Cancel",
         "btn_clear_cache": "Clear Cache ({size})",
-        "status_ready": "Ready. Select packs and click Install / Update.",
+        "asi_hash_mismatch": "OStimGTA.asi SHA-256 verification failed!",
+        "status_asi_only_done": "Done! OStimGTA.asi updated (packs already installed)",
+        "status_asi_only_current": "Done! OStimGTA.asi is already up to date (packs already installed)",
+        "status_ready": "Ready. Click Install / Update.",
         "status_cancelling": "Cancelling…",
         "status_cancelled": "Installation cancelled.",
         "status_done": "Done! Installed {scenes:,} scenes in {sec:.1f}s.",
@@ -506,6 +526,7 @@ def find_bundled_asi() -> Optional[str]:
     app_dir = get_app_dir()
     candidates = [
         os.path.join(app_dir, "OStimGTA.asi"),
+        os.path.join(os.path.dirname(app_dir), "OStimGTA.asi"),
         os.path.join(os.path.dirname(app_dir), "dist", "OStimGTA.asi"),
         os.path.join(os.path.dirname(app_dir), "build", "Release", "OStimGTA.asi"),
     ]
@@ -513,6 +534,17 @@ def find_bundled_asi() -> Optional[str]:
         if os.path.isfile(c):
             return os.path.abspath(c)
     return None
+
+
+def compute_file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(131072)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
 
 
 def compute_dir_size(path: str) -> int:
@@ -545,6 +577,80 @@ def is_pack_installed(mods_dir: str, pack_id: str) -> bool:
             if fn.lower().endswith(".json"):
                 return True
     return False
+
+
+def get_installed_packs(mods_dir: str) -> Set[str]:
+    """Packs present in <mods>/OStimGTA/data/scenes/ (only if animations/manifest.json exists)."""
+    if not mods_dir:
+        return set()
+    out_dir = os.path.join(mods_dir, "OStimGTA")
+    if not os.path.isfile(os.path.join(out_dir, "animations", "manifest.json")):
+        return set()
+    scenes_root = os.path.join(out_dir, "data", "scenes")
+    if not os.path.isdir(scenes_root):
+        return set()
+    found: Set[str] = set()
+    try:
+        for entry in os.listdir(scenes_root):
+            if entry in PACK_BY_ID and is_pack_installed(mods_dir, entry):
+                found.add(entry)
+    except OSError:
+        pass
+    return found
+
+
+def _http_get_bytes(url: str, timeout: float) -> bytes:
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
+    if requests is not None:
+        r = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+        r.raise_for_status()
+        return r.content
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def fetch_ostimgta_release(timeout: float = 4.0) -> Optional[Dict[str, object]]:
+    """Query GitHub latest OStimGTA release: tag, OStimGTA.asi URL and expected SHA-256.
+
+    Returns None if GitHub is unreachable; dict with asi_url=None if no .asi asset.
+    """
+    try:
+        data = json.loads(_http_get_bytes(OSTIMGTA_RELEASES_API, timeout).decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    tag = str(data.get("tag_name") or "")
+    info: Dict[str, object] = {
+        "tag": tag,
+        "version": tag.lstrip("vV"),
+        "asi_url": None,
+        "asi_size": None,
+        "asi_sha256": None,
+    }
+    sums_url: Optional[str] = None
+    for asset in data.get("assets", []) or []:
+        name = str(asset.get("name", ""))
+        if name.lower() == ASI_NAME.lower():
+            info["asi_url"] = asset.get("browser_download_url")
+            info["asi_size"] = asset.get("size")
+            digest = str(asset.get("digest") or "")
+            if digest.lower().startswith("sha256:"):
+                info["asi_sha256"] = digest.split(":", 1)[1].strip().lower()
+        elif name.lower() == "sha256sums.txt":
+            sums_url = asset.get("browser_download_url")
+    if sums_url and info["asi_url"]:
+        try:
+            txt = _http_get_bytes(str(sums_url), timeout).decode("utf-8", errors="replace")
+            for line in txt.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[-1].lstrip("*").lower() == ASI_NAME.lower():
+                    h = parts[0].lower()
+                    if len(h) == 64:
+                        info["asi_sha256"] = h
+                    break
+        except Exception:
+            pass
+    return info
 
 
 def resolve_github_release_url(item: DownloadItem, log_cb: Callable[[str], None]) -> str:
@@ -813,6 +919,8 @@ class OStimLauncherApp:
         self.lang = detect_default_language()
         self.cache_root = get_cache_root()
         self.bundled_asi = find_bundled_asi()
+        self.gh_release: Optional[Dict[str, object]] = None
+        self.gh_check_done = False
 
         self.is_running = False
         self.cancel_event = threading.Event()
@@ -825,14 +933,15 @@ class OStimLauncherApp:
         self.pack_row_widgets: Dict[str, Dict[str, tk.Widget]] = {}
 
         self.mods_dir_var = tk.StringVar(value=detect_default_mods_dir())
-        self.install_asi_var = tk.BooleanVar(value=bool(self.bundled_asi))
+        self.install_asi_var = tk.BooleanVar(value=True)
+        self.reconvert_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="")
         self.progress_var = tk.DoubleVar(value=0.0)
 
         self._setup_window()
         self._setup_styles()
         self._build_ui()
-        self._apply_preset("recommended")
+        self._sync_packs_from_mods_dir(fallback_preset="recommended")
         self._refresh_texts()
         self._refresh_env_indicators()
         self._refresh_pack_statuses()
@@ -841,6 +950,9 @@ class OStimLauncherApp:
         self.mods_dir_var.trace_add("write", lambda *_: self._on_mods_dir_changed())
         self.root.after(80, self._poll_ui_queue)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        # Background GitHub release check (4s timeout)
+        threading.Thread(target=self._bg_check_github_release, daemon=True).start()
 
     def tr(self, key: str, **kwargs) -> str:
         s = STRINGS[self.lang].get(key, key)
@@ -1027,9 +1139,12 @@ class OStimLauncherApp:
         self.lbl_vh_link.bind("<Button-1>", lambda _e: webbrowser.open(VICEHOOK_RELEASES_URL))
         self.lbl_vh_link.pack(side="left", padx=(0, 18))
 
-        # ASI checkbox / status
+        # ASI checkbox + live GitHub/local status
+        asi_box = tk.Frame(ind_row, bg=BG_CARD)
+        asi_box.pack(side="right")
+
         self.chk_asi = tk.Checkbutton(
-            ind_row,
+            asi_box,
             text="",
             variable=self.install_asi_var,
             bg=BG_CARD,
@@ -1039,11 +1154,10 @@ class OStimLauncherApp:
             activeforeground=TEXT_PRIMARY,
             font=("Segoe UI", 9),
         )
-        self.lbl_asi_status = tk.Label(ind_row, text="", bg=BG_CARD, fg=TEXT_SECONDARY, font=("Segoe UI", 9))
-        if self.bundled_asi:
-            self.chk_asi.pack(side="right")
-        else:
-            self.lbl_asi_status.pack(side="right")
+        self.chk_asi.pack(side="left", padx=(0, 8))
+
+        self.lbl_asi_status = tk.Label(asi_box, text="", bg=BG_CARD, fg=TEXT_SECONDARY, font=("Segoe UI", 9))
+        self.lbl_asi_status.pack(side="left")
 
         # ---- Section 2: Animation Packs ----
         card2 = tk.Frame(outer, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=10)
@@ -1202,7 +1316,21 @@ class OStimLauncherApp:
 
         self.btn_cancel = self._make_btn(act_row, "", self._cancel_install, fg=COLOR_RED)
         self.btn_cancel.configure(state="disabled")
-        self.btn_cancel.pack(side="left", padx=(0, 8))
+        self.btn_cancel.pack(side="left", padx=(0, 10))
+
+        self.chk_reconvert = tk.Checkbutton(
+            act_row,
+            text="",
+            variable=self.reconvert_var,
+            bg=BG_CARD,
+            fg=TEXT_SECONDARY,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        self.chk_reconvert.pack(side="left", padx=(0, 8))
 
         self.btn_toggle_log = self._make_btn(act_row, "", self._toggle_log, small=True)
         self.btn_toggle_log.pack(side="right")
@@ -1273,6 +1401,7 @@ class OStimLauncherApp:
         self.btn_preset_rec.configure(text=self.tr("preset_rec"))
         self.btn_preset_all.configure(text=self.tr("preset_all"))
         self.btn_install.configure(text=self.tr("btn_install"))
+        self.chk_reconvert.configure(text=self.tr("reconvert_cb"))
         self.btn_cancel.configure(text=self.tr("btn_cancel"))
         self.btn_toggle_log.configure(text=self.tr("log_hide") if self.log_visible else self.tr("log_show"))
 
@@ -1286,7 +1415,23 @@ class OStimLauncherApp:
             self.status_var.set(self.tr("status_ready"))
         self._update_summary()
 
+    def _bg_check_github_release(self) -> None:
+        info = fetch_ostimgta_release(timeout=4.0)
+        self._emit("gh_release", info)
+
+    def _sync_packs_from_mods_dir(self, fallback_preset: Optional[str] = None) -> None:
+        mods_dir = self.mods_dir_var.get().strip()
+        installed = get_installed_packs(mods_dir)
+        if installed:
+            selected = installed | {"OStim"}
+            for pk in PACK_CATALOG:
+                self.pack_vars[pk.pack_id].set(pk.required or pk.pack_id in selected)
+            self._update_summary()
+        elif fallback_preset:
+            self._apply_preset(fallback_preset)
+
     def _on_mods_dir_changed(self) -> None:
+        self._sync_packs_from_mods_dir()
         self._refresh_env_indicators()
         self._refresh_pack_statuses()
 
@@ -1306,12 +1451,31 @@ class OStimLauncherApp:
             if not self.lbl_vh_link.winfo_ismapped():
                 self.lbl_vh_link.pack(side="left", padx=(0, 18))
 
-        if not self.bundled_asi:
-            asi_in_mods = bool(mods_dir) and os.path.isfile(os.path.join(mods_dir, "OStimGTA.asi"))
-            if asi_in_mods:
-                self.lbl_asi_status.configure(text=self.tr("asi_found_in_mods"), fg=COLOR_GREEN)
+        dst_asi = os.path.join(mods_dir, ASI_NAME) if mods_dir else ""
+        asi_in_mods = bool(dst_asi) and os.path.isfile(dst_asi)
+        self.bundled_asi = find_bundled_asi()
+
+        if not self.gh_check_done:
+            self.lbl_asi_status.configure(text=self.tr("asi_checking"), fg=TEXT_SECONDARY)
+        elif self.gh_release and self.gh_release.get("asi_url"):
+            ver = str(self.gh_release.get("version") or self.gh_release.get("tag") or "?")
+            gh_sha = str(self.gh_release.get("asi_sha256") or "").lower()
+            is_current = False
+            if asi_in_mods and gh_sha:
+                try:
+                    is_current = compute_file_sha256(dst_asi) == gh_sha
+                except OSError:
+                    is_current = False
+            if is_current:
+                self.lbl_asi_status.configure(text=self.tr("asi_gh_current", ver=ver), fg=COLOR_GREEN)
             else:
-                self.lbl_asi_status.configure(text=self.tr("asi_not_bundled"), fg=COLOR_AMBER)
+                self.lbl_asi_status.configure(text=self.tr("asi_gh_available", ver=ver), fg=COLOR_CYAN)
+        elif self.bundled_asi:
+            self.lbl_asi_status.configure(text=self.tr("asi_local_only"), fg=COLOR_AMBER)
+        elif asi_in_mods:
+            self.lbl_asi_status.configure(text=self.tr("asi_found_in_mods"), fg=COLOR_GREEN)
+        else:
+            self.lbl_asi_status.configure(text=self.tr("asi_unavailable"), fg=COLOR_AMBER)
 
     def _refresh_pack_statuses(self) -> None:
         mods_dir = self.mods_dir_var.get().strip()
@@ -1431,14 +1595,14 @@ class OStimLauncherApp:
         state = "disabled" if busy else "normal"
         self.btn_install.configure(state=state, bg=ACCENT_DISABLED if busy else ACCENT)
         self.btn_cancel.configure(state="normal" if busy else "disabled")
+        self.chk_reconvert.configure(state=state)
         self.btn_browse.configure(state=state)
         self.btn_clear_cache.configure(state=state)
         self.btn_preset_base.configure(state=state)
         self.btn_preset_rec.configure(state=state)
         self.btn_preset_all.configure(state=state)
         self.ent_mods.configure(state=state)
-        if self.bundled_asi:
-            self.chk_asi.configure(state=state)
+        self.chk_asi.configure(state=state)
         for pk in PACK_CATALOG:
             w = self.pack_row_widgets[pk.pack_id]
             w["cb"].configure(state="disabled" if (busy or pk.required) else "normal")
@@ -1468,7 +1632,13 @@ class OStimLauncherApp:
 
         worker = threading.Thread(
             target=self._install_worker,
-            args=(mods_dir, selected_ids, dict(self.local_archives), bool(self.install_asi_var.get())),
+            args=(
+                mods_dir,
+                selected_ids,
+                dict(self.local_archives),
+                bool(self.install_asi_var.get()),
+                bool(self.reconvert_var.get()),
+            ),
             daemon=True,
         )
         worker.start()
@@ -1541,29 +1711,152 @@ class OStimLauncherApp:
                 json.dump({"key": item.key, "ts": time.time()}, mf)
         self._emit("progress", (p_end, f"Ready: {display_name}"))
 
+    def _install_or_update_asi(self, mods_dir: str) -> bool:
+        """Install or update OStimGTA.asi from GitHub Releases (with local fallback & SHA-256 check).
+
+        Returns True if OStimGTA.asi was written/updated, False if already up to date or skipped.
+        """
+        dst_asi = os.path.join(mods_dir, ASI_NAME)
+        existing_hash = compute_file_sha256(dst_asi) if os.path.isfile(dst_asi) else None
+        local_asi = find_bundled_asi()
+        local_hash = compute_file_sha256(local_asi) if (local_asi and os.path.isfile(local_asi)) else None
+
+        rel = fetch_ostimgta_release(timeout=4.0)
+        if rel is not None:
+            self._emit("gh_release", rel)
+        elif self.gh_release is not None:
+            rel = self.gh_release
+
+        if rel and rel.get("asi_url"):
+            gh_url = str(rel["asi_url"])
+            gh_sha = str(rel.get("asi_sha256") or "").lower() or None
+            gh_ver = str(rel.get("version") or rel.get("tag") or "latest")
+
+            if existing_hash and gh_sha and existing_hash == gh_sha:
+                self._emit("log", f"[ASI] OStimGTA.asi уже актуален (v{gh_ver}, SHA-256: {existing_hash[:16]}...)")
+                return False
+
+            if local_asi and local_hash and gh_sha and local_hash == gh_sha:
+                tmp_dst = dst_asi + ".tmp"
+                shutil.copy2(local_asi, tmp_dst)
+                copied_hash = compute_file_sha256(tmp_dst)
+                if copied_hash != gh_sha:
+                    try:
+                        os.remove(tmp_dst)
+                    except OSError:
+                        pass
+                    raise RuntimeError(self.tr("asi_hash_mismatch"))
+                os.replace(tmp_dst, dst_asi)
+                self._emit("log", f"[ASI] Установлен OStimGTA.asi v{gh_ver} (локальный, SHA-256 проверен: {copied_hash})")
+                return True
+
+            self._emit("log", f"[ASI] Скачивание OStimGTA.asi v{gh_ver} <- {gh_url}")
+            tmp_dst = dst_asi + ".tmp"
+
+            def on_asi_dl(done_b: int, tot_b: Optional[int], speed: float) -> None:
+                done_mb = done_b / (1024 * 1024)
+                if tot_b and tot_b > 0:
+                    tot_str = f"{tot_b / (1024 * 1024):.1f} MB"
+                    msg = self.tr("dl_status", name=ASI_NAME, done=done_mb, tot=tot_str, speed=speed)
+                else:
+                    msg = self.tr("dl_status_unk", name=ASI_NAME, done=done_mb, speed=speed)
+                self._emit("progress", (3.0, msg))
+
+            try:
+                download_file_stream(gh_url, tmp_dst, on_asi_dl, self.cancel_event)
+                dl_hash = compute_file_sha256(tmp_dst)
+                if gh_sha and dl_hash != gh_sha:
+                    raise RuntimeError(self.tr("asi_hash_mismatch"))
+                if existing_hash and dl_hash == existing_hash:
+                    try:
+                        os.remove(tmp_dst)
+                    except OSError:
+                        pass
+                    self._emit("log", f"[ASI] OStimGTA.asi уже актуален (v{gh_ver}, SHA-256: {dl_hash[:16]}...)")
+                    return False
+                os.replace(tmp_dst, dst_asi)
+                self._emit(
+                    "log",
+                    f"[ASI] Обновлён OStimGTA.asi v{gh_ver} (GitHub) -> {dst_asi} "
+                    f"({os.path.getsize(dst_asi):,} bytes, SHA-256: {dl_hash})",
+                )
+                return True
+            except Exception:
+                if os.path.exists(tmp_dst):
+                    try:
+                        os.remove(tmp_dst)
+                    except OSError:
+                        pass
+                raise
+
+        # GitHub unreachable or no .asi asset in latest release -> fallback to local OStimGTA.asi
+        if local_asi and local_hash:
+            if existing_hash == local_hash:
+                self._emit("log", f"[ASI] OStimGTA.asi уже актуален (SHA-256: {existing_hash[:16]}...)")
+                return False
+            tmp_dst = dst_asi + ".tmp"
+            shutil.copy2(local_asi, tmp_dst)
+            copied_hash = compute_file_sha256(tmp_dst)
+            if copied_hash != local_hash:
+                try:
+                    os.remove(tmp_dst)
+                except OSError:
+                    pass
+                raise RuntimeError(self.tr("asi_hash_mismatch"))
+            os.replace(tmp_dst, dst_asi)
+            self._emit(
+                "log",
+                f"[ASI] Установлен локальный OStimGTA.asi -> {dst_asi} "
+                f"({os.path.getsize(dst_asi):,} bytes, SHA-256: {copied_hash})",
+            )
+            return True
+
+        if existing_hash:
+            self._emit("log", "[ASI] GitHub недоступен; оставлен существующий OStimGTA.asi в папке модов.")
+        else:
+            self._emit("log", "[ASI] Предупреждение: GitHub недоступен и локальный OStimGTA.asi не найден.")
+        return False
+
     def _install_worker(
         self,
         mods_dir: str,
         selected_ids: List[str],
         local_archives: Dict[str, str],
-        copy_asi: bool,
+        install_asi: bool,
+        reconvert: bool,
     ) -> None:
         try:
             os.makedirs(mods_dir, exist_ok=True)
             out_dir = os.path.join(mods_dir, "OStimGTA")
+
+            # 1. Install / update OStimGTA.asi from GitHub Releases (or local fallback)
+            asi_updated = False
+            if install_asi:
+                asi_updated = self._install_or_update_asi(mods_dir)
+
+            # 2. Smart pack skip: if exact same pack set is already installed and reconvert is off
+            installed_packs = get_installed_packs(mods_dir)
+            selected_set = set(selected_ids)
+            if (
+                not reconvert
+                and not local_archives
+                and len(installed_packs) > 0
+                and selected_set == installed_packs
+            ):
+                self._emit(
+                    "log",
+                    f"[Packs] Паки уже установлены ({', '.join(sorted(installed_packs))}) — скачивание и конвертация пропущены.",
+                )
+                self._emit("done_asi_only", (asi_updated, out_dir))
+                return
+
             zips_dir = os.path.join(self.cache_root, "zips")
             base_cache = os.path.join(self.cache_root, "OStimNG")
             packs_cache = os.path.join(self.cache_root, "packs")
             os.makedirs(zips_dir, exist_ok=True)
             os.makedirs(packs_cache, exist_ok=True)
 
-            # Copy OStimGTA.asi if requested & available
-            if copy_asi and self.bundled_asi and os.path.isfile(self.bundled_asi):
-                dst_asi = os.path.join(mods_dir, "OStimGTA.asi")
-                shutil.copy2(self.bundled_asi, dst_asi)
-                self._emit("log", f"[ASI] Installed OStimGTA.asi -> {dst_asi}")
-
-            # Build download/extract queue (0% -> 45% of progress bar)
+            # Build download/extract queue (5% -> 45% of progress bar)
             jobs: List[Tuple[DownloadItem, str, str, Optional[str]]] = []
             need_ap = False
             for pid in selected_ids:
@@ -1589,8 +1882,8 @@ class OStimLauncherApp:
             for idx, (dl_item, dest_dir, label, local_arc) in enumerate(jobs):
                 if self.cancel_event.is_set():
                     raise convert_ostim.ConversionCancelled("Cancelled")
-                p0 = (idx / total_jobs) * 45.0
-                p1 = ((idx + 1) / total_jobs) * 45.0
+                p0 = 5.0 + (idx / total_jobs) * 40.0
+                p1 = 5.0 + ((idx + 1) / total_jobs) * 40.0
                 self._ensure_download_and_extract(dl_item, dest_dir, label, zips_dir, p0, p1, local_arc)
 
             ref_data = find_ostimng_data_dir(base_cache)
@@ -1620,9 +1913,10 @@ class OStimLauncherApp:
                 ref_data=ref_data,
                 packs_dir=packs_cache,
                 out_dir=out_dir,
-                enabled_packs=set(selected_ids),
+                enabled_packs=selected_set,
                 progress_cb=on_conv_progress,
                 log_cb=lambda line: self._emit("log", line),
+                force=reconvert,
                 cancel_event=self.cancel_event,
             )
             self._emit("done", (out_dir, result))
@@ -1638,10 +1932,24 @@ class OStimLauncherApp:
                 kind, payload = self.ui_queue.get_nowait()
                 if kind == "log":
                     self._append_log(str(payload))
+                elif kind == "gh_release":
+                    self.gh_release = payload  # type: ignore
+                    self.gh_check_done = True
+                    self._refresh_env_indicators()
                 elif kind == "progress":
                     pct, msg = payload  # type: ignore
                     self.progress_var.set(float(pct))
                     self.status_var.set(str(msg))
+                elif kind == "done_asi_only":
+                    asi_updated, _out_dir = payload  # type: ignore
+                    self.progress_var.set(100.0)
+                    msg = self.tr("status_asi_only_done" if asi_updated else "status_asi_only_current")
+                    self.status_var.set(msg)
+                    self._append_log(f"[Done] {msg}")
+                    self._set_controls_busy(False)
+                    self._refresh_env_indicators()
+                    self._refresh_pack_statuses()
+                    self._refresh_cache_button()
                 elif kind == "done":
                     out_dir, result = payload  # type: ignore
                     self.progress_var.set(100.0)

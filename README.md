@@ -1,4 +1,4 @@
-# OStimGTA v1.0.0 — OStim Standalone for Grand Theft Auto VI (1.0.2.1)
+# OStimGTA v1.5.0 — OStim Standalone for Grand Theft Auto VI (1.0.2.1)
 
 **OStimGTA** is a native C++20 ViceHook plugin for **Grand Theft Auto VI (Xbox Series build `1.0.2.1`)** running under **VODKA / Larp / VIctory / Darner**. It brings the **OStim Standalone** scene graph, real-time `.oanim` skeleton retargeting engine, 3D XAudio2 sound mixer, native facial animation, safe MetaPed undressing/anatomy customization, saved actors, FreeCam, and a full 2D overlay UI to GTA VI.
 
@@ -106,7 +106,7 @@ See [NOTICE.md](NOTICE.md) for full third-party licenses and credits (ViceHook, 
 
 ## Краткое описание на русском
 
-**OStimGTA v1.0.0** — нативный C++20 плагин ViceHook для **GTA VI (сборка Xbox Series `1.0.2.1` под VODKA / Larp / VIctory / Darner)**, переносящий граф сцен OStim Standalone, ретаргетинг скелета `.oanim`, 3D-аудио (XAudio2), нативную мимику, безопасное раздевание и кастомизацию анатомии MetaPed.
+**OStimGTA v1.5.0** — нативный C++20 плагин ViceHook для **GTA VI (сборка Xbox Series `1.0.2.1` под VODKA / Larp / VIctory / Darner)**, переносящий граф сцен OStim Standalone, ретаргетинг скелета `.oanim`, 3D-аудио (XAudio2), нативную мимику, безопасное раздевание и кастомизацию анатомии MetaPed.
 
 ### Основные возможности
 - **До 5 504 сцен из 10 паков анимаций**, поддержка сцен **1P / 2P / 3P+**, авто-режим (AI Director) и сканер мебели.
@@ -123,3 +123,10 @@ See [NOTICE.md](NOTICE.md) for full third-party licenses and credits (ViceHook, 
 - **Требования:** GTA VI Xbox Series `1.0.2.1` (VODKA / Larp / VIctory / Darner) и **ViceHook `>= 0.3.2`** (совместим с официальным `0.9.x` и форком `0.3.4` из Kerosene; `BodyDetails.asi` и `Kerosene.asi` не обязательны).
 - **Установка:** распакуйте архив и запустите **`OStimGTA_Installer.exe`**. Установщик сам найдёт папку `mods\` (например, `%LOCALAPPDATA%\VODKA\mods`), скопирует `OStimGTA.asi`, скачает выбранные вами паки напрямую с официальных страниц GitHub и сконвертирует их в `mods\OStimGTA\`.
 - **Клавиши по умолчанию:** `;` *(Ж)* — меню / старт (удержание 1 сек — соло 1P), `End` — завершить сцену, `'` *(Э)* — FreeCam (`Tab`/`O` — FreeFly/Orbit), колесо мыши — зум в обычной камере, `,` / `.` — скорость, `/` — выравнивание 6-DOF + SoS, `K` — поиск сцен, `L` — авто-режим, `P` — Pullout/Climax, `-` — скрыть HUD.
+
+---
+
+## Changelog
+
+- **v1.5.0:** Completely reworked 44-DOF native FaceEngine facial emotions (thanks to VISF for the crExpressions::ProcessAll discovery), fixed oral/blowjob & handjob targeting + mouth opening, unlocked FreeCam downward pitch, and added one-shot auto ground-floor lift.
+- **v1.5.0:** Полностью переработаны нативные 44-DOF эмоции лица (благодарность VISF за находку crExpressions::ProcessAll), исправлены оральные сцены (blowjob) и раскрытие рта, наведение handjob, снято ограничение наклона FreeCam вниз и добавлен авто-подъём сцены от провала в землю.

@@ -1,5 +1,6 @@
-// src/facial_engine.h — 4-layer OStim facial expression resolver (override > event > gaze > underlying),
-// smooth per-ped interpolation, procedural blinking, breathing micro-motion, and GTA VI mood override.
+// src/facial_engine.h — Native Rockstar FaceEngine DOF driver (via crExpressions::ProcessAll 0x0011B580)
+// + 4-layer OStim facial expression resolver (override > event > gaze > underlying),
+// smooth per-ped interpolation, procedural blinking, lip-bite wave, vocal pulses & fallback GTA VI mood.
 #pragma once
 
 #define WIN32_LEAN_AND_MEAN
@@ -7,9 +8,11 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 
@@ -17,8 +20,772 @@
 
 namespace ostim {
 
+// ============================================================================
+//  Native Rockstar FaceEngine Lock-Free DOF Driver (crExpressions::ProcessAll)
+//  - Zero heap allocations, zero thread_local (.tls), pure-C SEH hot path
+//  - Supports up to 4 simultaneous actors (1P / 2P / 3P / 4P)
+// ============================================================================
+namespace face_driver {
+
+static constexpr int      kMaxActors              = 4;
+static constexpr uint32_t kTrackFacialTranslation = 0x364D3BDBu;  // joaat("facialtranslation")
+static constexpr uint32_t kTrackGenericControl    = 0x2DEEFADDu;  // joaat("genericcontrol")
+static constexpr uint32_t kDofJawVec2             = 0xFFA72C3Eu;  // Vec2 [x, y], negative Y opens jaw
+static constexpr uint32_t kFaceEnableControls[2]  = {0xFA019324u, 0x37FA9CFDu};
+static constexpr float    kStageBlendMs           = 450.0f;
+static constexpr float    kPi                     = 3.14159265358979323846f;
+static constexpr float    kTau                    = 6.28318530717958647692f;
+
+// Verified crFrameData 12-byte DOF table entry (crFrame::FindDof 0x1401CFE60)
+struct CrFrameDofEntry {
+    uint32_t idHash;
+    uint32_t trackType;
+    uint8_t  format;
+    uint8_t  pad;
+    uint16_t dwordOffset;
+};
+static_assert(sizeof(CrFrameDofEntry) == 12, "CrFrameDofEntry must be 12 bytes");
+
+enum class FaceMood : uint8_t {
+    Idle            = 0,
+    Kiss            = 1,
+    OralFemaleGiver = 2,
+    OralMaleGiver   = 3,
+    OralReceiver    = 4,
+    Slow            = 5,
+    Fast            = 6,
+    Climax          = 7,
+};
+
+enum class VocalKind : uint8_t {
+    None   = 0,
+    Moan   = 1,
+    Kiss   = 2,
+    Climax = 3,
+    Laugh  = 4,
+};
+
+// 19 unified facial channels expanded into 42 FacialTranslation DOFs + 2 GenericControl flags = 44 DOFs.
+struct FacePose {
+    float jaw_y           = 0.0f;
+    float eye_lid         = 0.0f;
+    float eye_squint      = 0.0f;
+    float brow_inner      = 0.0f;
+    float brow_furrow     = 0.0f;
+    float cheek_lift      = 0.0f;
+    float nose_tension    = 0.0f;
+    float lip_funnel      = 0.0f;
+    float lip_push        = 0.0f;
+    float lip_pucker      = 0.0f;
+    float lip_smile       = 0.0f;
+    float mouth_stretch_l = 0.0f;
+    float mouth_stretch_r = 0.0f;
+    float upper_lip_part  = 0.0f;
+    float lower_lip_part  = 0.0f;
+    float mouth_shape_a   = 0.0f;
+    float mouth_shape_b   = 0.0f;
+    float lip_bite        = 0.0f;
+    float lip_seal        = 0.0f;
+
+    static FacePose lerp(const FacePose& a, const FacePose& b, float t) {
+        const float u = std::clamp(t, 0.0f, 1.0f);
+        auto m = [u](float x, float y) { return x + (y - x) * u; };
+        FacePose r{};
+        r.jaw_y           = m(a.jaw_y,           b.jaw_y);
+        r.eye_lid         = m(a.eye_lid,         b.eye_lid);
+        r.eye_squint      = m(a.eye_squint,      b.eye_squint);
+        r.brow_inner      = m(a.brow_inner,      b.brow_inner);
+        r.brow_furrow     = m(a.brow_furrow,     b.brow_furrow);
+        r.cheek_lift      = m(a.cheek_lift,      b.cheek_lift);
+        r.nose_tension    = m(a.nose_tension,    b.nose_tension);
+        r.lip_funnel      = m(a.lip_funnel,      b.lip_funnel);
+        r.lip_push        = m(a.lip_push,        b.lip_push);
+        r.lip_pucker      = m(a.lip_pucker,      b.lip_pucker);
+        r.lip_smile       = m(a.lip_smile,       b.lip_smile);
+        r.mouth_stretch_l = m(a.mouth_stretch_l, b.mouth_stretch_l);
+        r.mouth_stretch_r = m(a.mouth_stretch_r, b.mouth_stretch_r);
+        r.upper_lip_part  = m(a.upper_lip_part,  b.upper_lip_part);
+        r.lower_lip_part  = m(a.lower_lip_part,  b.lower_lip_part);
+        r.mouth_shape_a   = m(a.mouth_shape_a,   b.mouth_shape_a);
+        r.mouth_shape_b   = m(a.mouth_shape_b,   b.mouth_shape_b);
+        r.lip_bite        = m(a.lip_bite,        b.lip_bite);
+        r.lip_seal        = m(a.lip_seal,        b.lip_seal);
+        return r;
+    }
+
+    struct DofVal {
+        uint32_t id;
+        float    val;
+    };
+
+    // Exact 41 verified FacialTranslation scalar DOFs (33 primary + 8 extra).
+    void fillScalars(DofVal out[41]) const {
+        out[0]  = {0x3CAA0E93u, eye_lid};
+        out[1]  = {0xA2DB6D0Au, eye_lid};
+        out[2]  = {0x91D29CB2u, eye_squint};
+        out[3]  = {0x9DEFBF9Bu, eye_squint};
+        out[4]  = {0x0F6B4EC1u, brow_inner};
+        out[5]  = {0x5992383Au, brow_inner};
+        out[6]  = {0x1EE05830u, brow_furrow};
+        out[7]  = {0x1F12B8C4u, brow_furrow};
+        out[8]  = {0xD280E051u, cheek_lift};
+        out[9]  = {0xD94D3CADu, cheek_lift};
+        out[10] = {0xD5FD2521u, nose_tension};
+        out[11] = {0xDDC94A1Cu, nose_tension};
+        out[12] = {0xEC2033EFu, lip_funnel};
+        out[13] = {0x8004659Du, lip_funnel};
+        out[14] = {0xC560CD5Au, lip_funnel};
+        out[15] = {0x3CCC960Bu, lip_funnel};
+        out[16] = {0x2D4DB96Cu, lip_push};
+        out[17] = {0x7B67F060u, lip_push};
+        out[18] = {0xFAD2D740u, lip_push};
+        out[19] = {0xFE27E5DDu, lip_push};
+        out[20] = {0xEA1ACBAFu, lip_pucker};
+        out[21] = {0xC20A6996u, lip_pucker};
+        out[22] = {0xBC11FCBEu, lip_pucker};
+        out[23] = {0x19D649D2u, lip_pucker};
+        out[24] = {0x922D157Au, lip_smile};
+        out[25] = {0xDAA5FD3Fu, lip_smile};
+        out[26] = {0xD7BEE4C8u, mouth_stretch_l};
+        out[27] = {0xDC5215F2u, mouth_stretch_r};
+        out[28] = {0x69C86D97u, upper_lip_part};
+        out[29] = {0x9E7C5DA4u, upper_lip_part};
+        out[30] = {0x3F1E068Au, lower_lip_part};
+        out[31] = {0x56833078u, lower_lip_part};
+        out[32] = {0xD04D851Cu, mouth_shape_a};
+        out[33] = {0xB4DA2A8Bu, mouth_shape_b};
+        out[34] = {0x993E9DFDu, lip_bite};
+        out[35] = {0xA5B32220u, lip_bite};
+        out[36] = {0x960E1EE5u, -0.78f * lip_bite};
+        out[37] = {0x2B0AAF63u, lip_seal};
+        out[38] = {0x5919A1A2u, lip_seal};
+        out[39] = {0x7C41602Eu, lip_seal};
+        out[40] = {0x9443172Bu, lip_seal};
+    }
+};
+
+struct ActorFaceParams {
+    bool      isFemale       = true;
+    FaceMood  curMood        = FaceMood::Idle;
+    FaceMood  prevMood       = FaceMood::Idle;
+    float     curOralOpen    = 0.0f;
+    float     prevOralOpen   = 0.0f;
+    float     excitement01   = 0.0f;
+    float     speed          = 1.0f;
+    float     intensity      = 1.0f;
+    float     phaseOffset    = 0.0f;
+    uint64_t  transitionMs   = 0;
+    uint64_t  sceneStartMs   = 0;
+};
+
+// Slot state: 0 = Inactive, 1 = Active, 2 = ResetPending (writes zeroed DOFs once on scene end)
+struct alignas(64) ActorFaceSlot {
+    std::atomic<uintptr_t> skelObj{0};
+    std::atomic<uint8_t>   state{0};
+    std::atomic<uint32_t>  seq{0};
+    ActorFaceParams        params{};
+
+    std::atomic<uint64_t>  vocalStartMs{0};
+    std::atomic<uint8_t>   vocalKind{0};
+
+    std::atomic<uint64_t>  hits{0};
+    std::atomic<uint32_t>  lastDofs{0};
+};
+
+inline ActorFaceSlot          g_slots[kMaxActors];
+inline std::atomic<bool>      g_enabled{false};
+inline std::atomic<int>       g_liveSlots{0};
+inline std::atomic<uint32_t>  g_faults{0};
+
+inline float smoothstep01(float x) {
+    const float u = std::clamp(x, 0.0f, 1.0f);
+    return u * u * (3.0f - 2.0f * u);
+}
+
+inline float posMod(float x, float m) {
+    const float r = std::fmod(x, m);
+    return (r < 0.0f) ? (r + m) : r;
+}
+
+// Smooth periodic natural blink (0.0 open -> 1.0 closed) with actor-staggered period.
+inline float naturalBlink(float tSec, float periodSec, float phaseOffsetSec) {
+    const float u = posMod(tSec + phaseOffsetSec, periodSec) / 0.19f;
+    if (u >= 1.0f) return 0.0f;
+    const float s = std::sin(u * kPi);
+    return s * s;
+}
+
+// Periodic natural lower-lip bite wave (0..1, holds gently ~1.9s every ~10.5-13s).
+inline float lipBiteWave(float tSec, float periodSec, float phaseSec) {
+    const float u = posMod(tSec + phaseSec, periodSec);
+    if (u > 2.4f) return 0.0f;
+    if (u < 0.45f) return smoothstep01(u / 0.45f);
+    if (u > 1.85f) return smoothstep01((2.4f - u) / 0.55f);
+    return 1.0f;
+}
+
+// Real-time vocal envelope: 160ms attack, 890ms decay (1800ms for Climax).
+inline void evalVocalPulse(const ActorFaceSlot& slot, uint64_t nowMs, float& outEnv, VocalKind& outKind) {
+    outEnv  = 0.0f;
+    outKind = VocalKind::None;
+    const uint64_t startMs = slot.vocalStartMs.load(std::memory_order_acquire);
+    if (startMs == 0 || nowMs < startMs) return;
+    const uint8_t rawKind = slot.vocalKind.load(std::memory_order_relaxed);
+    if (rawKind == 0) return;
+
+    const VocalKind kind    = static_cast<VocalKind>(rawKind);
+    const float     dtMs    = static_cast<float>(nowMs - startMs);
+    const float     attack  = 160.0f;
+    const float     decay   = (kind == VocalKind::Climax) ? 1800.0f : 890.0f;
+    if (dtMs >= attack + decay) return;
+
+    outKind = kind;
+    if (dtMs < attack) {
+        outEnv = smoothstep01(dtMs / attack);
+    } else {
+        outEnv = 1.0f - smoothstep01((dtMs - attack) / decay);
+    }
+}
+
+inline FacePose evalMoodPose(const ActorFaceParams& p,
+                             FaceMood mood,
+                             float oralOpen,
+                             float animT,
+                             float vocalEnv,
+                             VocalKind vocalKind) {
+    const bool  isFemale = p.isFemale;
+    const float exc01    = std::clamp(p.excitement01, 0.0f, 1.0f);
+    const float spdNorm  = std::clamp((p.speed - 0.6f) / 1.4f, 0.0f, 1.0f);
+    const float ph       = p.phaseOffset;
+
+    const float beatHz = (mood == FaceMood::Climax) ? 1.65f
+                       : (mood == FaceMood::Fast)   ? 1.35f : 0.72f;
+    const float beat  = 0.5f + 0.5f * std::sin(animT * kTau * beatHz + ph);
+    const float slow  = 0.5f + 0.5f * std::sin(animT * kTau * 0.17f + (isFemale ? 0.4f : 2.1f) + ph);
+    const float blink = naturalBlink(animT, isFemale ? 3.7f : 4.3f, (isFemale ? 0.8f : 2.3f) + ph * 0.7f);
+
+    const bool  isKissVocal  = (vocalKind == VocalKind::Kiss);
+    const bool  isLaughVocal = (vocalKind == VocalKind::Laugh);
+    const float moanEnv      = isKissVocal ? 0.0f : vocalEnv;
+
+    FacePose pose{};
+    switch (mood) {
+    case FaceMood::Idle: {
+        // Soft sensual gaze + natural blinking + gentle warmth scaled slightly by excitement.
+        float eye = -(0.12f + 0.14f * exc01 + 0.08f * slow);
+        eye = std::min(eye, -blink);
+        const float peak = std::clamp(0.30f * exc01 + 0.55f * moanEnv, 0.0f, 1.0f);
+        pose.jaw_y           = -(0.04f * exc01 + 0.08f * moanEnv);
+        pose.eye_lid         = std::clamp(eye, -1.0f, 0.0f);
+        pose.eye_squint      = 0.06f + 0.10f * exc01 + 0.10f * peak;
+        pose.brow_inner      = isFemale ? (0.10f + 0.10f * slow + 0.08f * peak) : (0.04f * slow);
+        pose.brow_furrow     = 0.04f + 0.08f * exc01;
+        pose.cheek_lift      = 0.10f + 0.08f * slow + 0.12f * (isLaughVocal ? vocalEnv : 0.0f);
+        pose.nose_tension    = 0.02f * exc01;
+        pose.lip_funnel      = 0.04f * peak;
+        pose.lip_smile       = (isFemale ? 0.18f : 0.10f) + 0.08f * slow + 0.14f * (isLaughVocal ? vocalEnv : 0.0f);
+        pose.mouth_stretch_l = 0.08f + 0.06f * slow;
+        pose.mouth_stretch_r = 0.08f + 0.06f * slow;
+        pose.upper_lip_part  = 0.05f * peak;
+        pose.lower_lip_part  = 0.04f * peak;
+        break;
+    }
+    case FaceMood::Kiss: {
+        const float kissPulse = std::clamp(0.65f + 0.35f * beat + 0.25f * (isKissVocal ? vocalEnv : 0.0f), 0.0f, 1.0f);
+        float eye = -(0.82f + 0.14f * slow);
+        if (blink > 0.01f) eye = std::min(eye, -blink);
+        pose.jaw_y           = -0.02f * moanEnv;
+        pose.eye_lid         = std::clamp(eye, -1.0f, 0.0f);
+        pose.eye_squint      = 0.22f + 0.10f * kissPulse;
+        pose.brow_inner      = isFemale ? (0.22f + 0.12f * slow) : (0.08f + 0.08f * slow);
+        pose.brow_furrow     = 0.14f + 0.10f * kissPulse;
+        pose.cheek_lift      = 0.18f + 0.10f * kissPulse + 0.14f * (isLaughVocal ? vocalEnv : 0.0f);
+        pose.nose_tension    = 0.04f;
+        pose.lip_funnel      = (isFemale ? 0.56f : 0.46f) * (0.85f + 0.15f * kissPulse);
+        pose.lip_push        = (isFemale ? 0.40f : 0.34f) * (0.85f + 0.15f * kissPulse);
+        pose.lip_pucker      = 0.18f + 0.08f * kissPulse;
+        pose.lip_smile       = 0.20f + 0.10f * slow + 0.18f * (isLaughVocal ? vocalEnv : 0.0f);
+        pose.mouth_stretch_l = 0.10f + 0.08f * slow;
+        pose.mouth_stretch_r = 0.10f + 0.08f * slow;
+        pose.mouth_shape_a   = 0.04f;
+        pose.mouth_shape_b   = 0.04f;
+        pose.lip_seal        = 0.72f;
+        break;
+    }
+    case FaceMood::OralFemaleGiver: {
+        const float w = std::clamp(oralOpen > 0.005f ? oralOpen : 1.0f, 0.0f, 1.25f);
+        float eye = -(0.22f + 0.20f * beat + 0.12f * slow);
+        eye = std::min(eye, -blink);
+        pose.jaw_y           = std::clamp(-1.00f * w, -1.0f, 0.0f);
+        pose.eye_lid         = std::clamp(eye, -1.0f, 0.0f);
+        pose.eye_squint      = 0.14f + 0.14f * beat;
+        pose.brow_inner      = 0.26f + 0.16f * beat;
+        pose.brow_furrow     = 0.16f + 0.12f * beat;
+        pose.cheek_lift      = 0.14f + 0.08f * beat;
+        pose.nose_tension    = 0.05f + 0.05f * beat;
+        pose.lip_funnel      = std::clamp(0.36f * w, -1.0f, 1.0f);
+        pose.lip_pucker      = 0.0f;
+        pose.mouth_stretch_l = std::clamp(0.45f * w, -1.0f, 1.0f);
+        pose.mouth_stretch_r = std::clamp(0.45f * w, -1.0f, 1.0f);
+        pose.upper_lip_part  = std::clamp(0.65f * w, -1.0f, 1.0f);
+        pose.lower_lip_part  = std::clamp(0.80f * w, -1.0f, 1.0f);
+        pose.mouth_shape_a   = std::clamp(0.18f * w, -1.0f, 1.0f);
+        pose.mouth_shape_b   = std::clamp(0.16f * w, -1.0f, 1.0f);
+        pose.lip_seal        = 0.0f;
+        break;
+    }
+    case FaceMood::OralMaleGiver: {
+        const float w    = std::clamp(oralOpen > 0.005f ? oralOpen : 1.0f, 0.0f, 1.25f);
+        const float lick = 0.72f + 0.28f * beat;
+        float eye = -(0.42f + 0.28f * beat + 0.14f * slow);
+        eye = std::min(eye, -blink);
+        pose.jaw_y           = std::clamp(-0.42f * w * lick, -1.0f, 0.0f);
+        pose.eye_lid         = std::clamp(eye, -1.0f, 0.0f);
+        pose.eye_squint      = 0.18f + 0.16f * beat;
+        pose.brow_inner      = 0.14f + 0.12f * beat;
+        pose.brow_furrow     = 0.22f + 0.14f * beat;
+        pose.cheek_lift      = 0.14f + 0.10f * beat;
+        pose.nose_tension    = 0.06f + 0.05f * beat;
+        pose.lip_funnel      = std::clamp(0.58f * w * lick, -1.0f, 1.0f);
+        pose.lip_push        = std::clamp(0.30f * w * lick, -1.0f, 1.0f);
+        pose.lip_pucker      = std::clamp(0.24f * w * lick, -1.0f, 1.0f);
+        pose.mouth_stretch_l = std::clamp(0.12f * w, -1.0f, 1.0f);
+        pose.mouth_stretch_r = std::clamp(0.12f * w, -1.0f, 1.0f);
+        pose.upper_lip_part  = std::clamp(0.18f * w * lick, -1.0f, 1.0f);
+        pose.lower_lip_part  = std::clamp(0.28f * w * lick, -1.0f, 1.0f);
+        pose.mouth_shape_a   = std::clamp(0.20f * w * lick, -1.0f, 1.0f);
+        pose.mouth_shape_b   = std::clamp(0.18f * w * lick, -1.0f, 1.0f);
+        break;
+    }
+    case FaceMood::OralReceiver: {
+        const float peak = std::clamp(0.40f * beat + 0.50f * moanEnv + 0.20f * exc01, 0.0f, 1.0f);
+        const float bite = lipBiteWave(animT, 11.5f, 4.0f + ph) * std::clamp(1.0f - moanEnv * 1.2f, 0.0f, 1.0f);
+        float eye = -(0.38f + 0.26f * slow + 0.34f * peak);
+        eye = std::min(eye, -blink);
+        pose.jaw_y           = -(0.10f + 0.12f * peak) * (1.0f - 0.85f * bite);
+        pose.eye_lid         = std::clamp(eye, -1.0f, 0.0f);
+        pose.eye_squint      = 0.20f + 0.22f * peak;
+        pose.brow_inner      = isFemale ? (0.24f + 0.16f * peak + 0.08f * slow) : (0.16f * slow - 0.12f * peak);
+        pose.brow_furrow     = 0.28f + 0.22f * peak;
+        pose.cheek_lift      = 0.14f + 0.16f * peak;
+        pose.nose_tension    = 0.08f + 0.12f * peak;
+        pose.lip_funnel      = 0.08f + 0.12f * moanEnv;
+        pose.lip_pucker      = 0.06f + 0.12f * bite;
+        pose.lip_smile       = 0.08f * (1.0f - peak);
+        pose.mouth_stretch_l = 0.12f + 0.10f * peak;
+        pose.mouth_stretch_r = 0.12f + 0.10f * peak;
+        pose.upper_lip_part  = (0.12f + 0.16f * peak) * (1.0f - bite);
+        pose.lower_lip_part  = (0.10f + 0.14f * peak) * (1.0f - bite);
+        pose.mouth_shape_a   = 0.08f + 0.08f * peak;
+        pose.mouth_shape_b   = 0.08f + 0.08f * peak;
+        pose.lip_bite        = 0.36f * bite;
+        pose.lip_seal        = 0.55f * bite;
+        break;
+    }
+    case FaceMood::Slow: {
+        const float arousalK = 0.72f + 0.28f * exc01;
+        const float peak     = std::clamp((0.38f * beat + 0.54f * moanEnv + 0.16f * exc01), 0.0f, 1.0f);
+        const float biteRaw  = lipBiteWave(animT, isFemale ? 10.5f : 13.0f, (isFemale ? 2.5f : 6.0f) + ph);
+        const float bite     = biteRaw * std::clamp(1.0f - moanEnv * 1.2f, 0.0f, 1.0f) * (isKissVocal ? 0.0f : 1.0f);
+        const float kissK    = isKissVocal ? vocalEnv : 0.0f;
+        const float laughK   = isLaughVocal ? vocalEnv : 0.0f;
+
+        const float baseEye  = isFemale ? 0.36f : 0.28f;
+        float eye = -(baseEye * arousalK + 0.22f * slow + 0.32f * peak + 0.28f * kissK);
+        eye = std::min(eye, -blink);
+
+        const float openMask = (1.0f - 0.85f * bite) * (1.0f - 0.85f * kissK);
+        const float jawOpen  = (isFemale ? (0.11f + 0.15f * peak) : (0.07f + 0.11f * peak)) * arousalK;
+
+        pose.jaw_y           = -(jawOpen * openMask);
+        pose.eye_lid         = std::clamp(eye, -1.0f, 0.0f);
+        pose.eye_squint      = (isFemale ? 0.18f : 0.16f) + 0.18f * peak + 0.14f * laughK;
+        pose.brow_inner      = isFemale ? (0.24f + 0.18f * peak + 0.08f * slow)
+                                        : (0.06f * slow - 0.10f * peak);
+        pose.brow_furrow     = (isFemale ? 0.18f : 0.24f) + 0.18f * peak;
+        pose.cheek_lift      = 0.14f + 0.14f * peak + 0.18f * laughK;
+        pose.nose_tension    = 0.05f + 0.10f * peak;
+        pose.lip_funnel      = (0.08f + 0.14f * moanEnv) * (1.0f - bite) + 0.45f * kissK;
+        pose.lip_push        = 0.34f * kissK;
+        pose.lip_pucker      = 0.05f + 0.14f * bite + 0.16f * kissK;
+        pose.lip_smile       = (isFemale ? 0.20f : 0.10f) * (1.0f - 0.45f * peak) + 0.22f * laughK;
+        pose.mouth_stretch_l = 0.14f + 0.10f * peak + 0.14f * laughK;
+        pose.mouth_stretch_r = 0.14f + 0.10f * peak + 0.14f * laughK;
+        pose.upper_lip_part  = (0.14f + 0.18f * peak) * openMask;
+        pose.lower_lip_part  = (0.12f + 0.16f * peak) * openMask;
+        pose.mouth_shape_a   = (0.08f + 0.10f * peak) * openMask;
+        pose.mouth_shape_b   = (0.08f + 0.08f * peak) * openMask;
+        pose.lip_bite        = (isFemale ? 0.42f : 0.34f) * bite;
+        pose.lip_seal        = std::clamp(0.62f * bite + 0.68f * kissK, 0.0f, 0.78f);
+        break;
+    }
+    case FaceMood::Fast: {
+        const float inten    = 0.75f + 0.20f * spdNorm + 0.10f * exc01;
+        const float peak     = std::clamp(0.48f * beat + 0.52f * moanEnv, 0.0f, 1.0f);
+        const float bite     = lipBiteWave(animT, isFemale ? 12.0f : 11.0f, (isFemale ? 5.5f : 1.5f) + ph)
+                               * std::clamp(1.0f - moanEnv * 1.4f, 0.0f, 1.0f)
+                               * (1.0f - 0.5f * beat);
+
+        const float baseEye  = isFemale ? 0.50f : 0.40f;
+        float eye = -(baseEye + 0.20f * slow + 0.34f * peak * inten);
+        eye = std::min(eye, -blink);
+
+        const float openMask = 1.0f - 0.80f * bite;
+        const float jawOpen  = (isFemale ? (0.17f + 0.18f * peak) : (0.12f + 0.14f * peak)) * inten;
+
+        pose.jaw_y           = -std::clamp(jawOpen * openMask, 0.0f, 0.44f);
+        pose.eye_lid         = std::clamp(eye, -1.0f, 0.0f);
+        pose.eye_squint      = (0.24f + 0.24f * peak) * inten;
+        pose.brow_inner      = isFemale ? ((0.32f + 0.22f * peak) * inten)
+                                        : (-(0.10f + 0.16f * peak) * inten);
+        pose.brow_furrow     = ((isFemale ? 0.28f : 0.36f) + 0.22f * peak) * inten;
+        pose.cheek_lift      = (0.18f + 0.18f * peak) * inten;
+        pose.nose_tension    = (0.10f + 0.14f * peak) * inten;
+        pose.lip_funnel      = (0.10f + 0.18f * peak) * openMask;
+        pose.lip_pucker      = 0.06f + 0.14f * bite;
+        pose.lip_smile       = isFemale ? (0.10f * (1.0f - peak)) : 0.0f;
+        pose.mouth_stretch_l = (0.16f + 0.14f * peak) * inten;
+        pose.mouth_stretch_r = (0.16f + 0.14f * peak) * inten;
+        pose.upper_lip_part  = (0.18f + 0.22f * peak) * openMask * inten;
+        pose.lower_lip_part  = (0.16f + 0.18f * peak) * openMask * inten;
+        pose.mouth_shape_a   = (0.10f + 0.12f * peak) * openMask;
+        pose.mouth_shape_b   = (0.10f + 0.10f * peak) * openMask;
+        pose.lip_bite        = (isFemale ? 0.36f : 0.32f) * bite;
+        pose.lip_seal        = 0.58f * bite;
+        break;
+    }
+    case FaceMood::Climax: {
+        // Orgasm peak: tightly closed eyes, deeply parted mouth + lip funnel, strong brows & nose tension!
+        const float wave = std::clamp(0.55f + 0.30f * beat + 0.25f * vocalEnv, 0.0f, 1.0f);
+        pose.jaw_y           = -std::clamp((isFemale ? 0.44f : 0.34f) + 0.18f * wave, 0.0f, 0.64f);
+        pose.eye_lid         = -std::clamp(0.90f + 0.10f * wave, 0.0f, 1.0f);
+        pose.eye_squint      = std::clamp(0.40f + 0.14f * wave, 0.0f, 0.58f);
+        pose.brow_inner      = isFemale ? std::clamp(0.48f + 0.18f * wave, 0.0f, 0.72f)
+                                        : -std::clamp(0.24f + 0.16f * wave, 0.0f, 0.45f);
+        pose.brow_furrow     = std::clamp((isFemale ? 0.42f : 0.50f) + 0.14f * wave, 0.0f, 0.68f);
+        pose.cheek_lift      = std::clamp(0.32f + 0.14f * wave, 0.0f, 0.50f);
+        pose.nose_tension    = std::clamp(0.24f + 0.14f * wave, 0.0f, 0.42f);
+        pose.lip_funnel      = std::clamp((isFemale ? 0.36f : 0.28f) + 0.16f * wave, 0.0f, 0.60f);
+        pose.lip_pucker      = 0.08f + 0.06f * wave;
+        pose.mouth_stretch_l = std::clamp(0.24f + 0.12f * wave, 0.0f, 0.40f);
+        pose.mouth_stretch_r = std::clamp(0.24f + 0.12f * wave, 0.0f, 0.40f);
+        pose.upper_lip_part  = std::clamp(0.32f + 0.12f * wave, 0.0f, 0.48f);
+        pose.lower_lip_part  = std::clamp(0.28f + 0.10f * wave, 0.0f, 0.42f);
+        pose.mouth_shape_a   = 0.20f + 0.08f * wave;
+        pose.mouth_shape_b   = 0.18f + 0.08f * wave;
+        pose.lip_bite        = 0.0f;
+        pose.lip_seal        = 0.0f;
+        break;
+    }
+    }
+
+    // Apply user facialIntensity scaling (preserve oral mouth geometry accuracy & full blinks)
+    const float fi = std::clamp(p.intensity, 0.2f, 1.5f);
+    if (std::fabs(fi - 1.0f) > 0.01f) {
+        const bool isOralGiver = (mood == FaceMood::OralFemaleGiver || mood == FaceMood::OralMaleGiver);
+        if (!isOralGiver) {
+            pose.jaw_y          = std::clamp(pose.jaw_y * fi, -1.0f, 1.0f);
+            pose.lip_funnel     = std::clamp(pose.lip_funnel * fi, -1.0f, 1.0f);
+            pose.lip_push       = std::clamp(pose.lip_push * fi, -1.0f, 1.0f);
+            pose.lip_pucker     = std::clamp(pose.lip_pucker * fi, -1.0f, 1.0f);
+            pose.upper_lip_part = std::clamp(pose.upper_lip_part * fi, -1.0f, 1.0f);
+            pose.lower_lip_part = std::clamp(pose.lower_lip_part * fi, -1.0f, 1.0f);
+            pose.mouth_shape_a  = std::clamp(pose.mouth_shape_a * fi, -1.0f, 1.0f);
+            pose.mouth_shape_b  = std::clamp(pose.mouth_shape_b * fi, -1.0f, 1.0f);
+            pose.lip_bite       = std::clamp(pose.lip_bite * fi, -1.0f, 1.0f);
+        }
+        pose.eye_lid         = std::clamp(std::min(pose.eye_lid * fi, -blink), -1.0f, 0.0f);
+        pose.eye_squint      = std::clamp(pose.eye_squint * fi, 0.0f, 1.0f);
+        pose.brow_inner      = std::clamp(pose.brow_inner * fi, -1.0f, 1.0f);
+        pose.brow_furrow     = std::clamp(pose.brow_furrow * fi, 0.0f, 1.0f);
+        pose.cheek_lift      = std::clamp(pose.cheek_lift * fi, 0.0f, 1.0f);
+        pose.nose_tension    = std::clamp(pose.nose_tension * fi, 0.0f, 1.0f);
+        pose.lip_smile       = std::clamp(pose.lip_smile * fi, 0.0f, 1.0f);
+        pose.mouth_stretch_l = std::clamp(pose.mouth_stretch_l * fi, 0.0f, 1.0f);
+        pose.mouth_stretch_r = std::clamp(pose.mouth_stretch_r * fi, 0.0f, 1.0f);
+    }
+    return pose;
+}
+
+inline FacePose evaluateActorPose(const ActorFaceSlot& slot, const ActorFaceParams& p, uint64_t nowMs) {
+    const float animT = (nowMs >= p.sceneStartMs)
+                            ? (static_cast<float>(nowMs - p.sceneStartMs) * 0.001f)
+                            : 0.0f;
+    float     vocalEnv  = 0.0f;
+    VocalKind vocalKind = VocalKind::None;
+    evalVocalPulse(slot, nowMs, vocalEnv, vocalKind);
+
+    const FacePose target = evalMoodPose(p, p.curMood, p.curOralOpen, animT, vocalEnv, vocalKind);
+    if (p.prevMood == p.curMood && std::fabs(p.prevOralOpen - p.curOralOpen) < 0.005f) {
+        return target;
+    }
+    const float elapsedMs = (nowMs >= p.transitionMs) ? static_cast<float>(nowMs - p.transitionMs) : kStageBlendMs;
+    if (elapsedMs >= kStageBlendMs) {
+        return target;
+    }
+    const float alpha = smoothstep01(elapsedMs / kStageBlendMs);
+    const FacePose prev = evalMoodPose(p, p.prevMood, p.prevOralOpen, animT, vocalEnv, vocalKind);
+    return FacePose::lerp(prev, target, alpha);
+}
+
+// Binary search matching crFrame::FindDof (0x1401CFE60), sorted by (trackType, idHash).
+inline const CrFrameDofEntry* findDof(const CrFrameDofEntry* entries,
+                                      uint32_t numEntries,
+                                      uint32_t trackType,
+                                      uint32_t idHash) {
+    const uint64_t key = (static_cast<uint64_t>(trackType) << 32) | static_cast<uint64_t>(idHash);
+    uint32_t lo = 0;
+    uint32_t hi = numEntries;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        const CrFrameDofEntry& e = entries[mid];
+        const uint64_t ek = (static_cast<uint64_t>(e.trackType) << 32) | static_cast<uint64_t>(e.idHash);
+        if (ek < key) {
+            lo = mid + 1u;
+        } else if (ek > key) {
+            hi = mid;
+        } else {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+inline bool isValidUserPtr(uintptr_t p) {
+    return p >= 0x10000ULL && p < 0x00007FFFFFFFFFFFULL;
+}
+
+// Pure-C SEH inner writer (ZERO C++ destructors inside __try!).
+inline uint32_t writeDofsToFrame(uintptr_t frameProxy, const FacePose& pose, float enableWeight) {
+    const uintptr_t crFrame = *reinterpret_cast<const uintptr_t*>(frameProxy + 0x20);
+    if (!isValidUserPtr(crFrame)) return 0;
+
+    const uintptr_t dofValues = *reinterpret_cast<const uintptr_t*>(crFrame + 0x00);
+    const uintptr_t desc      = *reinterpret_cast<const uintptr_t*>(crFrame + 0x08);
+    if (!isValidUserPtr(dofValues) || !isValidUserPtr(desc)) return 0;
+
+    const uintptr_t entriesPtr = *reinterpret_cast<const uintptr_t*>(desc + 0x00);
+    const uint32_t  numEntries = *reinterpret_cast<const uint32_t*>(desc + 0x30);
+    if (!isValidUserPtr(entriesPtr) || numEntries == 0 || numEntries > 16384u) return 0;
+
+    const auto* entries = reinterpret_cast<const CrFrameDofEntry*>(entriesPtr);
+    uint32_t written = 0;
+
+    // 1) FaceEngine facial-layer enable weights (genericcontrol = 1.0 active / 0.0 reset)
+    for (int k = 0; k < 2; ++k) {
+        const CrFrameDofEntry* e = findDof(entries, numEntries, kTrackGenericControl, kFaceEnableControls[k]);
+        if (e && (e->format == 4 || e->format == 3)) {
+            float* dst = reinterpret_cast<float*>(dofValues + static_cast<size_t>(e->dwordOffset) * 4u);
+            std::memcpy(dst, &enableWeight, sizeof(float));
+        }
+    }
+
+    // 2) Jaw Vec2 (0xFFA72C3E, format 3: [0.0f, jaw_y])
+    if (const CrFrameDofEntry* e = findDof(entries, numEntries, kTrackFacialTranslation, kDofJawVec2)) {
+        float* dst = reinterpret_cast<float*>(dofValues + static_cast<size_t>(e->dwordOffset) * 4u);
+        const float jy = std::clamp(pose.jaw_y, -1.0f, 1.0f);
+        if (e->format == 3) {
+            const float vec2[2] = {0.0f, jy};
+            std::memcpy(dst, vec2, sizeof(vec2));
+            ++written;
+        } else if (e->format == 4) {
+            std::memcpy(dst, &jy, sizeof(float));
+            ++written;
+        }
+    }
+
+    // 3) All 41 unified FacialTranslation scalar DOFs (format 4)
+    FacePose::DofVal scalars[41];
+    pose.fillScalars(scalars);
+    for (int i = 0; i < 41; ++i) {
+        const CrFrameDofEntry* e = findDof(entries, numEntries, kTrackFacialTranslation, scalars[i].id);
+        if (e && (e->format == 4 || e->format == 3)) {
+            float* dst = reinterpret_cast<float*>(dofValues + static_cast<size_t>(e->dwordOffset) * 4u);
+            const float v = std::clamp(scalars[i].val, -1.0f, 1.0f);
+            std::memcpy(dst, &v, sizeof(float));
+            ++written;
+        }
+    }
+    return written;
+}
+
+inline void dispatchExprProcessAll(uintptr_t frameProxy) {
+    if (!isValidUserPtr(frameProxy)) return;
+    const uintptr_t skel = *reinterpret_cast<const uintptr_t*>(frameProxy + 0x08);
+    if (!isValidUserPtr(skel)) return;
+
+    const bool driverOn = g_enabled.load(std::memory_order_acquire);
+    for (int i = 0; i < kMaxActors; ++i) {
+        ActorFaceSlot& slot = g_slots[i];
+        const uint8_t st = slot.state.load(std::memory_order_acquire);
+        if (st == 0) continue;
+        if (slot.skelObj.load(std::memory_order_relaxed) != skel) continue;
+
+        if (st == 2 || !driverOn) {
+            // One-frame clean neutral reset so no facial expression ever sticks after scene end!
+            FacePose zeroPose{};
+            writeDofsToFrame(frameProxy, zeroPose, 0.0f);
+            uint8_t expected = st;
+            if (slot.state.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
+                slot.skelObj.store(0, std::memory_order_release);
+                const int prev = g_liveSlots.fetch_sub(1, std::memory_order_acq_rel);
+                if (prev <= 1) g_liveSlots.store(0, std::memory_order_release);
+            }
+            return;
+        }
+
+        // Lock-free seqlock snapshot of ActorFaceParams
+        ActorFaceParams snap{};
+        bool ok = false;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const uint32_t s0 = slot.seq.load(std::memory_order_acquire);
+            if ((s0 & 1u) != 0u) {
+                YieldProcessor();
+                continue;
+            }
+            snap = slot.params;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.seq.load(std::memory_order_acquire) == s0) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) return;
+
+        const uint64_t nowMs = GetTickCount64();
+        const FacePose pose  = evaluateActorPose(slot, snap, nowMs);
+        const uint32_t dofs  = writeDofsToFrame(frameProxy, pose, 1.0f);
+        slot.hits.fetch_add(1, std::memory_order_relaxed);
+        slot.lastDofs.store(dofs, std::memory_order_relaxed);
+        return;
+    }
+}
+
+// Entry point invoked from hook_stub::expr_hook before crExpressions::ProcessAll (0x0011B580).
+inline void onExprProcessAll(uintptr_t frameProxy) {
+    if (g_liveSlots.load(std::memory_order_relaxed) <= 0) return;
+    if (g_faults.load(std::memory_order_relaxed) >= 8u) return;
+    __try {
+        dispatchExprProcessAll(frameProxy);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_faults.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// ============================================================================
+//  Script-Thread Control API (called from OStimGTA.cpp / FacialEngine)
+// ============================================================================
+inline void setEnabled(bool enabled) {
+    const bool prev = g_enabled.exchange(enabled, std::memory_order_acq_rel);
+    if (prev && !enabled) {
+        for (int i = 0; i < kMaxActors; ++i) {
+            uint8_t exp = 1;
+            g_slots[i].state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel);
+        }
+    }
+}
+
+inline void updateActor(int actorIdx,
+                        uintptr_t skelObj,
+                        bool isFemale,
+                        FaceMood mood,
+                        float oralOpen,
+                        float excitement01,
+                        float speed,
+                        float intensity) {
+    if (actorIdx < 0 || actorIdx >= kMaxActors) return;
+    ActorFaceSlot& slot = g_slots[actorIdx];
+
+    if (!isValidUserPtr(skelObj)) {
+        uint8_t exp = 1;
+        slot.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel);
+        return;
+    }
+
+    const uint64_t nowMs = GetTickCount64();
+    const uint8_t  curSt = slot.state.load(std::memory_order_acquire);
+    const bool     wasActive = (curSt == 1);
+
+    const uint32_t s = slot.seq.load(std::memory_order_relaxed);
+    slot.seq.store(s + 1u, std::memory_order_release);
+
+    ActorFaceParams& p = slot.params;
+    p.isFemale     = isFemale;
+    p.excitement01 = std::clamp(excitement01, 0.0f, 1.0f);
+    p.speed        = std::clamp(speed, 0.4f, 2.5f);
+    p.intensity    = std::clamp(intensity, 0.2f, 1.5f);
+    p.phaseOffset  = static_cast<float>(actorIdx) * 1.37f;
+
+    const float clampedOral = std::clamp(oralOpen, 0.0f, 1.25f);
+    if (!wasActive) {
+        p.curMood      = mood;
+        p.prevMood     = mood;
+        p.curOralOpen  = clampedOral;
+        p.prevOralOpen = clampedOral;
+        p.transitionMs = nowMs;
+        p.sceneStartMs = nowMs;
+    } else if (p.curMood != mood || std::fabs(p.curOralOpen - clampedOral) >= 0.02f) {
+        p.prevMood     = p.curMood;
+        p.prevOralOpen = p.curOralOpen;
+        p.curMood      = mood;
+        p.curOralOpen  = clampedOral;
+        p.transitionMs = nowMs;
+    }
+
+    slot.seq.store(s + 2u, std::memory_order_release);
+    slot.skelObj.store(skelObj, std::memory_order_release);
+
+    const uint8_t prevSt = slot.state.exchange(1, std::memory_order_acq_rel);
+    if (prevSt == 0) {
+        g_liveSlots.fetch_add(1, std::memory_order_acq_rel);
+    }
+}
+
+inline void updateActorSkelPtr(int actorIdx, uintptr_t skelObj) {
+    if (actorIdx < 0 || actorIdx >= kMaxActors) return;
+    if (g_slots[actorIdx].state.load(std::memory_order_acquire) == 1 && isValidUserPtr(skelObj)) {
+        g_slots[actorIdx].skelObj.store(skelObj, std::memory_order_release);
+    }
+}
+
+inline void onVocalTrigger(int actorIdx, VocalKind kind) {
+    if (actorIdx < 0 || actorIdx >= kMaxActors || kind == VocalKind::None) return;
+    ActorFaceSlot& slot = g_slots[actorIdx];
+    slot.vocalKind.store(static_cast<uint8_t>(kind), std::memory_order_relaxed);
+    slot.vocalStartMs.store(GetTickCount64(), std::memory_order_release);
+}
+
+inline void clearActor(int actorIdx) {
+    if (actorIdx < 0 || actorIdx >= kMaxActors) return;
+    ActorFaceSlot& slot = g_slots[actorIdx];
+    uint8_t exp = 1;
+    slot.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel);
+    slot.vocalStartMs.store(0, std::memory_order_release);
+    slot.vocalKind.store(0, std::memory_order_relaxed);
+}
+
+inline void clearAll() {
+    for (int i = 0; i < kMaxActors; ++i) {
+        clearActor(i);
+    }
+}
+
+inline void resetHardForUnload() {
+    g_enabled.store(false, std::memory_order_release);
+    g_liveSlots.store(0, std::memory_order_release);
+    for (int i = 0; i < kMaxActors; ++i) {
+        g_slots[i].state.store(0, std::memory_order_release);
+        g_slots[i].skelObj.store(0, std::memory_order_release);
+        g_slots[i].vocalStartMs.store(0, std::memory_order_release);
+        g_slots[i].vocalKind.store(0, std::memory_order_relaxed);
+    }
+}
+
+}  // namespace face_driver
+
 struct FacialPoseOut {
     float jawOpen       = 0.0f;
+    float oralJawExtra  = 0.0f;  // 0..1 additive FB_Jaw opening boost for OralFemaleGiver on top of FaceEngine
     float eyePitch      = 0.0f;
     float eyeYaw        = 0.0f;
     float blink         = 0.0f;
@@ -62,6 +829,8 @@ public:
 
     // Resolves the 4-layer facial expression stack for one actor and returns smoothly interpolated pose.
     // Layer precedence: overrideExpr > eventExpr (with eventDur) > gaze (lookPitch/lookYaw) > underlying (excitement/speed).
+    // When nativeFaceDriverActive is true, Rockstar's FaceEngine (crExpressions::ProcessAll) drives all 44 facial DOFs
+    // directly, so coarse SET_PLAYER_FACIAL_MOOD and bone-hack jaw/lid/brow overrides are suppressed while keeping Gaze & Tongue!
     FacialPoseOut updateActor(Ped ped,
                               float dt,
                               const std::string& overrideExpr,
@@ -71,7 +840,9 @@ public:
                               float normSpeed,
                               float lookPitch,
                               float lookYaw,
-                              bool useNativeMood) {
+                              bool useNativeMood,
+                              bool nativeFaceDriverActive = false,
+                              float targetOralJawExtra = 0.0f) {
         FacialPoseOut out{};
         if (!ped.valid()) return out;
 
@@ -185,15 +956,18 @@ public:
         const float browAlpha   = 1.0f - std::exp(-clampedDt * 7.5f);
         const float tongueAlpha = 1.0f - std::exp(-clampedDt * 12.0f);
 
-        st.current.jawOpen   += (tgtJaw      - st.current.jawOpen)   * jawAlpha;
-        st.current.eyePitch  += (tgtEyePitch - st.current.eyePitch)  * eyeAlpha;
+        const float tgtOralJaw = std::clamp(targetOralJawExtra, 0.0f, 1.0f);
+        st.current.jawOpen      += (tgtJaw      - st.current.jawOpen)      * jawAlpha;
+        st.current.oralJawExtra += (tgtOralJaw  - st.current.oralJawExtra) * jawAlpha;
+        st.current.eyePitch     += (tgtEyePitch - st.current.eyePitch)     * eyeAlpha;
         st.current.eyeYaw    += (tgtEyeYaw   - st.current.eyeYaw)    * eyeAlpha;
         st.current.blink     += (tgtBlink    - st.current.blink)     * blinkAlpha;
         st.current.brow      += (tgtBrow     - st.current.brow)      * browAlpha;
         st.current.tongueOut += (tgtTongue   - st.current.tongueOut) * tongueAlpha;
 
-        // ---- GTA VI native facial mood override (priority 5 = internal 47, refreshed every ~1.5s) ----
-        if (useNativeMood) {
+        // ---- GTA VI native facial mood override (fallback ONLY when FaceEngine DOF hook is inactive) ----
+        const bool applyLegacyNativeMood = useNativeMood && !nativeFaceDriverActive;
+        if (applyLegacyNativeMood) {
             st.moodRefreshTimer += clampedDt;
             const bool moodChanged = (chosen.moodHash != st.appliedMoodHash);
             const bool needRefresh = (chosen.moodHash != 0 && st.moodRefreshTimer >= 1.5f);
@@ -216,10 +990,19 @@ public:
                 st.usedNativeMood   = false;
                 st.moodRefreshTimer = 0.0f;
             }
-            st.current.moodDrivesJaw = false;
+            st.current.moodDrivesJaw = nativeFaceDriverActive;
         }
 
-        return st.current;
+        FacialPoseOut res = st.current;
+        if (nativeFaceDriverActive) {
+            // Native FaceEngine drives eyelids, brows, jaw, cheeks & lips via 44 DOFs;
+            // keep ONLY eyeball gaze (eyePitch/eyeYaw) and tongueOut in SkeletonEngine.
+            res.jawOpen       = 0.0f;
+            res.blink         = 0.0f;
+            res.brow          = 0.0f;
+            res.moodDrivesJaw = true;
+        }
+        return res;
     }
 
     // Convenience helper to push a timed event expression explicitly without calling updateActor yet.
@@ -243,7 +1026,12 @@ public:
         }
     }
 
+    void onVocalTrigger(int actorIdx, face_driver::VocalKind kind) {
+        face_driver::onVocalTrigger(actorIdx, kind);
+    }
+
     void clearAll() {
+        face_driver::clearAll();
         for (const auto& kv : states_) {
             if (kv.second.usedNativeMood) {
                 const Ped p{kv.first.a, kv.first.b};

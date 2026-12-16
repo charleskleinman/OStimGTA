@@ -604,22 +604,258 @@ inline void detachSlot(Slot& s, uintptr_t gameBase, bool waitForDrain) {
 
 }  // namespace job_hook
 
-// Atomically installs SkeletonPose + PoseJob + CopyJob + CollectHairColliders in ONE
-// SuspendThread pass (cutting the 4x ~80ms DX12/Streamline stall down to a single pass).
+// ============================================================================
+//  1c. ExprHook — Persistent Chainable Pre-Hook on crExpressions::ProcessAll (0x0011B580)
+//      Runs BEFORE Rockstar's FaceEngine evaluates facial expressions, preserving ALL
+//      register (RCX..R9, XMM0..XMM3) and stack arguments ([RSP+0x28]+) via tail-JMP.
+// ============================================================================
+namespace expr_hook {
+
+using ExprCallback = void (*)(uintptr_t frameProxy);
+
+// Verified GTA VI 1.0.2.1 (stamp=1794606036, SizeOfImage=0x0B06D000) prologue at RVA 0x0011B580:
+//   push rbp; push r15..r12; push rsi; push rdi; push rbx; sub rsp, 0x78  (16 bytes, zero RIP-rel)
+static constexpr uint32_t kExprProcessAllRva = 0x0011B580u;
+static constexpr size_t   kPatchSize         = 16;
+static constexpr uint8_t  kOrigProlog[kPatchSize] = {
+    0x55,
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+    0x56, 0x57, 0x53,
+    0x48, 0x83, 0xEC, 0x78,
+};
+
+static constexpr uint64_t    kMagic  = 0x315250584D54534FULL;  // "OSTMXPR1"
+static constexpr const char* kEnvVar = "__OSTIMGTA_EXPR_HOOK_V1";
+
+struct alignas(16) ExprStubPage {
+    uint64_t         magic;
+    uint64_t         target;
+    void* volatile   activeHook;
+    volatile LONG    inFlight;
+    uint32_t         installed;
+    uint8_t          saved[24];
+    uint64_t         tramp;
+    RUNTIME_FUNCTION rf;
+    uint8_t          unwind[16];
+    uint8_t          stub[0x80];
+    uint8_t          trampCode[0x40];
+};
+static_assert(offsetof(ExprStubPage, unwind) % 4 == 0, "UNWIND_INFO must be 4-byte aligned");
+static_assert(sizeof(ExprStubPage) <= 0x1000, "ExprStubPage must fit in one 4KB page");
+
+inline ExprStubPage* g_stub = nullptr;
+
+inline void buildExprStub(ExprStubPage* h, uintptr_t target, uint64_t chainTarget) {
+    std::memset(h, 0, sizeof(*h));
+    h->magic  = kMagic;
+    h->target = target;
+    std::memcpy(h->saved, reinterpret_cast<const void*>(target), kPatchSize);
+
+    uint8_t* t = h->trampCode;
+    if (chainTarget != 0) {
+        pose_hook::emitBytes(t, {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
+        std::memcpy(t, &chainTarget, 8);
+    } else {
+        std::memcpy(t, h->saved, kPatchSize);
+        t += kPatchSize;
+        pose_hook::emitBytes(t, {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
+        const uint64_t resumeAddr = target + kPatchSize;
+        std::memcpy(t, &resumeAddr, 8);
+    }
+    h->tramp = reinterpret_cast<uint64_t>(h->trampCode);
+
+    // Verified x64 pre-hook wrapper (crExpressions::ProcessAll takes RCX=this, RDX=frame_proxy,
+    // R8, R9, and stack arg5+ at [orig_rsp+0x28]):
+    //   00: 51                    push rcx
+    //   01: 52                    push rdx
+    //   02: 41 50                 push r8
+    //   04: 41 51                 push r9
+    //   06: 48 83 EC 68           sub  rsp, 0x68          ; 16-byte stack align + 32B shadow + 64B XMM0..3
+    //   0A: F0 FF 05 [inFlight]   lock inc dword ptr [inFlight]
+    //   11: 48 8B 05 [activeHook] mov  rax, qword ptr [activeHook]
+    //   18: 48 85 C0              test rax, rax
+    //   1B: 74 2D                 jz   +0x2D (skip XMM save + callback + XMM restore)
+    //   1D: 0F 29 44 24 20        movaps [rsp+0x20], xmm0
+    //   22: 0F 29 4C 24 30        movaps [rsp+0x30], xmm1
+    //   27: 0F 29 54 24 40        movaps [rsp+0x40], xmm2
+    //   2C: 0F 29 5C 24 50        movaps [rsp+0x50], xmm3
+    //   31: 48 89 D1              mov  rcx, rdx           ; arg1 = frame_proxy
+    //   34: FF D0                 call rax
+    //   36: 0F 28 44 24 20        movaps xmm0, [rsp+0x20]
+    //   3B: 0F 28 4C 24 30        movaps xmm1, [rsp+0x30]
+    //   40: 0F 28 54 24 40        movaps xmm2, [rsp+0x40]
+    //   45: 0F 28 5C 24 50        movaps xmm3, [rsp+0x50]
+    //   4A: F0 FF 0D [inFlight]   lock dec dword ptr [inFlight]
+    //   51: 48 83 C4 68           add  rsp, 0x68
+    //   55: 41 59                 pop  r9
+    //   57: 41 58                 pop  r8
+    //   59: 5A                    pop  rdx
+    //   5A: 59                    pop  rcx
+    //   5B: FF 25 [tramp]         jmp  qword ptr [tramp]  ; tail-call original/chained ProcessAll
+    uint8_t* p = h->stub;
+    pose_hook::emitBytes(p, {0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x48, 0x83, 0xEC, 0x68});
+    pose_hook::emitBytes(p, {0xF0, 0xFF, 0x05}); pose_hook::emitRel32(p, &h->inFlight);
+    pose_hook::emitBytes(p, {0x48, 0x8B, 0x05}); pose_hook::emitRel32(p, &h->activeHook);
+    pose_hook::emitBytes(p, {0x48, 0x85, 0xC0, 0x74, 0x2D,
+                             0x0F, 0x29, 0x44, 0x24, 0x20,
+                             0x0F, 0x29, 0x4C, 0x24, 0x30,
+                             0x0F, 0x29, 0x54, 0x24, 0x40,
+                             0x0F, 0x29, 0x5C, 0x24, 0x50,
+                             0x48, 0x89, 0xD1, 0xFF, 0xD0,
+                             0x0F, 0x28, 0x44, 0x24, 0x20,
+                             0x0F, 0x28, 0x4C, 0x24, 0x30,
+                             0x0F, 0x28, 0x54, 0x24, 0x40,
+                             0x0F, 0x28, 0x5C, 0x24, 0x50});
+    pose_hook::emitBytes(p, {0xF0, 0xFF, 0x0D}); pose_hook::emitRel32(p, &h->inFlight);
+    pose_hook::emitBytes(p, {0x48, 0x83, 0xC4, 0x68, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});
+    pose_hook::emitBytes(p, {0xFF, 0x25}); pose_hook::emitRel32(p, &h->tramp);
+
+    // UNWIND_INFO: Version=1, PrologSize=10 (0x0A), Codes=5:
+    //   ALLOC_SMALL 0x68 @0x0A, PUSH R9 @0x06, PUSH R8 @0x04, PUSH RDX @0x02, PUSH RCX @0x01
+    const uint8_t uw[16] = {
+        0x01, 0x0A, 0x05, 0x00,
+        0x0A, 0xC2,
+        0x06, 0x90,
+        0x04, 0x80,
+        0x02, 0x20,
+        0x01, 0x10,
+        0x00, 0x00,
+    };
+    std::memcpy(h->unwind, uw, sizeof(uw));
+
+    const uintptr_t base = reinterpret_cast<uintptr_t>(h);
+    h->rf.BeginAddress = static_cast<DWORD>(reinterpret_cast<uintptr_t>(h->stub) - base);
+    h->rf.EndAddress   = static_cast<DWORD>(reinterpret_cast<uintptr_t>(p) - base);
+    h->rf.UnwindData   = static_cast<DWORD>(reinterpret_cast<uintptr_t>(h->unwind) - base);
+}
+
+inline ExprStubPage* findExistingStub(uintptr_t target) {
+    char envBuf[48] = {};
+    const DWORD n = GetEnvironmentVariableA(kEnvVar, envBuf, static_cast<DWORD>(sizeof(envBuf)));
+    if (n == 0 || n >= sizeof(envBuf)) return nullptr;
+    const uintptr_t addr = static_cast<uintptr_t>(_strtoui64(envBuf, nullptr, 16));
+    ExprStubPage probe{};
+    if (addr < 0x10000 || !isReadable(addr, sizeof(ExprStubPage)) ||
+        !guardedPeek(addr, &probe, sizeof(probe))) {
+        return nullptr;
+    }
+    if (probe.magic != kMagic || probe.target != target) return nullptr;
+    return reinterpret_cast<ExprStubPage*>(addr);
+}
+
+inline bool prepareInstall(uintptr_t gameBase, uint8_t outJmp[24], bool* outNeedsPatch, bool* outChained = nullptr) {
+    if (outNeedsPatch) *outNeedsPatch = false;
+    if (outChained) *outChained = false;
+    if (!gameBase) return false;
+    const uintptr_t target = gameBase + kExprProcessAllRva;
+
+    if (!g_stub) g_stub = findExistingStub(target);
+    if (g_stub && g_stub->installed) {
+        return true;
+    }
+
+    uint8_t curBytes[24] = {};
+    if (!guardedPeek(target, curBytes, kPatchSize)) return false;
+
+    uint64_t chainTarget = 0;
+    const bool isOrig = (std::memcmp(curBytes, kOrigProlog, kPatchSize) == 0);
+    if (!isOrig) {
+        // Chain cleanly over existing FF 25 00 00 00 00 <abs64> or E9 <rel32> detours (sameOrDetoured)
+        if (curBytes[0] == 0xFF && curBytes[1] == 0x25 &&
+            curBytes[2] == 0x00 && curBytes[3] == 0x00 &&
+            curBytes[4] == 0x00 && curBytes[5] == 0x00) {
+            std::memcpy(&chainTarget, curBytes + 6, 8);
+            if (chainTarget < 0x10000ULL || !isReadable(static_cast<uintptr_t>(chainTarget), 8)) {
+                return false;
+            }
+        } else if (curBytes[0] == 0xE9) {
+            int32_t rel = 0;
+            std::memcpy(&rel, curBytes + 1, 4);
+            const uintptr_t dest = static_cast<uintptr_t>(
+                static_cast<intptr_t>(target + 5) + static_cast<intptr_t>(rel));
+            if (dest < 0x10000 || !isReadable(dest, 8)) return false;
+            chainTarget = static_cast<uint64_t>(dest);
+        } else {
+            return false;
+        }
+        if (outChained) *outChained = true;
+    }
+
+    if (!g_stub) {
+        auto* h = static_cast<ExprStubPage*>(
+            VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (!h) return false;
+        buildExprStub(h, target, chainTarget);
+        FlushInstructionCache(GetCurrentProcess(), h, 0x1000);
+        RtlAddFunctionTable(&h->rf, 1, reinterpret_cast<DWORD64>(h));
+        char envBuf[48] = {};
+        std::snprintf(envBuf, sizeof(envBuf), "%llX",
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h)));
+        SetEnvironmentVariableA(kEnvVar, envBuf);
+        g_stub = h;
+    }
+
+    std::memset(outJmp, 0x90, 24);
+    outJmp[0] = 0xFF;
+    outJmp[1] = 0x25;
+    outJmp[2] = outJmp[3] = outJmp[4] = outJmp[5] = 0x00;
+    const uint64_t stubAddr = reinterpret_cast<uint64_t>(g_stub->stub);
+    std::memcpy(outJmp + 6, &stubAddr, 8);
+    if (outNeedsPatch) *outNeedsPatch = true;
+    return true;
+}
+
+inline void setCallback(ExprCallback cb) {
+    if (g_stub && g_stub->installed) {
+        InterlockedExchangePointer(&g_stub->activeHook, reinterpret_cast<void*>(cb));
+    }
+}
+
+inline void detach(uintptr_t gameBase, bool waitForDrain) {
+    if (!g_stub && gameBase) {
+        g_stub = findExistingStub(gameBase + kExprProcessAllRva);
+    }
+    if (!g_stub) return;
+    InterlockedExchangePointer(&g_stub->activeHook, nullptr);
+    if (!waitForDrain) return;
+    const ULONGLONG t0 = GetTickCount64();
+    uint32_t spins = 0;
+    while (InterlockedCompareExchange(&g_stub->inFlight, 0, 0) > 0 &&
+           (GetTickCount64() - t0) < 1000ULL) {
+        if (spins < 256u) {
+            ++spins;
+            SwitchToThread();
+        } else {
+            Sleep(1);
+        }
+    }
+}
+
+inline bool isInstalled() { return g_stub != nullptr && g_stub->installed != 0; }
+
+}  // namespace expr_hook
+
+// Atomically installs SkeletonPose + PoseJob + CopyJob + CollectHairColliders + ExprProcessAll in ONE
+// SuspendThread pass (cutting multi-hook DX12/Streamline stalls down to a single pass).
 inline bool installAllHooksBatch(uintptr_t gameBase,
                                  pose_hook::PoseCallback poseCb,
                                  job_hook::JobCallback poseJobCb,
                                  job_hook::JobCallback copyJobCb,
                                  job_hook::JobCallback hairColCb,
                                  bool* outChained = nullptr,
-                                 bool* outHairColOk = nullptr) {
+                                 bool* outHairColOk = nullptr,
+                                 expr_hook::ExprCallback exprCb = nullptr,
+                                 bool* outExprOk = nullptr,
+                                 bool* outExprChained = nullptr) {
     if (outChained) *outChained = false;
     if (outHairColOk) *outHairColOk = false;
+    if (outExprOk) *outExprOk = false;
+    if (outExprChained) *outExprChained = false;
     if (!gameBase) return false;
 
-    uint8_t jmp[4][24] = {};
-    bool ok[4]    = {};
-    bool needs[4] = {};
+    uint8_t jmp[5][24] = {};
+    bool ok[5]    = {};
+    bool needs[5] = {};
 
     ok[0] = pose_hook::prepareInstall(gameBase, jmp[0], &needs[0], outChained);
     if (!ok[0]) return false;
@@ -633,9 +869,12 @@ inline bool installAllHooksBatch(uintptr_t gameBase,
     for (int j = 0; j < 3; ++j) {
         ok[j + 1] = job_hook::prepareSlot(*slots[j], gameBase, jmp[j + 1], &needs[j + 1]);
     }
+    if (exprCb != nullptr) {
+        ok[4] = expr_hook::prepareInstall(gameBase, jmp[4], &needs[4], outExprChained);
+    }
 
-    pose_hook::CodePatch patches[4] = {};
-    int patchOwner[4] = {};
+    pose_hook::CodePatch patches[5] = {};
+    int patchOwner[5] = {};
     int patchCount = 0;
 
     if (needs[0]) {
@@ -654,9 +893,16 @@ inline bool installAllHooksBatch(uintptr_t gameBase,
             patchOwner[patchCount++] = j + 1;
         }
     }
+    if (ok[4] && needs[4]) {
+        patches[patchCount] = {
+            gameBase + expr_hook::kExprProcessAllRva,
+            jmp[4], expr_hook::kPatchSize, expr_hook::kPatchSize
+        };
+        patchOwner[patchCount++] = 4;
+    }
 
     if (patchCount > 0) {
-        bool applied[4] = {};
+        bool applied[5] = {};
         int res = -2;
         for (int attempt = 0; attempt < 24 && res == -2; ++attempt) {
             res = pose_hook::patchCodeBatchSuspended(patches, patchCount, applied);
@@ -670,6 +916,8 @@ inline bool installAllHooksBatch(uintptr_t gameBase,
             const int owner = patchOwner[p];
             if (owner == 0) {
                 if (pose_hook::g_stub) pose_hook::g_stub->installed = 1;
+            } else if (owner == 4) {
+                if (expr_hook::g_stub) expr_hook::g_stub->installed = 1;
             } else {
                 job_hook::Slot* s = slots[owner - 1];
                 if (s->stub) s->stub->installed = 1;
@@ -685,8 +933,14 @@ inline bool installAllHooksBatch(uintptr_t gameBase,
             InterlockedExchangePointer(&slots[j]->stub->activeHook, reinterpret_cast<void*>(cbs[j]));
         }
     }
+    if (exprCb != nullptr && expr_hook::isInstalled()) {
+        expr_hook::setCallback(exprCb);
+    }
     if (outHairColOk) {
         *outHairColOk = (job_hook::g_hairCollectJob.stub && job_hook::g_hairCollectJob.stub->installed != 0);
+    }
+    if (outExprOk) {
+        *outExprOk = expr_hook::isInstalled();
     }
     return true;
 }

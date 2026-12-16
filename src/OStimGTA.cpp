@@ -141,6 +141,8 @@ static bool                         g_engineReady            = false;
 static bool                         g_poseHookInstalled      = false;
 static bool                         g_poseHookChained        = false;
 static bool                         g_hairColHookOk          = false;
+static bool                         g_exprHookOk             = false;
+static bool                         g_exprHookChained        = false;
 static bool                         g_manualUndressOverride  = false;
 static bool                         g_scriptedSceneCamMode   = false;
 static bool                         g_viewDirty              = true;
@@ -621,17 +623,22 @@ static const SceneNode* pickBestStartNode(const std::vector<Ped>& peds, const st
 static bool ensurePoseHookReady() {
     if (!g_engineReady) return false;
     if (g_poseHookInstalled) return true;
-    bool chained   = false;
-    bool hairColOk = false;
-    if (!skel::ensurePoseHookInstalled(&chained, &hairColOk)) {
+    bool chained     = false;
+    bool hairColOk   = false;
+    bool exprOk      = false;
+    bool exprChained = false;
+    if (!skel::ensurePoseHookInstalled(&chained, &hairColOk, &face_driver::onExprProcessAll, &exprOk, &exprChained)) {
         logf("ERROR: ensurePoseHookInstalled() failed!");
         return false;
     }
     g_poseHookInstalled = true;
     g_poseHookChained   = chained;
     g_hairColHookOk     = hairColOk;
-    logf("SkeletonPose hook installed lazily (chained=%d hairCol=%d)",
-         chained ? 1 : 0, hairColOk ? 1 : 0);
+    g_exprHookOk        = exprOk;
+    g_exprHookChained   = exprChained;
+    face_driver::setEnabled(g_cfg.enableFacial && g_cfg.useNativeMood && g_exprHookOk);
+    logf("SkeletonPose hook installed lazily (chained=%d hairCol=%d expr=%d exprChained=%d)",
+         chained ? 1 : 0, hairColOk ? 1 : 0, exprOk ? 1 : 0, exprChained ? 1 : 0);
     return true;
 }
 
@@ -685,6 +692,13 @@ static ThreadCallbacks makeThreadCallbacks() {
     };
 
     cb.onReleaseAnim = [](Ped ped) {
+        const auto& actors = g_thread.actors();
+        for (int i = 0; i < static_cast<int>(actors.size()) && i < face_driver::kMaxActors; ++i) {
+            if (actors[static_cast<size_t>(i)].ped == ped) {
+                face_driver::clearActor(i);
+                break;
+            }
+        }
         g_skelMgr.clearActor(ped);
         g_facial.clearActor(ped);
     };
@@ -707,6 +721,8 @@ static ThreadCallbacks makeThreadCallbacks() {
     cb.onFacialUpdate = [](Ped ped, const std::string& exprName, float excitement,
                            float speed, float lookPitch, float lookYaw) {
         if (!g_cfg.enableFacial) {
+            face_driver::setEnabled(false);
+            g_facial.clearActor(ped);
             g_skelMgr.setActorFacial(ped, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false);
             return;
         }
@@ -721,21 +737,110 @@ static ThreadCallbacks makeThreadCallbacks() {
             overrideExpr = exprName;
         }
         const float normSpeed = std::clamp((speed - 0.5f) / 2.5f, 0.0f, 1.0f);
+
+        // Locate actor slot & Drive native Rockstar FaceEngine (44 DOFs via crExpressions::ProcessAll)
+        int actorIdx = -1;
+        const ThreadActorState* act = nullptr;
+        const auto& actors = g_thread.actors();
+        for (int i = 0; i < static_cast<int>(actors.size()); ++i) {
+            if (actors[static_cast<size_t>(i)].ped == ped) {
+                actorIdx = i;
+                act      = &actors[static_cast<size_t>(i)];
+                break;
+            }
+        }
+
+        const bool wantFaceEngine = g_cfg.useNativeMood && g_exprHookOk &&
+                                    act != nullptr && actorIdx >= 0 && actorIdx < face_driver::kMaxActors;
+        const std::string exprLow = strutil::toLower(overrideExpr);
+        const bool isGeoOral = (actorIdx >= 0 && actorIdx < face_driver::kMaxActors) &&
+                               skel::isGeoOralGiver(actorIdx);
+        const bool isOralGiverExpr = (act && act->isGivingOral) || isGeoOral ||
+                                     exprLow == "openmouth" || exprLow == "blowjob" ||
+                                     exprLow == "oral" || exprLow == "deepthroating" ||
+                                     exprLow == "tongue" || exprLow == "licking";
+        const bool isOralReceiver  = (act && act->isReceivingOral);
+        float targetOralJawExtra   = 0.0f;
+
+        if (wantFaceEngine) {
+            face_driver::setEnabled(true);
+            face_driver::FaceMood mood = face_driver::FaceMood::Slow;
+            float oralOpen = 0.0f;
+
+            if ((act && act->isClimaxing) || exprLow == "climax" || exprLow == "orgasm") {
+                mood = face_driver::FaceMood::Climax;
+            } else if (isOralGiverExpr) {
+                mood               = act->isFemale ? face_driver::FaceMood::OralFemaleGiver : face_driver::FaceMood::OralMaleGiver;
+                oralOpen           = 1.0f;
+                targetOralJawExtra = act->isFemale ? 1.0f : 0.35f;
+            } else if (isOralReceiver) {
+                mood = face_driver::FaceMood::OralReceiver;
+            } else if ((act && act->isKissing) || exprLow == "kissing" || exprLow == "kiss") {
+                mood = face_driver::FaceMood::Kiss;
+            } else if (act && act->isIdlePose && excitement < 20.0f) {
+                mood = face_driver::FaceMood::Idle;
+            } else if (normSpeed > 0.65f || excitement > 70.0f) {
+                mood = face_driver::FaceMood::Fast;
+            } else {
+                mood = face_driver::FaceMood::Slow;
+            }
+
+            const uintptr_t skelObj = g_skelMgr.getActorSkelObj(ped);
+            face_driver::updateActor(actorIdx, skelObj, act->isFemale, mood, oralOpen,
+                                     excitement * 0.01f, speed, g_cfg.facialIntensity);
+        } else {
+            if (!g_cfg.useNativeMood) {
+                face_driver::setEnabled(false);
+            }
+            if (isOralGiverExpr) {
+                targetOralJawExtra = (act && !act->isFemale) ? 0.35f : 1.0f;
+            }
+        }
+
+        const auto ptMode = act ? static_cast<skel::PenisTargetMode>(act->penisTargetMode)
+                                : skel::PenisTargetMode::None;
         const FacialPoseOut fp = g_facial.updateActor(
             ped, 0.05f, overrideExpr, "", 0.0f,
-            excitement, normSpeed, lookPitch, lookYaw, g_cfg.useNativeMood);
+            excitement, normSpeed, lookPitch, lookYaw, g_cfg.useNativeMood, wantFaceEngine, targetOralJawExtra);
         g_skelMgr.setActorFacial(ped, fp.jawOpen, fp.eyePitch, fp.eyeYaw, fp.blink, fp.brow,
-                                 fp.tongueOut, fp.moodDrivesJaw);
+                                 fp.tongueOut, fp.moodDrivesJaw, fp.oralJawExtra,
+                                 isOralGiverExpr, isOralReceiver, ptMode);
     };
 
     cb.onPlaySound = [](const std::string& category, Vector3 pos, bool isFemale) {
-        // Trigger brief facial reaction on matching actor for vocal/spank events
-        if (g_cfg.enableFacial && (category == "moan" || category == "spank" || category == "climax")) {
-            for (const auto& a : g_thread.actors()) {
-                if (a.isFemale == isFemale && nat::doesEntityExist(a.ped)) {
+        // Trigger brief facial reaction & FaceEngine vocal pulse on the exact speaking actor
+        if (g_cfg.enableFacial &&
+            (category == "moan" || category == "moan_muffled" || category == "spank" ||
+             category == "climax" || category == "kiss" || category == "laugh")) {
+            const auto& actors = g_thread.actors();
+            int   bestIdx    = -1;
+            float bestDistSq = 1e30f;
+            for (int i = 0; i < static_cast<int>(actors.size()); ++i) {
+                const auto& a = actors[static_cast<size_t>(i)];
+                if (a.isFemale != isFemale || !nat::doesEntityExist(a.ped)) continue;
+                const Vector3 ap = nat::getEntityCoords(a.ped);
+                const float dx = ap.x - pos.x, dy = ap.y - pos.y, dz = ap.z - pos.z;
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (bestIdx < 0 || d2 < bestDistSq) {
+                    bestDistSq = d2;
+                    bestIdx    = i;
+                }
+            }
+            if (bestIdx >= 0) {
+                const Ped targetPed = actors[static_cast<size_t>(bestIdx)].ped;
+                if (category == "moan" || category == "moan_muffled" || category == "spank" || category == "climax") {
                     const float dur = (category == "climax") ? 2.5f : ((category == "spank") ? 0.55f : 0.85f);
-                    g_facial.triggerEvent(a.ped, category, dur);
-                    break;
+                    g_facial.triggerEvent(targetPed, (category == "moan_muffled") ? "moan" : category, dur);
+                }
+                if (bestIdx < face_driver::kMaxActors) {
+                    face_driver::VocalKind vk = face_driver::VocalKind::None;
+                    if (category == "moan" || category == "moan_muffled") vk = face_driver::VocalKind::Moan;
+                    else if (category == "climax")                        vk = face_driver::VocalKind::Climax;
+                    else if (category == "kiss")                          vk = face_driver::VocalKind::Kiss;
+                    else if (category == "laugh")                         vk = face_driver::VocalKind::Laugh;
+                    if (vk != face_driver::VocalKind::None) {
+                        g_facial.onVocalTrigger(bestIdx, vk);
+                    }
                 }
             }
         }
@@ -801,6 +906,10 @@ static ThreadCallbacks makeThreadCallbacks() {
 
     cb.onSetActorSceneTransform = [](Ped ped, float offX, float offY, float offZ, float yawRad) {
         g_skelMgr.setActorSceneTransform(ped, offX, offY, offZ, yawRad);
+    };
+
+    cb.onQuerySceneMinBodyZ = [](float& outMinZ) -> bool {
+        return skel::querySceneMinBodyZ(outMinZ);
     };
 
     cb.onUpdateHairFloors = [](const ActorFloorDef* floors, int count) {
@@ -1300,6 +1409,7 @@ static void applyAllConfigToEngines() {
     g_audio.setMoanVolume(g_cfg.moanVolume);
     g_audio.setSfxVolume(g_cfg.sfxVolume);
     g_facial.setIntensity(g_cfg.facialIntensity);
+    face_driver::setEnabled(g_cfg.enableFacial && g_cfg.useNativeMood && g_exprHookOk);
     g_freeCam.setSpeed(g_cfg.freeCamSpeed);
     g_freeCam.setFov(g_cfg.freeCamFov);
     skel::g_enableContactIK.store(g_cfg.enableContactIK, std::memory_order_relaxed);
@@ -2568,6 +2678,12 @@ static void scriptMain() {
         // ---- 4. Tick active OStim scene simulation + dynamic skeleton rebind + AFK cam guard ----
         if (g_thread.isActive()) {
             g_skelMgr.syncActorSkeletons();
+            if (g_exprHookOk) {
+                const auto& actors = g_thread.actors();
+                for (int i = 0; i < static_cast<int>(actors.size()) && i < face_driver::kMaxActors; ++i) {
+                    face_driver::updateActorSkelPtr(i, g_skelMgr.getActorSkelObj(actors[static_cast<size_t>(i)].ped));
+                }
+            }
             if (nat::isCinematicIdleCamRendering() || nat::isCinematicCamRendering()) {
                 nat::triggerCinematicCamExit();
             }
@@ -2614,6 +2730,17 @@ static void scriptMain() {
                  hasTmpl ? hair::g_diag.firstTmplPos[0] : 0.0f,
                  hasTmpl ? hair::g_diag.firstTmplPos[1] : 0.0f,
                  hasTmpl ? hair::g_diag.firstTmplPos[2] : 0.0f);
+            logf("FaceEngine: hook=%d hits=(%llu,%llu,%llu,%llu) dofs=(%u,%u,%u,%u) faults=%u",
+                 g_exprHookOk ? 1 : 0,
+                 static_cast<unsigned long long>(face_driver::g_slots[0].hits.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(face_driver::g_slots[1].hits.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(face_driver::g_slots[2].hits.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(face_driver::g_slots[3].hits.load(std::memory_order_relaxed)),
+                 face_driver::g_slots[0].lastDofs.load(std::memory_order_relaxed),
+                 face_driver::g_slots[1].lastDofs.load(std::memory_order_relaxed),
+                 face_driver::g_slots[2].lastDofs.load(std::memory_order_relaxed),
+                 face_driver::g_slots[3].lastDofs.load(std::memory_order_relaxed),
+                 face_driver::g_faults.load(std::memory_order_relaxed));
             int expReady = 2;
             if (skel::g_authDiag.ready.compare_exchange_strong(expReady, 3, std::memory_order_acq_rel)) {
                 std::string unauthStr;
@@ -2769,6 +2896,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
         SetEnvironmentVariableA("__OSTIMGTA_MENU_OPEN", "0");
         SetEnvironmentVariableA("__OSTIMGTA_SCENE_ACTIVE", "0");
         ostim::skel::shutdown(processTerminating);
+        ostim::face_driver::resetHardForUnload();
         ostim::hooks::kb_filter::uninstall(!processTerminating);
 
         // Do NOT call g_audio.shutdown() or touch XAudio2/COM under Loader Lock:

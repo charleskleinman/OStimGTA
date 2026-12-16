@@ -70,6 +70,7 @@ struct ThreadCallbacks {
                        float sceneScale, float alignScale)>                        onSetScaleParams;
     std::function<void(Ped ped, float offX, float offY, float offZ, float yawRad)> onSetActorSceneTransform;
     std::function<void(const ActorFloorDef* floors, int count)>                    onUpdateHairFloors;
+    std::function<bool(float& outMinZ)>                                            onQuerySceneMinBodyZ;
     std::function<void(Ped ped, const std::vector<SavedCharacterExpr>& exprs)>     onReapplyExprs;
     std::function<void(Ped ped)>                                                   onDeleteSpawnedPed;
 };
@@ -138,6 +139,11 @@ struct ThreadActorState {
     bool        roleMoan      = false;
     bool        roleTalk      = false;
     bool        roleMuffled   = false;
+    bool        isKissing       = false;
+    bool        isGivingOral    = false;
+    bool        isReceivingOral = false;
+    bool        isIdlePose      = false;
+    uint8_t     penisTargetMode = 0;  // 0=None, 1=Oral, 2=Handjob, 3=Other (penetration/boobjob/etc.)
     std::string roleExpr;
     std::string actionExpr;
 };
@@ -407,9 +413,12 @@ public:
             }
         }
 
-        active_         = false;
-        currentNode_    = nullptr;
-        rolePermIndex_  = 0;
+        active_             = false;
+        currentNode_        = nullptr;
+        rolePermIndex_      = 0;
+        autoFloorLiftZ_     = 0.0f;
+        autoFloorLocked_    = false;
+        autoFloorWarmupSec_ = 0.0f;
         rolePermTotal_  = 1;
         autoMode_       = false;
         autoStage_      = AutoModeStage::None;
@@ -437,6 +446,9 @@ public:
                 return;
             }
         }
+
+        // 1b. One-shot Auto Ground-Floor Lift (measured once after all transitions + pose crossfade settle, then locked!)
+        updateAutoFloorLift(dtSec);
 
         // 2. Maintain actor alignment, lock & body size (single post-transform pass)
         applyAllActorTransforms();
@@ -710,6 +722,9 @@ public:
                 rolePermIndex_ = std::max(0, rolePermTotal_ - 1);
             }
         }
+        autoFloorLiftZ_     = 0.0f;
+        autoFloorLocked_    = false;
+        autoFloorWarmupSec_ = 0.0f;
         for (ThreadActorState& a : actors_) {
             a.hasSceneTransform = false;
             a.sosOffset         = 0;
@@ -910,6 +925,9 @@ public:
 
         actors_[static_cast<size_t>(slotIdx)] = std::move(st);
 
+        autoFloorLiftZ_     = 0.0f;
+        autoFloorLocked_    = false;
+        autoFloorWarmupSec_ = 0.0f;
         for (ThreadActorState& a : actors_) {
             a.hasSceneTransform = false;
             a.sosOffset         = 0;
@@ -1091,7 +1109,10 @@ private:
     float                         peakAnnCooldown_  = 0.0f;
     float                         facialAccum_      = 0.0f;
     float                         hairFloorAccum_   = 0.0f;
-    bool                          hairFloorDirty_   = true;
+    bool                          hairFloorDirty_     = true;
+    float                         autoFloorLiftZ_     = 0.0f;
+    bool                          autoFloorLocked_    = false;
+    float                         autoFloorWarmupSec_ = 0.0f;
 
     mutable std::mutex            snapshotMtx_;
     ThreadSnapshot                snapshot_{};
@@ -1440,8 +1461,8 @@ private:
         const float targetY    = sceneOrigin.y + sSin * entX + sCos * entY;
 
         const float desiredCenterZ = hasRoot
-            ? (sceneOrigin.z + targetChar[2] + actorOffZ + al.z - rootBindT[2])
-            : (sceneOrigin.z + a.originZOffset + actorOffZ + al.z);
+            ? (sceneOrigin.z + autoFloorLiftZ_ + targetChar[2] + actorOffZ + al.z - rootBindT[2])
+            : (sceneOrigin.z + autoFloorLiftZ_ + a.originZOffset + actorOffZ + al.z);
         const float cmdZ = desiredCenterZ - a.coordsZShift;
 
         // SET_ENTITY_HEADING takes RADIANS on GTA VI 1.0.2.1.
@@ -1553,6 +1574,45 @@ private:
         }
     }
 
+    void updateAutoFloorLift(float dtSec) {
+        if (autoFloorLocked_) return;
+        if (!active_ || !currentNode_ || !cb_.onQuerySceneMinBodyZ) {
+            autoFloorLiftZ_     = 0.0f;
+            autoFloorWarmupSec_ = 0.0f;
+            return;
+        }
+        const std::string fType = strutil::canonicalFurniture(furniture_.type);
+        const bool isElevatedFurniture = furniture_.valid && !fType.empty() && fType != "wall";
+        if (isElevatedFurniture) {
+            autoFloorLiftZ_  = 0.0f;
+            autoFloorLocked_ = true;
+            return;
+        }
+
+        // Never measure or lock during intermediate transition nodes or multi-hop route queues!
+        if (currentNode_->isTransition || !nodeQueue_.empty()) {
+            autoFloorLiftZ_     = 0.0f;
+            autoFloorWarmupSec_ = 0.0f;
+            return;
+        }
+
+        // Wait for the 0.25s skeleton crossfade + 0.15s settle margin at autoFloorLiftZ_ == 0.0f
+        // so all actors are 100% in the final settled scene pose before measuring!
+        autoFloorWarmupSec_ += dtSec;
+        if (autoFloorWarmupSec_ < 0.40f) {
+            return;
+        }
+
+        float liveMinZ = 0.0f;
+        if (!cb_.onQuerySceneMinBodyZ(liveMinZ)) return;
+
+        // One-shot calculation at autoFloorLiftZ_ == 0.0f -> zero feedback, zero transition swing, zero jitter!
+        float neededLift = anchorPos_.z - liveMinZ;
+        if (neededLift < 0.015f) neededLift = 0.0f;  // 15 mm deadzone so normal ground scenes stay at exact 0.0
+        autoFloorLiftZ_  = std::clamp(neededLift, 0.0f, 1.25f);
+        autoFloorLocked_ = true;
+    }
+
     Vector3 computeSceneOrigin() const {
         if (!currentNode_) return anchorPos_;
         const float aSin    = std::sin(anchorHeadingRad_);
@@ -1637,9 +1697,14 @@ private:
             ThreadActorState& a = actors_[static_cast<size_t>(i)];
             a.baseExcInc    = 0.0f;
             a.maxExcitement = 100.0f;
-            a.roleMoan      = false;
-            a.roleTalk      = false;
-            a.roleMuffled   = false;
+            a.roleMoan        = false;
+            a.roleTalk        = false;
+            a.roleMuffled     = false;
+            a.isKissing       = false;
+            a.isGivingOral    = false;
+            a.isReceivingOral = false;
+            a.isIdlePose      = false;
+            a.penisTargetMode = 0;
             a.roleExpr.clear();
             a.actionExpr.clear();
 
@@ -1734,6 +1799,133 @@ private:
             }
         }
 
+        // Pass 3: classify per-actor FaceEngine mood flags (kiss / oral giver / oral receiver / idle)
+        auto containsAny = [](const std::string& s, std::initializer_list<const char*> toks) -> bool {
+            for (const char* tk : toks) {
+                if (s.find(tk) != std::string::npos) return true;
+            }
+            return false;
+        };
+        bool anyExplicitActionFlag = false;
+        for (const SceneActionRef& ref : currentNode_->actions) {
+            const std::string aid = strutil::toLower(canonicalActionId(ref));
+            const ActionDef*  ad  = graph_->findAction(ref.type);
+
+            bool actOral = containsAny(aid, {
+                "blowjob", "deepthroat", "fellatio", "facefuck", "face fuck", "skullfuck",
+                "throat", "suckingpenis", "lickingpenis", "cunnilingus", "rimjob",
+                "anilingus", "facesit", "vulvallicking", "penilelicking",
+                "suckingnipple", "oral", "69"
+            });
+            bool actHandjob = !actOral && containsAny(aid, {
+                "handjob", "jerking", "stroking", "masturbat", "rubbingpenis", "wank"
+            });
+            bool actOtherSex = !actOral && !actHandjob && containsAny(aid, {
+                "vaginal", "anal", "boobjob", "titfuck", "footjob", "thighjob",
+                "grinding", "tribbing", "frot", "cowgirl", "missionary", "doggy",
+                "penetration", "intercourse", "sex"
+            });
+            bool actKiss = containsAny(aid, {"kiss", "makeout", "cuddle", "hug"});
+            if (ad) {
+                for (const auto& t : ad->tags) {
+                    const std::string tl = strutil::toLower(t);
+                    if (containsAny(tl, {"oral", "blowjob", "cunnilingus", "fellatio", "deepthroat"})) actOral = true;
+                    if (!actOral && containsAny(tl, {"handjob", "masturbation", "jerking"})) actHandjob = true;
+                    if (!actOral && !actHandjob && containsAny(tl, {"vaginal", "anal", "intercourse", "penetration", "boobjob", "footjob", "thighjob"})) actOtherSex = true;
+                    if (containsAny(tl, {"kiss", "makeout", "cuddle"})) actKiss = true;
+                }
+            }
+
+            if (actOral) {
+                // In OStim JSON, ref.actor is ALWAYS the anatomical oral giver (mouth owner) and ref.target
+                // is the receiver; ref.performer only marks the dominant mover (e.g. male in Facefuck)!
+                const int giverSlot = ref.actor;
+                if (giverSlot >= 0 && giverSlot < static_cast<int>(actors_.size())) {
+                    actors_[static_cast<size_t>(giverSlot)].isGivingOral = true;
+                    anyExplicitActionFlag = true;
+                }
+                if (ref.target >= 0 && ref.target < static_cast<int>(actors_.size()) && ref.target != giverSlot) {
+                    ThreadActorState& rcv = actors_[static_cast<size_t>(ref.target)];
+                    rcv.isReceivingOral = true;
+                    rcv.penisTargetMode = 1;  // Oral (highest priority)
+                    anyExplicitActionFlag = true;
+                }
+            } else if (actHandjob) {
+                const int hjTarget = (ref.target >= 0 && ref.target < static_cast<int>(actors_.size()))
+                                         ? ref.target
+                                         : ref.actor;
+                if (hjTarget >= 0 && hjTarget < static_cast<int>(actors_.size())) {
+                    ThreadActorState& rcv = actors_[static_cast<size_t>(hjTarget)];
+                    if (rcv.penisTargetMode != 1) rcv.penisTargetMode = 2;  // Handjob
+                    anyExplicitActionFlag = true;
+                }
+            } else if (actOtherSex) {
+                auto markOther = [&](int s) {
+                    if (s >= 0 && s < static_cast<int>(actors_.size())) {
+                        ThreadActorState& act = actors_[static_cast<size_t>(s)];
+                        if (act.penisTargetMode == 0) act.penisTargetMode = 3;  // Other
+                    }
+                };
+                markOther(ref.actor);
+                markOther(ref.target);
+            }
+            if (actKiss) {
+                if (ref.actor >= 0 && ref.actor < static_cast<int>(actors_.size())) {
+                    actors_[static_cast<size_t>(ref.actor)].isKissing = true;
+                    anyExplicitActionFlag = true;
+                }
+                if (ref.target >= 0 && ref.target < static_cast<int>(actors_.size())) {
+                    actors_[static_cast<size_t>(ref.target)].isKissing = true;
+                    anyExplicitActionFlag = true;
+                }
+            }
+        }
+
+        // Fallback to scene ID / tags when actions didn't specify oral/kiss explicitly
+        if (!anyExplicitActionFlag) {
+            std::string metaLow = strutil::toLower(currentNode_->id + " " + currentNode_->displayName);
+            for (const auto& t : currentNode_->tags) {
+                metaLow += ' ';
+                metaLow += strutil::toLower(t);
+            }
+            const bool nodeKiss = containsAny(metaLow, {"kiss", "makeout", "cuddle"});
+            const bool nodeOral = containsAny(metaLow, {"oral", "blowjob", "fellatio", "facefuck", "face fuck", "skullfuck", "throat", "suckingpenis", "lickingpenis", "cunnilingus", "facesit", "deepthroat", "69"});
+            const bool nodeHandjob = !nodeOral && containsAny(metaLow, {"handjob", "jerk", "masturbat", "wank"});
+            const bool nodeOtherSex = !nodeOral && !nodeHandjob && graph_->isNodeSexual(*currentNode_);
+            const bool nodeIdle = (currentNode_->isIdle() || currentNode_->isIntro()) &&
+                                  !nodeKiss && !nodeOral && !nodeHandjob && !graph_->isNodeSexual(*currentNode_);
+
+            for (ThreadActorState& a : actors_) {
+                if (nodeKiss) {
+                    a.isKissing = true;
+                } else if (nodeOral) {
+                    const std::string re = strutil::toLower(a.roleExpr);
+                    if (containsAny(re, {"openmouth", "oral", "blowjob", "tongue", "lick", "deepthroat"})) {
+                        a.isGivingOral = true;
+                    } else if (containsAny(metaLow, {"69"})) {
+                        a.isGivingOral = true;
+                        a.isReceivingOral = true;
+                        if (a.penisTargetMode == 0) a.penisTargetMode = 1;
+                    } else if (containsAny(metaLow, {"cunnilingus", "facesit"})) {
+                        if (!a.isFemale) a.isGivingOral = true;
+                        else             a.isReceivingOral = true;
+                    } else {
+                        if (a.isFemale)  a.isGivingOral = true;
+                        else {
+                            a.isReceivingOral = true;
+                            if (a.penisTargetMode == 0) a.penisTargetMode = 1;
+                        }
+                    }
+                } else if (nodeHandjob) {
+                    if (!a.isFemale && a.penisTargetMode == 0) a.penisTargetMode = 2;
+                } else if (nodeOtherSex) {
+                    if (a.penisTargetMode == 0) a.penisTargetMode = 3;
+                } else if (nodeIdle) {
+                    a.isIdlePose = true;
+                }
+            }
+        }
+
         // Apply automatic undressing required by scene actions (unless actor has noStrip)
         if (autoUndress_) {
             for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
@@ -1791,10 +1983,13 @@ private:
 
     void enterNode(const SceneNode* node, bool crossfade) {
         if (!node) return;
-        currentNode_      = node;
-        speedIdx_         = node->defaultSpeed;
-        phaseSec_         = 0.0f;
-        strokeFoleyAccum_ = 0.0f;
+        currentNode_        = node;
+        speedIdx_           = node->defaultSpeed;
+        phaseSec_           = 0.0f;
+        strokeFoleyAccum_   = 0.0f;
+        autoFloorLiftZ_     = 0.0f;
+        autoFloorLocked_    = false;
+        autoFloorWarmupSec_ = 0.0f;
         for (ThreadActorState& a : actors_) {
             a.sosOffset         = 0;
             a.hasSceneTransform = false;
