@@ -51,6 +51,243 @@ inline bool isReadable(uintptr_t addr, size_t n) {
     return addr + n <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
 }
 
+inline bool isExecutable(uintptr_t addr, size_t n = 1) {
+    if (addr < 0x10000 || n == 0 || addr + n < addr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) ||
+        mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        return false;
+    }
+    constexpr DWORD kExecMask =
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & kExecMask) == 0) return false;
+    return addr + n <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+}
+
+enum class PatchKind : uint8_t {
+    None        = 0,  // Already installed / rebound to our existing persistent stub
+    WriteCode   = 1,  // Requires SuspendThread + RIP check + memcpy of `len` bytes at `patchAddr`
+    AtomicPtr64 = 2,  // Atomic 8-byte InterlockedExchange64 at `patchAddr` (relay+6 or target+6)
+};
+
+struct PreparedPatch {
+    PatchKind kind      = PatchKind::None;
+    uintptr_t patchAddr = 0;
+    size_t    len       = 0;
+    size_t    guardLen  = 0;
+    uint8_t   bytes[24] = {};
+    uint64_t  ptrVal    = 0;
+};
+
+template <class StubPageT>
+inline StubPageT* matchOurStubFromCodePtr(uintptr_t codePtr, uint64_t magic, uintptr_t target) {
+    constexpr size_t kStubOff = offsetof(StubPageT, stub);
+    if (codePtr < 0x10000u + kStubOff) return nullptr;
+    const uintptr_t pageAddr = codePtr - kStubOff;
+    if ((pageAddr & 0xFFFu) != 0) return nullptr;
+    StubPageT probe{};
+    if (!isReadable(pageAddr, sizeof(StubPageT)) || !guardedPeek(pageAddr, &probe, sizeof(probe))) {
+        return nullptr;
+    }
+    if (probe.magic != magic || probe.target != target) return nullptr;
+    return reinterpret_cast<StubPageT*>(pageAddr);
+}
+
+inline bool applyAtomicPtr64(uintptr_t addr, uint64_t newVal) {
+    if (addr < 0x10000u) return false;
+    DWORD oldProt = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(addr), sizeof(uint64_t), PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return false;
+    }
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(addr), static_cast<LONG64>(newVal));
+    DWORD dummy = 0;
+    VirtualProtect(reinterpret_cast<void*>(addr), sizeof(uint64_t), oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<const void*>(addr), sizeof(uint64_t));
+    return true;
+}
+
+inline void* allocNearExecutablePage(uintptr_t target) {
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uintptr_t gran   = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000u;
+    const uintptr_t minApp = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    const uintptr_t maxApp = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+
+    constexpr uintptr_t kMaxDist = 0x78000000ULL;
+    const uintptr_t loBound = (target > minApp + kMaxDist) ? (target - kMaxDist) : minApp;
+    const uintptr_t hiBound = (maxApp > target + kMaxDist) ? (target + kMaxDist) : maxApp;
+
+    auto tryRange = [&](uintptr_t start, uintptr_t end, bool forward) -> void* {
+        if (forward) {
+            uintptr_t cur = (start + gran - 1) & ~(gran - 1);
+            while (cur < end) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (!VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi))) break;
+                const uintptr_t regEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                if (mbi.State == MEM_FREE) {
+                    const uintptr_t cand = (cur + gran - 1) & ~(gran - 1);
+                    if (cand + 0x1000u <= regEnd && cand < end) {
+                        void* p = VirtualAlloc(reinterpret_cast<void*>(cand), 0x1000,
+                                               MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                        if (p) return p;
+                    }
+                }
+                if (regEnd <= cur) break;
+                cur = (regEnd + gran - 1) & ~(gran - 1);
+            }
+        } else {
+            uintptr_t cur = start & ~(gran - 1);
+            while (cur > end) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (!VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi))) break;
+                const uintptr_t regBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+                const uintptr_t regEnd  = regBase + mbi.RegionSize;
+                if (mbi.State == MEM_FREE) {
+                    const uintptr_t cand = cur & ~(gran - 1);
+                    if (cand >= regBase && cand >= end && cand + 0x1000u <= regEnd) {
+                        void* p = VirtualAlloc(reinterpret_cast<void*>(cand), 0x1000,
+                                               MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                        if (p) return p;
+                    }
+                }
+                if (regBase < gran || regBase <= end) break;
+                cur = (regBase - gran) & ~(gran - 1);
+            }
+        }
+        return nullptr;
+    };
+
+    if (void* p = tryRange(target, hiBound, true)) return p;
+    return tryRange(target, loBound, false);
+}
+
+enum class TargetDetourMode : uint8_t {
+    Invalid          = 0,
+    AlreadyOurs      = 1,
+    CleanPrologue    = 2,
+    PatchTargetPtr64 = 3,  // target is FF 25 00 00 00 00 <foreign> -> atomically swap target+6
+    PatchRelayPtr64  = 4,  // target is E9 -> relay is FF 25 00 00 00 00 <foreign> -> atomically swap relay+6
+    PatchNearE9      = 5,  // target is E9 -> arbitrary code -> allocate near-relay + patch ONLY 5B E9 at target
+};
+
+template <class StubPageT>
+inline TargetDetourMode inspectTargetDetour(uintptr_t target,
+                                            const uint8_t* origBytes,
+                                            size_t patchLen,
+                                            uint64_t magic,
+                                            uint64_t* outChainTarget,
+                                            uintptr_t* outPtrPatchAddr,
+                                            StubPageT** outExistingStub) {
+    if (outChainTarget) *outChainTarget = 0;
+    if (outPtrPatchAddr) *outPtrPatchAddr = 0;
+    if (outExistingStub) *outExistingStub = nullptr;
+
+    uint8_t curBytes[24] = {};
+    if (!guardedPeek(target, curBytes, patchLen)) return TargetDetourMode::Invalid;
+
+    if (std::memcmp(curBytes, origBytes, patchLen) == 0) {
+        return TargetDetourMode::CleanPrologue;
+    }
+
+    // Case 1: 14-byte FF 25 00 00 00 00 <abs64> (Kerosene / BodyDetails / previous OStimGTA)
+    if (curBytes[0] == 0xFF && curBytes[1] == 0x25 &&
+        curBytes[2] == 0x00 && curBytes[3] == 0x00 &&
+        curBytes[4] == 0x00 && curBytes[5] == 0x00) {
+        uint64_t existingDest = 0;
+        std::memcpy(&existingDest, curBytes + 6, 8);
+        if (!isExecutable(static_cast<uintptr_t>(existingDest), 1)) {
+            return TargetDetourMode::Invalid;
+        }
+        if (auto* ours = matchOurStubFromCodePtr<StubPageT>(static_cast<uintptr_t>(existingDest), magic, target)) {
+            if (outExistingStub) *outExistingStub = ours;
+            return TargetDetourMode::AlreadyOurs;
+        }
+        if (outChainTarget) *outChainTarget = existingDest;
+        if (outPtrPatchAddr) *outPtrPatchAddr = target + 6;
+        return TargetDetourMode::PatchTargetPtr64;
+    }
+
+    // Case 2: 5-byte E9 <rel32> (VISF bbc_mods.dll / larp_loader::detour / MinHook / etc.)
+    if (curBytes[0] == 0xE9) {
+        int32_t rel = 0;
+        std::memcpy(&rel, curBytes + 1, 4);
+        const uintptr_t relay = static_cast<uintptr_t>(
+            static_cast<intptr_t>(target + 5) + static_cast<intptr_t>(rel));
+        if (!isExecutable(relay, 1)) {
+            return TargetDetourMode::Invalid;
+        }
+        uint8_t relayBytes[14] = {};
+        if (isExecutable(relay, 14) && guardedPeek(relay, relayBytes, 14) &&
+            relayBytes[0] == 0xFF && relayBytes[1] == 0x25 &&
+            relayBytes[2] == 0x00 && relayBytes[3] == 0x00 &&
+            relayBytes[4] == 0x00 && relayBytes[5] == 0x00) {
+            // Case 2A: relay is FF 25 00 00 00 00 <u64> (larp_loader::detour or our Case 2B near-relay)
+            uint64_t existingDest = 0;
+            std::memcpy(&existingDest, relayBytes + 6, 8);
+            if (!isExecutable(static_cast<uintptr_t>(existingDest), 1)) {
+                return TargetDetourMode::Invalid;
+            }
+            if (auto* ours = matchOurStubFromCodePtr<StubPageT>(static_cast<uintptr_t>(existingDest), magic, target)) {
+                if (outExistingStub) *outExistingStub = ours;
+                return TargetDetourMode::AlreadyOurs;
+            }
+            if (outChainTarget) *outChainTarget = existingDest;
+            if (outPtrPatchAddr) *outPtrPatchAddr = relay + 6;
+            return TargetDetourMode::PatchRelayPtr64;
+        }
+        // Case 2B: relay is arbitrary executable code within ±2GB
+        if (auto* ours = matchOurStubFromCodePtr<StubPageT>(relay, magic, target)) {
+            if (outExistingStub) *outExistingStub = ours;
+            return TargetDetourMode::AlreadyOurs;
+        }
+        if (outChainTarget) *outChainTarget = static_cast<uint64_t>(relay);
+        return TargetDetourMode::PatchNearE9;
+    }
+
+    return TargetDetourMode::Invalid;
+}
+
+inline void finalizePatchPlan(TargetDetourMode mode,
+                              uintptr_t target,
+                              size_t patchLen,
+                              uintptr_t ptrPatchAddr,
+                              uint8_t* nearRelay,
+                              uint64_t stubAddr,
+                              PreparedPatch& outPlan) {
+    outPlan = PreparedPatch{};
+    if (mode == TargetDetourMode::CleanPrologue) {
+        outPlan.kind      = PatchKind::WriteCode;
+        outPlan.patchAddr = target;
+        outPlan.len       = patchLen;
+        outPlan.guardLen  = patchLen;
+        std::memset(outPlan.bytes, 0x90, sizeof(outPlan.bytes));
+        outPlan.bytes[0] = 0xFF;
+        outPlan.bytes[1] = 0x25;
+        outPlan.bytes[2] = outPlan.bytes[3] = outPlan.bytes[4] = outPlan.bytes[5] = 0x00;
+        std::memcpy(outPlan.bytes + 6, &stubAddr, 8);
+    } else if (mode == TargetDetourMode::PatchTargetPtr64 || mode == TargetDetourMode::PatchRelayPtr64) {
+        outPlan.kind      = PatchKind::AtomicPtr64;
+        outPlan.patchAddr = ptrPatchAddr;
+        outPlan.len       = sizeof(uint64_t);
+        outPlan.ptrVal    = stubAddr;
+    } else if (mode == TargetDetourMode::PatchNearE9 && nearRelay) {
+        nearRelay[0] = 0xFF;
+        nearRelay[1] = 0x25;
+        nearRelay[2] = nearRelay[3] = nearRelay[4] = nearRelay[5] = 0x00;
+        std::memcpy(nearRelay + 6, &stubAddr, 8);
+        FlushInstructionCache(GetCurrentProcess(), nearRelay, 16);
+
+        const int32_t newRel = static_cast<int32_t>(
+            reinterpret_cast<intptr_t>(nearRelay) - static_cast<intptr_t>(target + 5));
+        outPlan.kind      = PatchKind::WriteCode;
+        outPlan.patchAddr = target;
+        outPlan.len       = 5;
+        outPlan.guardLen  = 5;
+        outPlan.bytes[0]  = 0xE9;
+        std::memcpy(outPlan.bytes + 1, &newRel, 4);
+    }
+}
+
 // ============================================================================
 //  1. PoseHookStub — Chainable Persistent Detour on SkeletonPose (0x04DA5740)
 // ============================================================================
@@ -273,10 +510,10 @@ inline PoseStubPage* findExistingStub(uintptr_t target) {
     return reinterpret_cast<PoseStubPage*>(addr);
 }
 
-// Prepares the persistent stub page & jump bytes without suspending threads.
-// Sets *outNeedsPatch=false if already installed from this or a previous reload.
-inline bool prepareInstall(uintptr_t gameBase, uint8_t outJmp[24], bool* outNeedsPatch, bool* outChained = nullptr) {
-    if (outNeedsPatch) *outNeedsPatch = false;
+// Prepares the persistent stub page & patch plan without suspending threads.
+// Sets outPlan.kind=PatchKind::None if already installed from this or a previous reload.
+inline bool prepareInstall(uintptr_t gameBase, PreparedPatch& outPlan, bool* outChained = nullptr) {
+    outPlan = PreparedPatch{};
     if (outChained) *outChained = false;
     if (!gameBase) return false;
     const uintptr_t target = gameBase + kSkelPoseRva;
@@ -286,39 +523,43 @@ inline bool prepareInstall(uintptr_t gameBase, uint8_t outJmp[24], bool* outNeed
         return true;
     }
 
-    uint8_t curBytes[24] = {};
-    if (!guardedPeek(target, curBytes, kPatchSize)) return false;
-
     uint64_t chainTarget = 0;
-    const bool isOrig = (std::memcmp(curBytes, kOrigProlog, kPatchSize) == 0);
-    if (!isOrig) {
-        // Case A: 14-byte FF 25 00 00 00 00 <abs64> (Kerosene / BodyDetails)
-        if (curBytes[0] == 0xFF && curBytes[1] == 0x25 &&
-            curBytes[2] == 0x00 && curBytes[3] == 0x00 &&
-            curBytes[4] == 0x00 && curBytes[5] == 0x00) {
-            std::memcpy(&chainTarget, curBytes + 6, 8);
-            if (chainTarget < 0x10000ULL || !isReadable(static_cast<uintptr_t>(chainTarget), 8)) {
-                return false;
-            }
+    uintptr_t ptrPatchAddr = 0;
+    PoseStubPage* matchedOurs = nullptr;
+    const TargetDetourMode mode = inspectTargetDetour<PoseStubPage>(
+        target, kOrigProlog, kPatchSize, kMagic, &chainTarget, &ptrPatchAddr, &matchedOurs);
+    if (mode == TargetDetourMode::Invalid) return false;
+    if (mode == TargetDetourMode::AlreadyOurs && matchedOurs) {
+        g_stub = matchedOurs;
+        g_stub->installed = 1;
+        char envBuf[48] = {};
+        std::snprintf(envBuf, sizeof(envBuf), "%llX",
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_stub)));
+        SetEnvironmentVariableA(kEnvVar, envBuf);
+        return true;
+    }
+    if (mode != TargetDetourMode::CleanPrologue && outChained) {
+        *outChained = true;
+    }
+
+    uint8_t* nearRelay = nullptr;
+    if (mode == TargetDetourMode::PatchNearE9) {
+        nearRelay = static_cast<uint8_t*>(allocNearExecutablePage(target));
+        if (!nearRelay) return false;
+        const int64_t delta = reinterpret_cast<intptr_t>(nearRelay) - static_cast<intptr_t>(target + 5);
+        if (delta < INT32_MIN || delta > INT32_MAX) {
+            VirtualFree(nearRelay, 0, MEM_RELEASE);
+            return false;
         }
-        // Case B: 5-byte E9 <rel32> near jump detour
-        else if (curBytes[0] == 0xE9) {
-            int32_t rel = 0;
-            std::memcpy(&rel, curBytes + 1, 4);
-            const uintptr_t dest = static_cast<uintptr_t>(
-                static_cast<intptr_t>(target + 5) + static_cast<intptr_t>(rel));
-            if (dest < 0x10000 || !isReadable(dest, 8)) return false;
-            chainTarget = static_cast<uint64_t>(dest);
-        } else {
-            return false;  // Unknown prologue bytes — refuse to patch
-        }
-        if (outChained) *outChained = true;
     }
 
     if (!g_stub) {
         auto* h = static_cast<PoseStubPage*>(
             VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-        if (!h) return false;
+        if (!h) {
+            if (nearRelay) VirtualFree(nearRelay, 0, MEM_RELEASE);
+            return false;
+        }
         buildStubPage(h, target, chainTarget);
         FlushInstructionCache(GetCurrentProcess(), h, 0x1000);
         RtlAddFunctionTable(&h->rf, 1, reinterpret_cast<DWORD64>(h));
@@ -329,28 +570,27 @@ inline bool prepareInstall(uintptr_t gameBase, uint8_t outJmp[24], bool* outNeed
         g_stub = h;
     }
 
-    std::memset(outJmp, 0x90, 24);
-    outJmp[0] = 0xFF;
-    outJmp[1] = 0x25;
-    outJmp[2] = outJmp[3] = outJmp[4] = outJmp[5] = 0x00;
-    const uint64_t stubAddr = reinterpret_cast<uint64_t>(g_stub->stub);
-    std::memcpy(outJmp + 6, &stubAddr, 8);
-    if (outNeedsPatch) *outNeedsPatch = true;
-    return true;
+    finalizePatchPlan(mode, target, kPatchSize, ptrPatchAddr, nearRelay,
+                      reinterpret_cast<uint64_t>(g_stub->stub), outPlan);
+    return outPlan.kind != PatchKind::None;
 }
 
 // Lazily installs (or reattaches across reload) the persistent detour on SkeletonPose (0x04DA5740).
 // Returns true if ready to accept callbacks.
 inline bool install(uintptr_t gameBase, bool* outChained = nullptr) {
-    uint8_t jmp[24] = {};
-    bool needsPatch = false;
-    if (!prepareInstall(gameBase, jmp, &needsPatch, outChained)) return false;
-    if (!needsPatch) return true;
+    PreparedPatch plan{};
+    if (!prepareInstall(gameBase, plan, outChained)) return false;
+    if (plan.kind == PatchKind::None) return true;
 
-    const uintptr_t target = gameBase + kSkelPoseRva;
+    if (plan.kind == PatchKind::AtomicPtr64) {
+        if (!applyAtomicPtr64(plan.patchAddr, plan.ptrVal)) return false;
+        g_stub->installed = 1;
+        return true;
+    }
+
     int res = -2;
     for (int attempt = 0; attempt < 24 && res == -2; ++attempt) {
-        res = patchCodeSuspended(target, jmp, kPatchSize, kPatchSize);
+        res = patchCodeSuspended(plan.patchAddr, plan.bytes, plan.len, plan.guardLen);
         if (res == -2) SwitchToThread();
     }
     if (res < 0) return false;
@@ -512,8 +752,8 @@ inline JobStubPage* findExisting(const Slot& s, uintptr_t target) {
     return reinterpret_cast<JobStubPage*>(addr);
 }
 
-inline bool prepareSlot(Slot& s, uintptr_t gameBase, uint8_t outJmp[24], bool* outNeedsPatch) {
-    if (outNeedsPatch) *outNeedsPatch = false;
+inline bool prepareSlot(Slot& s, uintptr_t gameBase, PreparedPatch& outPlan) {
+    outPlan = PreparedPatch{};
     if (!gameBase || s.patchLen < 14 || s.patchLen > sizeof(JobStubPage::saved)) return false;
     const uintptr_t target = gameBase + s.rva;
     if (!s.stub) s.stub = findExisting(s, target);
@@ -521,24 +761,29 @@ inline bool prepareSlot(Slot& s, uintptr_t gameBase, uint8_t outJmp[24], bool* o
         return true;
     }
 
-    uint8_t curBytes[24] = {};
-    if (!guardedPeek(target, curBytes, s.patchLen)) return false;
-
     uint64_t chainTarget = 0;
-    if (std::memcmp(curBytes, s.origBytes, s.patchLen) != 0) {
-        if (curBytes[0] == 0xFF && curBytes[1] == 0x25 &&
-            curBytes[2] == 0x00 && curBytes[3] == 0x00 &&
-            curBytes[4] == 0x00 && curBytes[5] == 0x00) {
-            std::memcpy(&chainTarget, curBytes + 6, 8);
-            if (chainTarget < 0x10000ULL || !isReadable(static_cast<uintptr_t>(chainTarget), 8)) return false;
-        } else if (curBytes[0] == 0xE9) {
-            int32_t rel = 0;
-            std::memcpy(&rel, curBytes + 1, 4);
-            const uintptr_t dest = static_cast<uintptr_t>(
-                static_cast<intptr_t>(target + 5) + static_cast<intptr_t>(rel));
-            if (dest < 0x10000 || !isReadable(dest, 8)) return false;
-            chainTarget = static_cast<uint64_t>(dest);
-        } else {
+    uintptr_t ptrPatchAddr = 0;
+    JobStubPage* matchedOurs = nullptr;
+    const TargetDetourMode mode = inspectTargetDetour<JobStubPage>(
+        target, s.origBytes, s.patchLen, s.magic, &chainTarget, &ptrPatchAddr, &matchedOurs);
+    if (mode == TargetDetourMode::Invalid) return false;
+    if (mode == TargetDetourMode::AlreadyOurs && matchedOurs) {
+        s.stub = matchedOurs;
+        s.stub->installed = 1;
+        char envBuf[48] = {};
+        std::snprintf(envBuf, sizeof(envBuf), "%llX",
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(s.stub)));
+        SetEnvironmentVariableA(s.envVar, envBuf);
+        return true;
+    }
+
+    uint8_t* nearRelay = nullptr;
+    if (mode == TargetDetourMode::PatchNearE9) {
+        nearRelay = static_cast<uint8_t*>(allocNearExecutablePage(target));
+        if (!nearRelay) return false;
+        const int64_t delta = reinterpret_cast<intptr_t>(nearRelay) - static_cast<intptr_t>(target + 5);
+        if (delta < INT32_MIN || delta > INT32_MAX) {
+            VirtualFree(nearRelay, 0, MEM_RELEASE);
             return false;
         }
     }
@@ -546,7 +791,10 @@ inline bool prepareSlot(Slot& s, uintptr_t gameBase, uint8_t outJmp[24], bool* o
     if (!s.stub) {
         auto* h = static_cast<JobStubPage*>(
             VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-        if (!h) return false;
+        if (!h) {
+            if (nearRelay) VirtualFree(nearRelay, 0, MEM_RELEASE);
+            return false;
+        }
         buildJobStub(h, s.magic, target, s.patchLen, chainTarget);
         FlushInstructionCache(GetCurrentProcess(), h, 0x1000);
         RtlAddFunctionTable(&h->rf, 1, reinterpret_cast<DWORD64>(h));
@@ -557,24 +805,21 @@ inline bool prepareSlot(Slot& s, uintptr_t gameBase, uint8_t outJmp[24], bool* o
         s.stub = h;
     }
 
-    std::memset(outJmp, 0x90, 24);
-    outJmp[0] = 0xFF; outJmp[1] = 0x25;
-    outJmp[2] = outJmp[3] = outJmp[4] = outJmp[5] = 0x00;
-    const uint64_t stubAddr = reinterpret_cast<uint64_t>(s.stub->stub);
-    std::memcpy(outJmp + 6, &stubAddr, 8);
-    if (outNeedsPatch) *outNeedsPatch = true;
-    return true;
+    finalizePatchPlan(mode, target, s.patchLen, ptrPatchAddr, nearRelay,
+                      reinterpret_cast<uint64_t>(s.stub->stub), outPlan);
+    return outPlan.kind != PatchKind::None;
 }
 
 inline bool installSlot(Slot& s, uintptr_t gameBase, JobCallback cb) {
-    uint8_t jmp[24] = {};
-    bool needsPatch = false;
-    if (!prepareSlot(s, gameBase, jmp, &needsPatch)) return false;
-    if (needsPatch) {
-        const uintptr_t target = gameBase + s.rva;
+    PreparedPatch plan{};
+    if (!prepareSlot(s, gameBase, plan)) return false;
+    if (plan.kind == PatchKind::AtomicPtr64) {
+        if (!applyAtomicPtr64(plan.patchAddr, plan.ptrVal)) return false;
+        s.stub->installed = 1;
+    } else if (plan.kind == PatchKind::WriteCode) {
         int res = -2;
         for (int attempt = 0; attempt < 24 && res == -2; ++attempt) {
-            res = pose_hook::patchCodeSuspended(target, jmp, s.patchLen, s.patchLen);
+            res = pose_hook::patchCodeSuspended(plan.patchAddr, plan.bytes, plan.len, plan.guardLen);
             if (res == -2) SwitchToThread();
         }
         if (res < 0) return false;
@@ -743,8 +988,8 @@ inline ExprStubPage* findExistingStub(uintptr_t target) {
     return reinterpret_cast<ExprStubPage*>(addr);
 }
 
-inline bool prepareInstall(uintptr_t gameBase, uint8_t outJmp[24], bool* outNeedsPatch, bool* outChained = nullptr) {
-    if (outNeedsPatch) *outNeedsPatch = false;
+inline bool prepareInstall(uintptr_t gameBase, PreparedPatch& outPlan, bool* outChained = nullptr) {
+    outPlan = PreparedPatch{};
     if (outChained) *outChained = false;
     if (!gameBase) return false;
     const uintptr_t target = gameBase + kExprProcessAllRva;
@@ -754,37 +999,43 @@ inline bool prepareInstall(uintptr_t gameBase, uint8_t outJmp[24], bool* outNeed
         return true;
     }
 
-    uint8_t curBytes[24] = {};
-    if (!guardedPeek(target, curBytes, kPatchSize)) return false;
-
     uint64_t chainTarget = 0;
-    const bool isOrig = (std::memcmp(curBytes, kOrigProlog, kPatchSize) == 0);
-    if (!isOrig) {
-        // Chain cleanly over existing FF 25 00 00 00 00 <abs64> or E9 <rel32> detours (sameOrDetoured)
-        if (curBytes[0] == 0xFF && curBytes[1] == 0x25 &&
-            curBytes[2] == 0x00 && curBytes[3] == 0x00 &&
-            curBytes[4] == 0x00 && curBytes[5] == 0x00) {
-            std::memcpy(&chainTarget, curBytes + 6, 8);
-            if (chainTarget < 0x10000ULL || !isReadable(static_cast<uintptr_t>(chainTarget), 8)) {
-                return false;
-            }
-        } else if (curBytes[0] == 0xE9) {
-            int32_t rel = 0;
-            std::memcpy(&rel, curBytes + 1, 4);
-            const uintptr_t dest = static_cast<uintptr_t>(
-                static_cast<intptr_t>(target + 5) + static_cast<intptr_t>(rel));
-            if (dest < 0x10000 || !isReadable(dest, 8)) return false;
-            chainTarget = static_cast<uint64_t>(dest);
-        } else {
+    uintptr_t ptrPatchAddr = 0;
+    ExprStubPage* matchedOurs = nullptr;
+    const TargetDetourMode mode = inspectTargetDetour<ExprStubPage>(
+        target, kOrigProlog, kPatchSize, kMagic, &chainTarget, &ptrPatchAddr, &matchedOurs);
+    if (mode == TargetDetourMode::Invalid) return false;
+    if (mode == TargetDetourMode::AlreadyOurs && matchedOurs) {
+        g_stub = matchedOurs;
+        g_stub->installed = 1;
+        char envBuf[48] = {};
+        std::snprintf(envBuf, sizeof(envBuf), "%llX",
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_stub)));
+        SetEnvironmentVariableA(kEnvVar, envBuf);
+        return true;
+    }
+    if (mode != TargetDetourMode::CleanPrologue && outChained) {
+        *outChained = true;
+    }
+
+    uint8_t* nearRelay = nullptr;
+    if (mode == TargetDetourMode::PatchNearE9) {
+        nearRelay = static_cast<uint8_t*>(allocNearExecutablePage(target));
+        if (!nearRelay) return false;
+        const int64_t delta = reinterpret_cast<intptr_t>(nearRelay) - static_cast<intptr_t>(target + 5);
+        if (delta < INT32_MIN || delta > INT32_MAX) {
+            VirtualFree(nearRelay, 0, MEM_RELEASE);
             return false;
         }
-        if (outChained) *outChained = true;
     }
 
     if (!g_stub) {
         auto* h = static_cast<ExprStubPage*>(
             VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-        if (!h) return false;
+        if (!h) {
+            if (nearRelay) VirtualFree(nearRelay, 0, MEM_RELEASE);
+            return false;
+        }
         buildExprStub(h, target, chainTarget);
         FlushInstructionCache(GetCurrentProcess(), h, 0x1000);
         RtlAddFunctionTable(&h->rf, 1, reinterpret_cast<DWORD64>(h));
@@ -795,14 +1046,9 @@ inline bool prepareInstall(uintptr_t gameBase, uint8_t outJmp[24], bool* outNeed
         g_stub = h;
     }
 
-    std::memset(outJmp, 0x90, 24);
-    outJmp[0] = 0xFF;
-    outJmp[1] = 0x25;
-    outJmp[2] = outJmp[3] = outJmp[4] = outJmp[5] = 0x00;
-    const uint64_t stubAddr = reinterpret_cast<uint64_t>(g_stub->stub);
-    std::memcpy(outJmp + 6, &stubAddr, 8);
-    if (outNeedsPatch) *outNeedsPatch = true;
-    return true;
+    finalizePatchPlan(mode, target, kPatchSize, ptrPatchAddr, nearRelay,
+                      reinterpret_cast<uint64_t>(g_stub->stub), outPlan);
+    return outPlan.kind != PatchKind::None;
 }
 
 inline void setCallback(ExprCallback cb) {
@@ -853,11 +1099,10 @@ inline bool installAllHooksBatch(uintptr_t gameBase,
     if (outExprChained) *outExprChained = false;
     if (!gameBase) return false;
 
-    uint8_t jmp[5][24] = {};
-    bool ok[5]    = {};
-    bool needs[5] = {};
+    PreparedPatch plans[5] = {};
+    bool ok[5] = {};
 
-    ok[0] = pose_hook::prepareInstall(gameBase, jmp[0], &needs[0], outChained);
+    ok[0] = pose_hook::prepareInstall(gameBase, plans[0], outChained);
     if (!ok[0]) return false;
 
     job_hook::Slot* slots[3] = {
@@ -867,38 +1112,42 @@ inline bool installAllHooksBatch(uintptr_t gameBase,
     };
     job_hook::JobCallback cbs[3] = {poseJobCb, copyJobCb, hairColCb};
     for (int j = 0; j < 3; ++j) {
-        ok[j + 1] = job_hook::prepareSlot(*slots[j], gameBase, jmp[j + 1], &needs[j + 1]);
+        ok[j + 1] = job_hook::prepareSlot(*slots[j], gameBase, plans[j + 1]);
     }
     if (exprCb != nullptr) {
-        ok[4] = expr_hook::prepareInstall(gameBase, jmp[4], &needs[4], outExprChained);
+        ok[4] = expr_hook::prepareInstall(gameBase, plans[4], outExprChained);
     }
+
+    auto markInstalled = [&](int owner) {
+        if (owner == 0) {
+            if (pose_hook::g_stub) pose_hook::g_stub->installed = 1;
+        } else if (owner == 4) {
+            if (expr_hook::g_stub) expr_hook::g_stub->installed = 1;
+        } else {
+            job_hook::Slot* s = slots[owner - 1];
+            if (s->stub) s->stub->installed = 1;
+        }
+    };
 
     pose_hook::CodePatch patches[5] = {};
     int patchOwner[5] = {};
     int patchCount = 0;
 
-    if (needs[0]) {
-        patches[patchCount] = {
-            gameBase + pose_hook::kSkelPoseRva,
-            jmp[0], pose_hook::kPatchSize, pose_hook::kPatchSize
-        };
-        patchOwner[patchCount++] = 0;
-    }
-    for (int j = 0; j < 3; ++j) {
-        if (ok[j + 1] && needs[j + 1]) {
+    for (int owner = 0; owner < 5; ++owner) {
+        if (!ok[owner]) continue;
+        const PreparedPatch& pl = plans[owner];
+        if (pl.kind == PatchKind::AtomicPtr64) {
+            if (applyAtomicPtr64(pl.patchAddr, pl.ptrVal)) {
+                markInstalled(owner);
+            } else if (owner == 0) {
+                return false;
+            }
+        } else if (pl.kind == PatchKind::WriteCode) {
             patches[patchCount] = {
-                gameBase + slots[j]->rva,
-                jmp[j + 1], slots[j]->patchLen, slots[j]->patchLen
+                pl.patchAddr, pl.bytes, pl.len, pl.guardLen
             };
-            patchOwner[patchCount++] = j + 1;
+            patchOwner[patchCount++] = owner;
         }
-    }
-    if (ok[4] && needs[4]) {
-        patches[patchCount] = {
-            gameBase + expr_hook::kExprProcessAllRva,
-            jmp[4], expr_hook::kPatchSize, expr_hook::kPatchSize
-        };
-        patchOwner[patchCount++] = 4;
     }
 
     if (patchCount > 0) {
@@ -908,19 +1157,12 @@ inline bool installAllHooksBatch(uintptr_t gameBase,
             res = pose_hook::patchCodeBatchSuspended(patches, patchCount, applied);
             if (res == -2) SwitchToThread();
         }
-        if (res < 0 && needs[0] && !applied[0]) {
+        if (res < 0 && plans[0].kind == PatchKind::WriteCode && !applied[0]) {
             return false;
         }
         for (int p = 0; p < patchCount; ++p) {
-            if (!applied[p]) continue;
-            const int owner = patchOwner[p];
-            if (owner == 0) {
-                if (pose_hook::g_stub) pose_hook::g_stub->installed = 1;
-            } else if (owner == 4) {
-                if (expr_hook::g_stub) expr_hook::g_stub->installed = 1;
-            } else {
-                job_hook::Slot* s = slots[owner - 1];
-                if (s->stub) s->stub->installed = 1;
+            if (applied[p]) {
+                markInstalled(patchOwner[p]);
             }
         }
     }

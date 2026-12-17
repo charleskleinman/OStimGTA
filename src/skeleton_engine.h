@@ -87,10 +87,66 @@ inline bool rd(uintptr_t addr, T& out) {
     return hooks::guardedPeek(addr, &out, sizeof(T));
 }
 
-inline bool sigMatches(const SigSpec& s) {
+inline void skelLog(const char* msg) {
+    if (!msg) return;
+    logLine(msg);
+    OutputDebugStringA(msg);
+    OutputDebugStringA("\n");
+}
+
+inline bool sigMatchesOrDetoured(const uint8_t* p, const uint8_t* sig, size_t len, bool* outDetoured = nullptr) {
+    if (outDetoured) *outDetoured = false;
+    if (!p || !sig || len == 0 || len > 20) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
     uint8_t cur[20] = {};
-    return g_base != 0 && hooks::guardedPeek(g_base + s.rva, cur, s.len) &&
-           std::memcmp(cur, s.bytes, s.len) == 0;
+    if (!hooks::guardedPeek(addr, cur, len)) return false;
+    if (std::memcmp(cur, sig, len) == 0) return true;
+
+    // 5-byte near jump detour: E9 <rel32> (VISF / larp_loader::detour / MinHook / etc.)
+    if (cur[0] == 0xE9) {
+        uint8_t j5[5] = {};
+        if (len >= 5) {
+            std::memcpy(j5, cur, 5);
+        } else if (!hooks::guardedPeek(addr, j5, 5)) {
+            return false;
+        }
+        int32_t rel = 0;
+        std::memcpy(&rel, j5 + 1, 4);
+        const uintptr_t dest = static_cast<uintptr_t>(
+            static_cast<intptr_t>(addr + 5) + static_cast<intptr_t>(rel));
+        if (hooks::isExecutable(dest, 1)) {
+            if (outDetoured) *outDetoured = true;
+            return true;
+        }
+        return false;
+    }
+
+    // 14-byte absolute jump detour: FF 25 00 00 00 00 <abs64>
+    if (len >= 6 && cur[0] == 0xFF && cur[1] == 0x25 &&
+        cur[2] == 0x00 && cur[3] == 0x00 && cur[4] == 0x00 && cur[5] == 0x00) {
+        uint8_t j14[14] = {};
+        if (len >= 14) {
+            std::memcpy(j14, cur, 14);
+        } else if (!hooks::guardedPeek(addr, j14, 14)) {
+            return false;
+        }
+        uint64_t dest = 0;
+        std::memcpy(&dest, j14 + 6, 8);
+        if (hooks::isExecutable(static_cast<uintptr_t>(dest), 1)) {
+            if (outDetoured) *outDetoured = true;
+            return true;
+        }
+        return false;
+    }
+
+    return false;
+}
+
+inline bool sigMatches(const SigSpec& s, bool* outDetoured = nullptr) {
+    if (outDetoured) *outDetoured = false;
+    if (g_base == 0) return false;
+    return sigMatchesOrDetoured(
+        reinterpret_cast<const uint8_t*>(g_base + s.rva), s.bytes, s.len, outDetoured);
 }
 
 inline bool guardedReadCString(uintptr_t ptr, char* out, size_t maxLen) {
@@ -630,12 +686,50 @@ inline bool init(uintptr_t gameBase) {
     uint32_t pe = 0, stamp = 0, imgSize = 0;
     if (!g_base || !rd(g_base + 0x3C, pe) || pe < 0x40 || pe > 0x1000 ||
         !rd(g_base + pe + 8, stamp) || !rd(g_base + pe + 0x18 + 0x38, imgSize)) {
+        skelLog("[OStimGTA] skel::init FAILED: invalid gameBase or PE header");
         return false;
     }
-    if (stamp != kBuildStamp || imgSize != kImageSize) return false;
-    if (!sigMatches(kResolvePedSig) || !sigMatches(kBoneIndexSig) ||
-        !sigMatches(kSkelUpdateSig) || !sigMatches(kWorldPosSig) || !sigMatches(kWorldRotSig)) {
+    if (stamp != kBuildStamp || imgSize != kImageSize) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+                      "[OStimGTA] skel::init FAILED: build mismatch (stamp=%u imgSize=0x%08X, expected %u / 0x%08X)",
+                      stamp, imgSize, kBuildStamp, kImageSize);
+        skelLog(buf);
         return false;
+    }
+
+    struct NamedSig {
+        const char*    name;
+        const SigSpec* spec;
+    };
+    const NamedSig kChecks[5] = {
+        {"ResolvePed", &kResolvePedSig},
+        {"BoneIndex",  &kBoneIndexSig},
+        {"SkelUpdate", &kSkelUpdateSig},
+        {"WorldPos",   &kWorldPosSig},
+        {"WorldRot",   &kWorldRotSig},
+    };
+    for (const auto& c : kChecks) {
+        bool detoured = false;
+        if (!sigMatches(*c.spec, &detoured)) {
+            uint8_t b[8] = {};
+            hooks::guardedPeek(g_base + c.spec->rva, b, sizeof(b));
+            char buf[224];
+            std::snprintf(buf, sizeof(buf),
+                          "[OStimGTA] skel::init FAILED: %s (RVA 0x%08X) prologue mismatch (%02X %02X %02X %02X %02X %02X %02X %02X)",
+                          c.name, c.spec->rva, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+            skelLog(buf);
+            return false;
+        }
+        if (detoured) {
+            uint8_t b[6] = {};
+            hooks::guardedPeek(g_base + c.spec->rva, b, sizeof(b));
+            char buf[192];
+            std::snprintf(buf, sizeof(buf),
+                          "[OStimGTA] skel::init: %s (RVA 0x%08X) detoured by another mod (%02X %02X %02X %02X %02X %02X), accepting",
+                          c.name, c.spec->rva, b[0], b[1], b[2], b[3], b[4], b[5]);
+            skelLog(buf);
+        }
     }
     g_initState = 1;
     return true;

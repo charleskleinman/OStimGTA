@@ -396,21 +396,55 @@ inline bool readable(uint64_t p, size_t n) {
     return true;
 }
 
+inline bool executable(uint64_t p) {
+    if (p < 0x10000) return false;
+    MEMORY_BASIC_INFORMATION mi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(p), &mi, sizeof(mi)) ||
+        mi.State != MEM_COMMIT || (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        return false;
+    }
+    constexpr DWORD kExecMask =
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return (mi.Protect & kExecMask) != 0;
+}
+
 inline bool same(uint64_t rva, const uint8_t* sig, size_t n) {
     return readable(g_base + rva, n) &&
            std::memcmp(reinterpret_cast<const void*>(g_base + rva), sig, n) == 0;
 }
 
-inline bool sameOrDetoured(uint64_t rva, const uint8_t* sig, size_t n, size_t prefix) {
+inline bool sameOrDetoured(uint64_t rva, const uint8_t* sig, size_t n, size_t prefix = 0) {
     if (same(rva, sig, n)) return true;
-    if (prefix >= 5 && prefix < n && readable(g_base + rva, n)) {
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(g_base + rva);
-        bool nops = true;
-        for (size_t i = 5; i < prefix; ++i) nops = nops && (p[i] == 0x90);
-        if (p[0] == 0xE9 && nops && std::memcmp(p + prefix, sig + prefix, n - prefix) == 0) {
-            return true;
+    const uint64_t addr = g_base + rva;
+    if (!readable(addr, 5)) return false;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(addr);
+
+    // 5-byte near jump detour: E9 <rel32> (VISF / larp_loader::detour / MinHook / etc.)
+    if (p[0] == 0xE9) {
+        int32_t rel = 0;
+        std::memcpy(&rel, p + 1, 4);
+        const uint64_t dest = static_cast<uint64_t>(
+            static_cast<int64_t>(addr + 5) + static_cast<int64_t>(rel));
+        if (executable(dest)) return true;
+        if (prefix >= 5 && prefix < n && readable(addr, n)) {
+            bool nops = true;
+            for (size_t i = 5; i < prefix; ++i) nops = nops && (p[i] == 0x90);
+            if (nops && std::memcmp(p + prefix, sig + prefix, n - prefix) == 0) {
+                return true;
+            }
         }
+        return false;
     }
+
+    // 14-byte absolute jump detour: FF 25 00 00 00 00 <abs64>
+    if (readable(addr, 14) &&
+        p[0] == 0xFF && p[1] == 0x25 &&
+        p[2] == 0x00 && p[3] == 0x00 && p[4] == 0x00 && p[5] == 0x00) {
+        uint64_t dest = 0;
+        std::memcpy(&dest, p + 6, 8);
+        return executable(dest);
+    }
+
     return false;
 }
 
@@ -506,27 +540,27 @@ inline bool initMetaPed() {
     if (!nativeExists(nid::WEAR_METAPED_PIECE)) return false;
 
     const bool okCore =
-        same(kResolveRva, kResolveSig, sizeof(kResolveSig)) &&
-        same(kMetaRva, kMetaSig, sizeof(kMetaSig)) &&
-        same(kKeyRva, kKeySig, sizeof(kKeySig)) &&
-        same(kResidentRva, kResidentSig, sizeof(kResidentSig)) &&
-        same(kRequestRva, kRequestSig, sizeof(kRequestSig));
+        sameOrDetoured(kResolveRva, kResolveSig, sizeof(kResolveSig)) &&
+        sameOrDetoured(kMetaRva, kMetaSig, sizeof(kMetaSig)) &&
+        sameOrDetoured(kKeyRva, kKeySig, sizeof(kKeySig)) &&
+        sameOrDetoured(kResidentRva, kResidentSig, sizeof(kResidentSig)) &&
+        sameOrDetoured(kRequestRva, kRequestSig, sizeof(kRequestSig));
     if (!okCore) return false;
 
     g_canRemove     = sameOrDetoured(kRemoveRva, kRemoveSig, sizeof(kRemoveSig), 10);
-    g_canRemoveItem = same(kRemoveItemRva, kRemoveItemSig, sizeof(kRemoveItemSig));
-    g_canPin        = same(kModelRva, kModelSig, sizeof(kModelSig)) &&
-                      same(kLookRva, kLookSig, sizeof(kLookSig));
+    g_canRemoveItem = sameOrDetoured(kRemoveItemRva, kRemoveItemSig, sizeof(kRemoveItemSig));
+    g_canPin        = sameOrDetoured(kModelRva, kModelSig, sizeof(kModelSig)) &&
+                      sameOrDetoured(kLookRva, kLookSig, sizeof(kLookSig));
     g_canWholeLook  = g_canPin &&
-                      same(kRecordRva, kRecordSig, sizeof(kRecordSig)) &&
-                      same(kDressRva, kDressSig, sizeof(kDressSig));
-    g_canLookup     = same(kLookupRva, kLookupSig, sizeof(kLookupSig));
-    g_canExpr       = same(kExprObjRva, kExprObjSig, sizeof(kExprObjSig)) &&
-                      same(kSetExprRva, kSetExprSig, sizeof(kSetExprSig));
+                      sameOrDetoured(kRecordRva, kRecordSig, sizeof(kRecordSig)) &&
+                      sameOrDetoured(kDressRva, kDressSig, sizeof(kDressSig));
+    g_canLookup     = sameOrDetoured(kLookupRva, kLookupSig, sizeof(kLookupSig));
+    g_canExpr       = sameOrDetoured(kExprObjRva, kExprObjSig, sizeof(kExprObjSig)) &&
+                      sameOrDetoured(kSetExprRva, kSetExprSig, sizeof(kSetExprSig));
 
     const bool okLock =
-        same(kRvaLockAcquire, kLockAcquireSig, sizeof(kLockAcquireSig)) &&
-        same(kRvaLockRelease, kLockReleaseSig, sizeof(kLockReleaseSig)) &&
+        sameOrDetoured(kRvaLockAcquire, kLockAcquireSig, sizeof(kLockAcquireSig)) &&
+        sameOrDetoured(kRvaLockRelease, kLockReleaseSig, sizeof(kLockReleaseSig)) &&
         readable(g_base + kRvaEngineLock, 0x18);
     if (okLock) {
         g_fnLockAcquire = reinterpret_cast<LockFn>(g_base + kRvaLockAcquire);
