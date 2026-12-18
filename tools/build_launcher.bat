@@ -1,12 +1,19 @@
 @echo off
 setlocal enabledelayedexpansion
 
+rem Builds the installer with PyInstaller (--onefile).
+rem   build_launcher.bat            -> tools\dist\OStimGTA_Installer.exe
+
 set "TOOLS_DIR=%~dp0"
 if "%TOOLS_DIR:~-1%"=="\" set "TOOLS_DIR=%TOOLS_DIR:~0,-1%"
 for %%I in ("%TOOLS_DIR%\..") do set "REPO_ROOT=%%~fI"
 
+set "EXE_NAME=%~1"
+if "%EXE_NAME%"=="" set "EXE_NAME=OStimGTA_Installer"
+set "LOCAL_ARGS="
+
 echo ============================================================
-echo Building OStimGTA_Installer.exe (PyInstaller --onefile)
+echo Building %EXE_NAME%.exe (PyInstaller --onefile)
 echo Repo root: %REPO_ROOT%
 echo ============================================================
 
@@ -26,15 +33,18 @@ python -m PyInstaller ^
     --clean ^
     --onefile ^
     --windowed ^
-    --name OStimGTA_Installer ^
+    --name %EXE_NAME% ^
     --icon "%TOOLS_DIR%\ostim_icon.ico" ^
     --add-data "%TOOLS_DIR%\ostim_icon.ico;." ^
     --paths "%TOOLS_DIR%" ^
     --distpath "%TOOLS_DIR%\dist" ^
-    --workpath "%TOOLS_DIR%\build" ^
+    --workpath "%TOOLS_DIR%\build\%EXE_NAME%_work" ^
     --specpath "%TOOLS_DIR%\build" ^
+    !LOCAL_ARGS! ^
     --hidden-import inspect_hkx ^
     --hidden-import convert_ostim ^
+    --hidden-import bake_contacts ^
+    --hidden-import audit_animations ^
     --hidden-import py7zr ^
     --hidden-import PIL.DdsImagePlugin ^
     --hidden-import PIL.PngImagePlugin ^
@@ -66,7 +76,7 @@ if not "%BUILD_RC%"=="0" (
 
 echo.
 echo ============================================================
-echo Build succeeded: %TOOLS_DIR%\dist\OStimGTA_Installer.exe
+echo Build succeeded: %TOOLS_DIR%\dist\%EXE_NAME%.exe
 echo ============================================================
-dir "%TOOLS_DIR%\dist\OStimGTA_Installer.exe"
+dir "%TOOLS_DIR%\dist\%EXE_NAME%.exe"
 exit /b 0

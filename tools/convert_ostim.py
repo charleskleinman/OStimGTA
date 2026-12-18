@@ -1,30 +1,21 @@
 #!/usr/bin/env python3
 """
-OStimNG + Multi-Pack -> OStimGTA Complete Asset Conversion Pipeline.
+OStimNG + Universal Add-On -> OStimGTA Asset Conversion Pipeline.
 
-Converts ALL 10 humanoid OStim Standalone animation packs (base OStimNG + 9 addon packs
-under _ref/packs/) into dist/OStimGTA:
-  1. All Havok .hkx animations -> binary .oanim v1 clips + manifest.json
+Converts base OStimNG plus any user-imported OStim Standalone add-on packs into OStimGTA format:
+  1. Havok .hkx animations -> binary .oanim v2 clips + manifest.json
      + verified canonical Skyrim bind pose diagnostic report.
-     Supports all observed Skyrim/XPMSSE/Billyy/Anub track layouts (97, 99, 108, 109,
-     115, 120, 126, 156, 242) via dynamic bone-name FK resolution.
-  2. Tetherball Adapted vs Spawned FOMOD deduplication:
-     Selects Adapted variants (verified to match base OStimNG furniture Z-anchors & carry
-     real bed/chair/bench/table/wall/shelf furniture tags, avoiding +0.60m mid-air floating
-     from Spawned AnimObject furniture clips) while always keeping *InvisibleFurniture /
-     AnubsFurniture / NCK30Furniture.
-  3. OSex port integration: matches osex_<mod>_<suffix> to 0Sx...-<suffix>.hkx
-     case-insensitively, applies assorted_patches/OSA Vanilla & OSA Attire overlays,
-     and injects timed annotations from annotations-vanilla.json & annotations-attire.json.
-  4. OARE integration with assorted_patches/OARE scene, HKX & annotation overlays.
-  5. Scene JSON normalization: normalizes "modpack" to clean 10-pack labels, deduplicates
-     and merges Tetherball manualHubs/tt_*.json navigations across modules/packs,
+     Supports all observed Skyrim/XPMSSE track layouts (97, 99, 108, 109, 115, 120, 126, 156, 242)
+     via dynamic bone-name FK resolution.
+  2. Generic pack layout auto-detection: discovers meshes/, SKSE/Plugins/OStim scenes,
+     timed annotations, icons (choosing a single theme when multiple FOMOD icon themes exist),
+     sounds, and translations, while automatically deduplicating spawned-furniture FOMOD variants.
+  3. Scene JSON normalization: merges shared manualHubs/tt_*.json navigation hubs across packs,
      materializes reverse "origin" navigation edges so C++ GraphTable connects all packs,
-     and excludes unplayable scenes / missing speed clips cleanly.
-  6. Merges all supporting OStim JSONs (actions, action tags, facial expressions,
+     and filters out unplayable scenes / missing speed clips cleanly.
+  4. Merges all supporting OStim JSONs (actions, action tags, facial expressions,
      furniture types, sequences, voice sets, options, actor properties, equip objects,
-     events), UTF-8 translations, WAV sounds, and RGBA PNG icons (<=128x128, using
-     hub-icons/ostim theme for Tetherball packs).
+     events), UTF-8 translations, WAV sounds, and RGBA PNG icons (<=128x128).
 """
 
 from __future__ import annotations
@@ -71,7 +62,7 @@ class ConversionCancelled(Exception):
 # ---------------------------------------------------------------------------
 
 OANIM_MAGIC = b"OANM"
-OANIM_VERSION = 1
+OANIM_VERSION = 2  # v2 = v1 + per-frame spine0Off[3]; bumping this also invalidates the incremental cache
 OANIM_FLAG_HAS_ROOT_POS = 1 << 0
 OANIM_FLAG_LOOPING = 1 << 1
 OANIM_TARGET_FPS = 30.0
@@ -230,28 +221,136 @@ def _build_topo_order(parents: Dict[int, Optional[int]]) -> List[int]:
 FK_TOPO_ORDER_ALL = _build_topo_order(SKYRIM_PARENTS)
 FK_TOPO_ORDER_BASE = [b for b in FK_TOPO_ORDER_ALL if b < 97]
 
-# Excluded Spawned FOMOD folders across Tetherball packs (Adapted variant selected instead)
-EXCLUDED_SPAWNED_DIRS = (
-    "anubsspawnfurniture",
-    "billyysspawnedfurniture",
-    "billyysdomspawnedfurniture",
-    "leitospawnedfurniture",
-    "nibblesspawnedfurniture",
-    "nck30spawned",
-)
-
-PACK_ORDER = [
+PACK_ORDER: List[str] = [
     "OStim",
-    "Billyy",
-    "Anub",
-    "OARE",
-    "Leito",
-    "Nibbles",
-    "Lovemaking",
-    "NCK30",
-    "Community",
-    "OSex",
 ]
+
+
+# User-added OStim add-ons (GitHub link / local archive): (pack label, cache folder under packs_dir).
+GENERIC_PACKS: List[Tuple[str, str]] = []
+
+# Folder names never scanned inside a generic pack. Spawned-furniture variants duplicate the adapted ones.
+_GENERIC_SKIP_DIRS = {"behaviors", "nemesis_engine", "anim-objects", "_zips", ".git", ".github", "source", "sources"}
+
+
+def register_generic_pack(label: str, folder: str) -> None:
+    """Register a user-added OStim Standalone add-on whose layout is auto-detected."""
+    if label not in PACK_ORDER:
+        PACK_ORDER.append(label)
+    if (label, folder) not in GENERIC_PACKS:
+        GENERIC_PACKS.append((label, folder))
+
+
+_spawn_variant_cache: Dict[str, bool] = {}
+
+
+def _is_spawn_variant(root_abs: str, parts: List[str], i: int) -> bool:
+    """A "spawned furniture" FOMOD variant duplicates the adapted one: a module-level folder
+    (pack root, SKSE/Plugins/OStim/<Module>, meshes/.../Animations/<Module>) with a non-spawn sibling.
+    Menu sections such as scenes/manualHubs/TT FM/Spawned Furniture are kept."""
+    if any(p.lower() == "scenes" for p in parts[:i]):
+        return False
+    parent = os.path.join(root_abs, *parts[:i])
+    key = os.path.join(parent, parts[i]).lower()
+    hit = _spawn_variant_cache.get(key)
+    if hit is None:
+        try:
+            sibs = [d for d in os.listdir(parent) if os.path.isdir(os.path.join(parent, d))]
+        except OSError:
+            sibs = []
+        hit = any("spawn" not in d.lower() for d in sibs if d != parts[i])
+        _spawn_variant_cache[key] = hit
+    return hit
+
+
+def _pick_icon_themes(icon_dirs: List[str]) -> List[str]:
+    """Theme packs ship <X>/<theme>/Interface/OStim alternatives (hub-icons/ostim, /neon, ...): keep one per <X>."""
+    groups: Dict[str, List[str]] = {}
+    for d in icon_dirs:
+        theme_dir = os.path.dirname(os.path.dirname(d))            # <X>/<theme>
+        groups.setdefault(os.path.dirname(theme_dir), []).append(d)
+    out: List[str] = []
+    for d in icon_dirs:
+        theme_dir = os.path.dirname(os.path.dirname(d))
+        grp = groups[os.path.dirname(theme_dir)]
+        if len(grp) == 1:
+            out.append(d)
+            continue
+        names = {os.path.basename(os.path.dirname(os.path.dirname(g))).lower(): g for g in grp}
+        best = names.get("ostim") or names.get("default") or sorted(grp)[0]
+        if d == best:
+            out.append(d)
+    return out
+
+
+def make_generic_excluder(root: str) -> Callable[[str], bool]:
+    """Exclusion rule for generic packs, applied only to the path BELOW the pack root."""
+    root_abs = os.path.abspath(root)
+    fomod_meta: Dict[str, bool] = {}
+
+    def excl(path: str) -> bool:
+        rel = os.path.relpath(os.path.abspath(path), root_abs)
+        parts = [p for p in re.split(r"[\\/]+", rel) if p and p != "."]
+        for i, part in enumerate(parts):
+            low = part.lower()
+            if low in _GENERIC_SKIP_DIRS:
+                return True
+            if "spawn" in low and _is_spawn_variant(root_abs, parts, i):
+                return True
+            if low == "fomod":  # only the installer metadata folder, not packs that keep data under fomod/
+                d = os.path.join(root_abs, *parts[: i + 1])
+                if d not in fomod_meta:
+                    fomod_meta[d] = os.path.isfile(os.path.join(d, "ModuleConfig.xml"))
+                if fomod_meta[d]:
+                    return True
+        return False
+
+    return excl
+
+
+def scan_generic_pack_layout(root: str) -> Dict[str, List[str]]:
+    """Find the OStim content folders of an arbitrary add-on (any nesting, e.g. fomod option folders)."""
+    excl = make_generic_excluder(root)
+    out: Dict[str, List[str]] = {"meshes": [], "ostim": [], "icons": [], "sounds": [], "translations": []}
+    for dirpath, dirnames, _ in os.walk(root):
+        dirnames[:] = [d for d in sorted(dirnames) if not excl(os.path.join(dirpath, d))]
+        chain = [p.lower() for p in re.split(r"[\\/]+", os.path.relpath(dirpath, root)) if p and p != "."]
+        if not chain:
+            continue
+        if chain[-1] == "meshes":
+            out["meshes"].append(dirpath)
+            dirnames[:] = []
+        elif chain[-3:] == ["skse", "plugins", "ostim"]:
+            out["ostim"].append(dirpath)
+            dirnames[:] = []
+        elif chain[-2:] == ["interface", "ostim"]:
+            out["icons"].append(dirpath)
+            dirnames[:] = []
+        elif chain[-3:] == ["sound", "fx", "ostim"]:
+            out["sounds"].append(dirpath)
+            dirnames[:] = []
+        elif chain[-2:] == ["interface", "translations"]:
+            out["translations"].append(dirpath)
+            dirnames[:] = []
+    out["icons"] = _pick_icon_themes(out["icons"])
+    return out
+
+
+def count_generic_pack(root: str) -> Tuple[int, int]:
+    """(.hkx clips, scene JSONs) an add-on would contribute; 0, 0 means it is not an OStim add-on."""
+    layout = scan_generic_pack_layout(root)
+    excl = make_generic_excluder(root)
+    hkx = scenes = 0
+    for md in layout["meshes"]:
+        for dp, dn, fn in os.walk(md):
+            dn[:] = [d for d in dn if not excl(os.path.join(dp, d))]
+            hkx += sum(1 for f in fn if f.lower().endswith(".hkx"))
+    for od in layout["ostim"]:
+        for dp, dn, fn in os.walk(od):
+            dn[:] = [d for d in dn if not excl(os.path.join(dp, d))]
+            if "scenes" in [p.lower() for p in re.split(r"[\\/]+", os.path.relpath(dp, od))]:
+                scenes += sum(1 for f in fn if f.lower().endswith(".json"))
+    return hkx, scenes
 
 
 # ---------------------------------------------------------------------------
@@ -663,13 +762,13 @@ def resolve_fk_and_slots(
 ) -> Tuple[List[Tuple[int, int]], Dict[int, Optional[int]], List[int], int]:
     """
     Resolve (slot_tracks, parents_by_track, topo_order, pelvis_track) dynamically for ANY
-    Skyrim/XPMSSE/Billyy/Anub track layout (97, 99, 108, 109, 115, 120, 126, 156, 242).
+    Skyrim/XPMSSE track layout (97, 99, 108, 109, 115, 120, 126, 156, 242).
 
     Crucial safety rule for slots 52..55 (L/R Breast & Butt):
       - When embedded annotation_track_names are present, ONLY include slots 52..55 and
-        PreBreast/PreButt if their exact bone names exist in the file! (108/109/115/120/126-
-        track Billyy/Anub clips store Wing/Item bones at tracks 99..106, while 156-track
-        Billyy clips store PreBreast/Breast/PreButt/Butt at tracks 126..133!)
+        PreBreast/PreButt if their exact bone names exist in the file! (Some 108..126-track
+        clips store Wing/Item bones at tracks 99..106, while 156-track clips store
+        PreBreast/Breast/PreButt/Butt at tracks 126..133.)
       - When annotation_track_names are absent, ONLY include XPMSSE slots 52..55 if
         num_transform_tracks == 242 (verified canonical XPMSSE layout).
     """
@@ -773,7 +872,7 @@ def convert_single_hkx(
     bind_inv_by_slot: Dict[int, np.ndarray],
     extra_annotations: Sequence[Tuple[float, str]] = (),
 ) -> Dict:
-    """Convert one .hkx file to .oanim v1 binary format and return manifest metadata."""
+    """Convert one .hkx file to .oanim v2 binary format and return manifest metadata."""
     info = ih.parse_hkx(hkx_path)
     slot_tracks, parents_by_track, topo_order, pelvis_track = resolve_fk_and_slots(info)
     num_bones = len(slot_tracks)
@@ -800,6 +899,10 @@ def convert_single_hkx(
     pelvis_delta = enforce_hemisphere_continuity(pelvis_delta)
     root_rot_delta = pelvis_delta.astype(np.float32)
 
+    # Spine0 relative to pelvis (meters, character space): both are children of COM and slide against each other
+    spine0_track = dict(slot_tracks)[1]
+    spine0_off = ((world_pos[spine0_track] - world_pos[pelvis_track]) * SKYRIM_TO_METERS).astype(np.float32)
+
     # Quantized int16 bone deltas (F, num_bones, 4)
     q_deltas_i16 = np.empty((num_frames, num_bones, 4), dtype=np.int16)
     for bi, (sid, tid) in enumerate(slot_tracks):
@@ -807,7 +910,8 @@ def convert_single_hkx(
         qd = enforce_hemisphere_continuity(qd)
         q_deltas_i16[:, bi, :] = np.clip(np.rint(qd * 32767.0), -32767, 32767).astype(np.int16)
 
-    if not (np.all(np.isfinite(root_pos)) and np.all(np.isfinite(root_rot_delta))):
+    if not (np.all(np.isfinite(root_pos)) and np.all(np.isfinite(root_rot_delta))
+            and np.all(np.isfinite(spine0_off))):
         raise ValueError(f"Non-finite root transform in {hkx_path}")
 
     # Merge embedded HKX annotations + injected JSON annotations (deduplicated)
@@ -865,16 +969,18 @@ def convert_single_hkx(
         [
             ("rootPos", "<f4", (3,)),
             ("rootRotDelta", "<f4", (4,)),
+            ("spine0Off", "<f4", (3,)),
             ("qDelta", "<i2", (num_bones, 4)),
         ]
     )
     frames_arr = np.empty(num_frames, dtype=frame_dtype)
     frames_arr["rootPos"] = root_pos
     frames_arr["rootRotDelta"] = root_rot_delta
+    frames_arr["spine0Off"] = spine0_off
     frames_arr["qDelta"] = q_deltas_i16
     frames_bytes = frames_arr.tobytes()
 
-    expected_frame_bytes = num_frames * (12 + 16 + num_bones * 8)
+    expected_frame_bytes = num_frames * (12 + 16 + 12 + num_bones * 8)
     assert len(frames_bytes) == expected_frame_bytes
 
     # 4. Annotations
@@ -941,7 +1047,7 @@ def verify_oanim_file(path: str) -> Tuple[int, int, int, float]:
     off += nbones * 4
     assert slots[0] == 0, "Slot 0 must be PELVIS"
 
-    frame_stride = 12 + 16 + nbones * 8
+    frame_stride = 12 + 16 + 12 + nbones * 8
     off += nframes * frame_stride
     assert off <= len(data), f"{path}: truncated frame data"
 
@@ -964,20 +1070,16 @@ def _worker_verify_batch(paths: List[str]) -> Tuple[int, Optional[str]]:
 
 
 # ---------------------------------------------------------------------------
-# Path Exclusions & Animlist / Annotation Parsing Across All 10 Packs
+# Path Exclusions & Animlist / Annotation Parsing
 # ---------------------------------------------------------------------------
 
 def is_excluded_path(path: str) -> bool:
-    """Strictly exclude behaviors, fomod, Nemesis_Engine, anim-objects, body textures, and Spawned FOMODs."""
+    """Exclude behaviors, fomod, Nemesis_Engine, anim-objects, and internal zip caches."""
     norm = path.replace("/", "\\").lower()
     parts = [p for p in norm.split("\\") if p]
     for p in parts:
         if p in ("behaviors", "fomod", "nemesis_engine", "anim-objects", "_zips"):
             return True
-        if p in EXCLUDED_SPAWNED_DIRS:
-            return True
-    if "ocr_npcasset\\body" in norm:
-        return True
     return False
 
 
@@ -1031,7 +1133,7 @@ def parse_ostim_animlist(anim_root: str) -> Tuple[Dict[str, bool], Dict[str, str
 
 def load_timed_annotations_json(json_path: str) -> Dict[str, List[Tuple[float, str]]]:
     """
-    Parse OStim/assorted_patches annotations JSON files:
+    Parse OStim timed annotations JSON files:
       {"<clip>.hkx": ["0.600000 OStimEvent.spankright,1", ...]}
     Returns lowercase stem -> list of (time_sec, text).
     """
@@ -1068,7 +1170,7 @@ def load_timed_annotations_json(json_path: str) -> Dict[str, List[Tuple[float, s
 class ClipSpec:
     stem: str                                    # lowercase output .oanim stem
     hkx_path: str                                # absolute source .hkx path
-    pack: str                                    # clean modpack label (OStim, Billyy, ...)
+    pack: str                                    # clean modpack label (OStim or imported pack)
     source_rel: str                              # readable relative path for manifest
     is_looping: bool
     extra_annotations: Tuple[Tuple[float, str], ...] = ()
@@ -1140,14 +1242,16 @@ def discover_all_pack_sources(
     skipped_dups: List[str] = []
     total_hkx_scanned = 0
 
-    def add_animlists_under(root_dir: str) -> Tuple[Dict[str, bool], Dict[str, str], List[Tuple[str, str, bool]]]:
+    def add_animlists_under(
+        root_dir: str, excl: Callable[[str], bool] = is_excluded_path,
+    ) -> Tuple[Dict[str, bool], Dict[str, str], List[Tuple[str, str, bool]]]:
         loop_map: Dict[str, bool] = {}
         pref_map: Dict[str, str] = {}
         al_list: List[Tuple[str, str, bool]] = []
         if not os.path.isdir(root_dir):
             return loop_map, pref_map, al_list
         for dirpath, dirnames, filenames in os.walk(root_dir):
-            dirnames[:] = [d for d in sorted(dirnames) if not is_excluded_path(os.path.join(dirpath, d))]
+            dirnames[:] = [d for d in sorted(dirnames) if not excl(os.path.join(dirpath, d))]
             for fn in sorted(filenames):
                 lfn = fn.lower()
                 if not lfn.endswith(".txt"):
@@ -1167,17 +1271,18 @@ def discover_all_pack_sources(
         pref_map: Dict[str, str],
         extra_anns_by_stem: Optional[Dict[str, List[Tuple[float, str]]]] = None,
         allow_overwrite: bool = False,
+        excl: Callable[[str], bool] = is_excluded_path,
     ) -> None:
         nonlocal total_hkx_scanned
         if not os.path.isdir(hkx_root):
             return
         hkx_files: List[str] = []
         for dirpath, dirnames, filenames in os.walk(hkx_root):
-            dirnames[:] = [d for d in sorted(dirnames) if not is_excluded_path(os.path.join(dirpath, d))]
+            dirnames[:] = [d for d in sorted(dirnames) if not excl(os.path.join(dirpath, d))]
             for fn in sorted(filenames):
                 if fn.lower().endswith(".hkx"):
                     fp = os.path.join(dirpath, fn)
-                    if not is_excluded_path(fp):
+                    if not excl(fp):
                         hkx_files.append(fp)
 
         total_hkx_scanned += len(hkx_files)
@@ -1190,7 +1295,7 @@ def discover_all_pack_sources(
             if stem in clips:
                 prev = clips[stem]
                 if allow_overwrite:
-                    # Patch overlay (e.g., assorted_patches/OARE) replaces HKX & merges annotations
+                    # Patch overlay replaces HKX & merges annotations
                     merged_anns = tuple(prev.extra_annotations) + anns
                     clips[stem] = ClipSpec(
                         stem=stem,
@@ -1212,17 +1317,19 @@ def discover_all_pack_sources(
             else:
                 clips[stem] = ClipSpec(stem, hkx_path, pack, rel, is_looping, anns)
 
-    def collect_scenes_from_dir(pack: str, scenes_dir: str, prefix_sub: str = "") -> List[SceneSource]:
+    def collect_scenes_from_dir(
+        pack: str, scenes_dir: str, prefix_sub: str = "", excl: Callable[[str], bool] = is_excluded_path,
+    ) -> List[SceneSource]:
         out: List[SceneSource] = []
         if not os.path.isdir(scenes_dir):
             return out
         for dirpath, dirnames, filenames in os.walk(scenes_dir):
-            dirnames[:] = [d for d in sorted(dirnames) if not is_excluded_path(os.path.join(dirpath, d))]
+            dirnames[:] = [d for d in sorted(dirnames) if not excl(os.path.join(dirpath, d))]
             for fn in sorted(filenames):
                 if not fn.lower().endswith(".json"):
                     continue
                 fp = os.path.join(dirpath, fn)
-                if is_excluded_path(fp):
+                if excl(fp):
                     continue
                 rel = os.path.relpath(fp, scenes_dir).replace("\\", "/")
                 if prefix_sub:
@@ -1262,308 +1369,92 @@ def discover_all_pack_sources(
             ostim_data_roots, tr_roots, total_hkx_scanned, skipped_dups
         )
 
-    ap_master = _find_subdir_with(
-        os.path.join(packs_dir, "assorted_patches"),
-        "assorted-packs-patches-master",
-        "OARE",
-    )
-
     # =========================================================================
-    # PACKS 2-5: Tetherball Packs (Billyy, Anub, Leito, Nibbles) — Adapted chosen!
+    # GENERIC PACKS: any OStim Standalone add-on added by the user (GitHub link / local archive).
+    # Layout is auto-detected: every meshes/ tree, SKSE/Plugins/OStim (scenes + <Module>/scenes),
+    # Interface/OStim icons, Sound/fx/OStim sounds and Interface/translations found inside the pack.
     # =========================================================================
-    tetherball_packs = [
-        ("Billyy", "billyys"),
-        ("Anub", "anubs"),
-        ("Leito", "leitos"),
-        ("Nibbles", "nibbles"),
-    ]
-    for pack_label, folder in tetherball_packs:
+    g_loop: Dict[str, bool] = {}                       # animlist looping flags of all imported packs
+    g_anns: Dict[str, List[Tuple[float, str]]] = defaultdict(list)
+    g_clip_stems: Set[str] = set()                     # clips the imported packs brought
+    g_scenes: List[SceneSource] = []
+    g_aliases: List[Tuple[str, str, str, bool]] = []
+    for pack_label, folder in GENERIC_PACKS:
         if not pack_enabled(pack_label):
             continue
-        pdir = _find_subdir_with(os.path.join(packs_dir, folder), "", "meshes")
-        if not os.path.isdir(pdir):
+        groot = os.path.join(packs_dir, folder)
+        if not os.path.isdir(groot):
             continue
-        meshes_dir = os.path.join(pdir, "meshes")
-        lm, pm, al = add_animlists_under(meshes_dir)
-        register_standard_hkx_tree(pack_label, meshes_dir, pdir, lm, pm)
-        for ev, tgt, lp in al:
-            all_aliases.append((ev, tgt, pack_label, lp))
-
-        # Scenes live under SKSE/Plugins/OStim/<ModuleName>/scenes/...
-        skse_ostim = os.path.join(pdir, "SKSE", "Plugins", "OStim")
-        if os.path.isdir(skse_ostim):
-            for mod_name in sorted(os.listdir(skse_ostim)):
-                mod_path = os.path.join(skse_ostim, mod_name)
-                if not os.path.isdir(mod_path) or is_excluded_path(mod_path):
-                    continue
-                mod_scenes = os.path.join(mod_path, "scenes")
-                if os.path.isdir(mod_scenes):
-                    scene_sources.extend(collect_scenes_from_dir(pack_label, mod_scenes, prefix_sub=mod_name))
-
-        # Icons: Interface/OStim + hub-icons/ostim/Interface/OStim
-        for ic_sub in (os.path.join("Interface", "OStim"), os.path.join("hub-icons", "ostim", "Interface", "OStim")):
-            ic_dir = os.path.join(pdir, ic_sub)
-            if os.path.isdir(ic_dir):
-                icon_roots.append((pack_label, ic_dir))
-
-    # =========================================================================
-    # PACK 6: NCK30 -> modpack = "NCK30" (NCK30 + NCK30Adapted + NCK30Furniture; exclude NCK30Spawned)
-    # =========================================================================
-    if pack_enabled("NCK30"):
-        nck_dir = _find_subdir_with(os.path.join(packs_dir, "nck30"), "", "NCK30")
-        if os.path.isdir(nck_dir):
-            for sub_mod in ("NCK30", "NCK30Adapted", "NCK30Furniture"):
-                sub_path = os.path.join(nck_dir, sub_mod)
-                if not os.path.isdir(sub_path):
-                    continue
-                lm, pm, al = add_animlists_under(os.path.join(sub_path, "meshes"))
-                register_standard_hkx_tree("NCK30", os.path.join(sub_path, "meshes"), nck_dir, lm, pm)
-                for ev, tgt, lp in al:
-                    all_aliases.append((ev, tgt, "NCK30", lp))
-                sc_dir = os.path.join(sub_path, "SKSE", "Plugins", "OStim", "scenes")
-                if os.path.isdir(sc_dir):
-                    scene_sources.extend(collect_scenes_from_dir("NCK30", sc_dir))
-
-    # =========================================================================
-    # PACK 7: Lovemaking Compendium -> modpack = "Lovemaking"
-    # =========================================================================
-    if pack_enabled("Lovemaking"):
-        lmc_dir = _find_subdir_with(
-            os.path.join(packs_dir, "lovemaking"),
-            "Lovemaking-Compendium-for-OStim-Standalone-main",
-            "meshes",
-        )
-        if os.path.isdir(lmc_dir):
-            lm, pm, al = add_animlists_under(os.path.join(lmc_dir, "meshes"))
-            register_standard_hkx_tree("Lovemaking", os.path.join(lmc_dir, "meshes"), lmc_dir, lm, pm)
+        layout = scan_generic_pack_layout(groot)
+        gexcl = make_generic_excluder(groot)
+        for dp, dns, fns in os.walk(groot):             # timed annotations shipped anywhere inside the pack
+            dns[:] = [d for d in sorted(dns) if not gexcl(os.path.join(dp, d))]
+            for fn in sorted(fns):
+                if fn.lower().startswith("annotations") and fn.lower().endswith(".json"):
+                    for k, v in load_timed_annotations_json(os.path.join(dp, fn)).items():
+                        g_anns[k].extend(v)
+        for md in layout["meshes"]:
+            lm, pm, al = add_animlists_under(md, gexcl)
+            g_loop.update(lm)
+            before = set(clips)
+            register_standard_hkx_tree(pack_label, md, os.path.dirname(md), lm, pm,
+                                       extra_anns_by_stem=g_anns, excl=gexcl)
+            g_clip_stems.update(set(clips) - before)
             for ev, tgt, lp in al:
-                all_aliases.append((ev, tgt, "Lovemaking", lp))
-            sc_dir = os.path.join(lmc_dir, "SKSE", "Plugins", "OStim", "scenes")
-            scene_sources.extend(collect_scenes_from_dir("Lovemaking", sc_dir))
-            ostim_data_roots.append(("Lovemaking", os.path.join(lmc_dir, "SKSE", "Plugins", "OStim")))
-            if os.path.isdir(os.path.join(lmc_dir, "Interface", "OStim")):
-                icon_roots.append(("Lovemaking", os.path.join(lmc_dir, "Interface", "OStim")))
+                all_aliases.append((ev, tgt, pack_label, lp))
+                g_aliases.append((ev, tgt, pack_label, lp))
+        for od in layout["ostim"]:
+            found = collect_scenes_from_dir(pack_label, os.path.join(od, "scenes"), excl=gexcl)
+            for mod_name in sorted(os.listdir(od)):
+                mod_scenes = os.path.join(od, mod_name, "scenes")
+                if mod_name.lower() != "scenes" and os.path.isdir(mod_scenes) and not gexcl(mod_scenes):
+                    found.extend(collect_scenes_from_dir(pack_label, mod_scenes, prefix_sub=mod_name, excl=gexcl))
+            scene_sources.extend(found)
+            g_scenes.extend(found)
+            ostim_data_roots.append((pack_label, od))
+        icon_roots.extend((pack_label, d) for d in layout["icons"])
+        sound_roots.extend((pack_label, d) for d in layout["sounds"])
+        tr_roots.extend((pack_label, d) for d in layout["translations"])
 
-    # =========================================================================
-    # PACK 8: OStim Community Resource -> modpack = "Community"
-    # =========================================================================
-    if pack_enabled("Community"):
-        ocr_dir = _find_subdir_with(
-            os.path.join(packs_dir, "community_resource"),
-            os.path.join("OStim-Community-Resource-main", "Data"),
-            "meshes",
-        )
-        if os.path.isdir(ocr_dir):
-            lm, pm, al = add_animlists_under(os.path.join(ocr_dir, "meshes"))
-            register_standard_hkx_tree("Community", os.path.join(ocr_dir, "meshes"), ocr_dir, lm, pm)
-            for ev, tgt, lp in al:
-                all_aliases.append((ev, tgt, "Community", lp))
-            sc_dir = os.path.join(ocr_dir, "SKSE", "Plugins", "OStim", "scenes")
-            scene_sources.extend(collect_scenes_from_dir("Community", sc_dir))
-            ostim_data_roots.append(("Community", os.path.join(ocr_dir, "SKSE", "Plugins", "OStim")))
-
-    # =========================================================================
-    # PACK 9: OARE + assorted_patches/OARE overlay -> modpack = "OARE"
-    # =========================================================================
-    if pack_enabled("OARE"):
-        oare_base = _find_subdir_with(
-            os.path.join(packs_dir, "oare"),
-            "OARE-for-OStim-SA-main",
-            "meshes",
-        )
-        oare_patch = os.path.join(ap_master, "OARE")
-        if os.path.isdir(oare_base):
-            oare_anns = load_timed_annotations_json(os.path.join(oare_patch, "annotations.json"))
-            lm, pm, al = add_animlists_under(os.path.join(oare_base, "meshes"))
-            register_standard_hkx_tree("OARE", os.path.join(oare_base, "meshes"), oare_base, lm, pm, extra_anns_by_stem=oare_anns)
-            for ev, tgt, lp in al:
-                all_aliases.append((ev, tgt, "OARE", lp))
-
-            # Overlay patched HKX files from assorted_patches/OARE (with annotations)
-            if os.path.isdir(oare_patch):
-                register_standard_hkx_tree(
-                    "OARE", os.path.join(oare_patch, "meshes"), oare_patch, lm, pm,
-                    extra_anns_by_stem=oare_anns, allow_overwrite=True,
-                )
-
-            # Overlay patched scenes from assorted_patches/OARE on top of base OARE scenes
-            oare_scene_by_id: Dict[str, SceneSource] = {}
-            for ss in collect_scenes_from_dir("OARE", os.path.join(oare_base, "SKSE", "Plugins", "OStim", "scenes")):
-                oare_scene_by_id[ss.scene_id] = ss
-            if os.path.isdir(os.path.join(oare_patch, "SKSE", "Plugins", "OStim", "scenes")):
-                for ss in collect_scenes_from_dir("OARE", os.path.join(oare_patch, "SKSE", "Plugins", "OStim", "scenes")):
-                    # Preserve valid base scene if patch file is an empty {} stub
-                    if not ss.data and ss.scene_id in oare_scene_by_id:
-                        continue
-                    oare_scene_by_id[ss.scene_id] = ss
-            scene_sources.extend(oare_scene_by_id.values())
-
-            if os.path.isdir(os.path.join(oare_base, "Interface", "OStim")):
-                icon_roots.append(("OARE", os.path.join(oare_base, "Interface", "OStim")))
-
-    # =========================================================================
-    # PACK 10: OSex Port (OStim-OSA-animations-port + skyrim_osex_se +
-    #          skyrim_osex_se_plugin_dualwield + assorted_patches/OSA Vanilla & OSA Attire)
-    #          -> modpack = "OSex"
-    # =========================================================================
-    if pack_enabled("OSex"):
-        osex_dir = os.path.join(packs_dir, "osex_port")
-        osa_master = _find_subdir_with(osex_dir, "OStim-OSA-animations-port-master", "Vanilla")
-        se_master = os.path.join(osex_dir, "skyrim_osex_se-master", "Data")
-        dw_master = os.path.join(osex_dir, "skyrim_osex_se_plugin_dualwield-master", "Data")
-        ap_osa_van = os.path.join(ap_master, "OSA Vanilla")
-        ap_osa_att = os.path.join(ap_master, "OSA Attire")
-
-        if os.path.isdir(osa_master):
-            # 1. Load OSex timed annotations from both osa_master and assorted_patches
-            osex_anns: Dict[str, List[Tuple[float, str]]] = defaultdict(list)
-            for ann_file in (
-                os.path.join(osa_master, "annotations-vanilla.json"),
-                os.path.join(osa_master, "annotations-attire.json"),
-                os.path.join(ap_osa_van, "annotations.json"),
-                os.path.join(ap_osa_att, "annotations.json"),
-            ):
-                for k, v in load_timed_annotations_json(ann_file).items():
-                    osex_anns[k].extend(v)
-
-            # 2. Parse OSex ATT animlists (for exact looping flags & expected event stems)
-            osex_loop_map: Dict[str, bool] = {}
-            osex_att_events: Set[str] = set()
-            for mod_sub in ("Vanilla", "Attire", "DualWield"):
-                lm, _, _ = add_animlists_under(os.path.join(osa_master, mod_sub, "meshes"))
-                osex_loop_map.update(lm)
-                osex_att_events.update(lm.keys())
-            for ap_sub in (ap_osa_van, ap_osa_att):
-                lm, _, _ = add_animlists_under(os.path.join(ap_sub, "meshes"))
-                osex_loop_map.update(lm)
-                osex_att_events.update(lm.keys())
-
-            # Also parse FNIS lists in se_master & dw_master for looping flags & the 1 FNIS alias
-            fnis_se_loop: Dict[str, bool] = {}
-            fnis_se_aliases: List[Tuple[str, str, bool]] = []
-            for src_root in (se_master, dw_master):
-                lm, _, al = add_animlists_under(src_root)
-                fnis_se_loop.update(lm)
-                fnis_se_aliases.extend(al)
-
-            # 3. Index all OSex HKX files (base se_master + dw_master by dash-suffix, plus
-            #    patched exact-name HKXs from assorted_patches/OSA Vanilla & OSA Attire)
-            osex_exact_hkx: Dict[str, Tuple[str, str]] = {}   # exact stem -> (path, rel)
-            osex_suffix_hkx: Dict[str, Tuple[str, str, str]] = {}  # dash-suffix -> (orig_stem, path, rel)
-
-            for src_root, tag in ((se_master, "skyrim_osex_se"), (dw_master, "skyrim_osex_dualwield")):
-                if not os.path.isdir(src_root):
-                    continue
-                for dirpath, dirnames, filenames in os.walk(src_root):
-                    dirnames[:] = [d for d in sorted(dirnames) if not is_excluded_path(os.path.join(dirpath, d))]
-                    for fn in sorted(filenames):
-                        if not fn.lower().endswith(".hkx"):
-                            continue
-                        fp = os.path.join(dirpath, fn)
-                        if is_excluded_path(fp):
-                            continue
-                        total_hkx_scanned += 1
-                        st = os.path.splitext(fn)[0].lower()
-                        rel = f"{tag}/{os.path.relpath(fp, src_root).replace(os.sep, '/')}"
-                        osex_exact_hkx[st] = (fp, rel)
-                        if "-" in st:
-                            suf = st.split("-", 1)[1]
-                            if suf not in osex_suffix_hkx:
-                                osex_suffix_hkx[suf] = (st, fp, rel)
-
-            # Apply OSex FNIS alias (0sx0mf_ho-wuvvy+10ovh2jo_0 -> 0sx0mf_ho-wuvvy+10ov2hjo_0)
-            for ev, tgt, lp in fnis_se_aliases:
-                if tgt in osex_exact_hkx and "-" in ev:
-                    fp, rel = osex_exact_hkx[tgt]
-                    ev_suf = ev.split("-", 1)[1]
-                    osex_suffix_hkx.setdefault(ev_suf, (tgt, fp, rel))
-                    fnis_se_loop.setdefault(ev, lp)
-
-            # Overlay patched HKX files from assorted_patches/OSA Vanilla & OSA Attire (highest priority!)
-            for ap_sub, tag in ((ap_osa_van, "patch_osa_vanilla"), (ap_osa_att, "patch_osa_attire")):
-                if not os.path.isdir(ap_sub):
-                    continue
-                for dirpath, dirnames, filenames in os.walk(ap_sub):
-                    dirnames[:] = [d for d in sorted(dirnames) if not is_excluded_path(os.path.join(dirpath, d))]
-                    for fn in sorted(filenames):
-                        if not fn.lower().endswith(".hkx"):
-                            continue
-                        fp = os.path.join(dirpath, fn)
-                        if is_excluded_path(fp):
-                            continue
-                        total_hkx_scanned += 1
-                        st = os.path.splitext(fn)[0].lower()
-                        rel = f"{tag}/{os.path.relpath(fp, ap_sub).replace(os.sep, '/')}"
-                        osex_exact_hkx[st] = (fp, rel)
-
-            # 4. Collect OSex scenes (base Vanilla, Attire, DualWield + BadBoys/BadGirls/Wizard
-            #    so dead Nexus-only scenes are transparently filtered & reported; overlay OSA Vanilla & OSA Attire patches)
-            osex_scene_by_id: Dict[str, SceneSource] = {}
-            for mod_sub in ("Vanilla", "Attire", "DualWield", "BadBoys", "BadGirls", "Wizard"):
-                sc_dir = os.path.join(osa_master, mod_sub, "SKSE", "Plugins", "OStim", "scenes")
-                for ss in collect_scenes_from_dir("OSex", sc_dir):
-                    osex_scene_by_id[ss.scene_id] = ss
-            for ap_sub in (ap_osa_van, ap_osa_att):
-                sc_dir = os.path.join(ap_sub, "SKSE", "Plugins", "OStim", "scenes")
-                for ss in collect_scenes_from_dir("OSex", sc_dir):
-                    if not ss.data and ss.scene_id in osex_scene_by_id:
-                        continue
-                    osex_scene_by_id[ss.scene_id] = ss
-            scene_sources.extend(osex_scene_by_id.values())
-
-            # Gather all osex_<mod>_<suffix> stems referenced by OSex scenes + ATT animlists + exact patched HKXs
-            desired_osex_stems: Set[str] = set(osex_att_events)
-            for st in osex_exact_hkx:
-                if st.startswith("osex_"):
-                    desired_osex_stems.add(st)
-            for ss in osex_scene_by_id.values():
-                actors = ss.data.get("actors", [])
-                n_act = len(actors)
-                for sp in ss.data.get("speeds", []):
-                    ab = sp.get("animation", "")
-                    if not ab or not ab.lower().startswith("osex_"):
-                        continue
-                    for i in range(n_act):
-                        desired_osex_stems.add(f"{ab}_{i}".lower())
-                    for a in actors:
-                        if isinstance(a, dict) and isinstance(a.get("animationIndex"), int):
-                            desired_osex_stems.add(f"{ab}_{a['animationIndex']}".lower())
-
-            # Resolve each osex_<mod>_<suffix> stem to its source HKX
-            for st in sorted(desired_osex_stems):
-                if st in clips:
-                    continue
-                hkx_fp: Optional[str] = None
-                hkx_rel: str = ""
-                orig_fnis_stem: Optional[str] = None
-
-                if st in osex_exact_hkx:
-                    hkx_fp, hkx_rel = osex_exact_hkx[st]
-                else:
-                    # Match osex_<mod>_<suffix> -> 0Sx...-<suffix>.hkx case-insensitively
-                    parts = st.split("_", 2)
-                    if len(parts) == 3 and parts[0] == "osex":
-                        suf = parts[2]
-                        hit = osex_suffix_hkx.get(suf)
-                        if hit is not None:
-                            orig_fnis_stem, hkx_fp, hkx_rel = hit
-
-                if hkx_fp is None:
-                    continue
-
-                is_looping = osex_loop_map.get(st, fnis_se_loop.get(orig_fnis_stem or st, True))
-                anns = tuple(osex_anns.get(st, ()))
-                clips[st] = ClipSpec(
-                    stem=st,
-                    hkx_path=hkx_fp,
-                    pack="OSex",
-                    source_rel=hkx_rel,
-                    is_looping=is_looping,
-                    extra_annotations=anns,
-                )
-
-            if os.path.isdir(os.path.join(osa_master, "Interface", "OStim")):
-                icon_roots.append(("OSex", os.path.join(osa_master, "Interface", "OStim")))
+    # Imported packs may come in parts: scenes in one repository, the original animation files in
+    # another (renamed by an animlist, e.g. <prefix>_<name>_0 -> <Original>-<name>_0.hkx). Resolve the
+    # clips their scenes ask for by exact name first, then by the name part after the first "-".
+    if g_scenes:
+        by_tail: Dict[str, str] = {}
+        for st in sorted(g_clip_stems):
+            if "-" in st:
+                by_tail.setdefault(st.split("-", 1)[1], st)
+        for ev, tgt, _p, _lp in g_aliases:
+            if tgt in clips and "-" in ev:
+                by_tail.setdefault(ev.split("-", 1)[1], tgt)
+        wanted: Dict[str, str] = {}
+        for ss in g_scenes:
+            actors = ss.data.get("actors", []) if isinstance(ss.data, dict) else []
+            idxs = set(range(len(actors)))
+            idxs.update(a["animationIndex"] for a in actors
+                        if isinstance(a, dict) and isinstance(a.get("animationIndex"), int))
+            for sp in ss.data.get("speeds", []) if isinstance(ss.data, dict) else []:
+                base = str(sp.get("animation", "") if isinstance(sp, dict) else "").lower()
+                if base:
+                    for i in idxs:
+                        wanted.setdefault(f"{base}_{i}", ss.pack)
+        for st, pack_label in sorted(wanted.items()):
+            if st in clips:
+                continue
+            parts = st.split("_")
+            src = next((by_tail[t] for k in range(1, min(4, len(parts)))
+                        for t in ["_".join(parts[k:])] if t in by_tail), None)
+            if src is None:
+                continue
+            base_clip = clips[src]
+            clips[st] = ClipSpec(
+                stem=st,
+                hkx_path=base_clip.hkx_path,
+                pack=pack_label,
+                source_rel=base_clip.source_rel,
+                is_looping=g_loop.get(st, base_clip.is_looping),
+                extra_annotations=tuple(g_anns.get(st, ())) or base_clip.extra_annotations,
+            )
 
     return (
         clips,
@@ -1579,23 +1470,11 @@ def discover_all_pack_sources(
 
 
 # ---------------------------------------------------------------------------
-# Scene Normalization, Tetherball Hub Merging & Coverage Filtering
+# Scene Normalization, Shared Hub Merging & Coverage Filtering
 # ---------------------------------------------------------------------------
 
 def _classify_tt_hub_pack(scene_id: str, first_pack: str) -> str:
-    """Assign a clean pack label to a Tetherball tt_*.json hub."""
-    sid = scene_id.lower()
-    if "_anub" in sid or sid.endswith("_anubs"):
-        return "Anub"
-    if "_billyy" in sid:
-        return "Billyy"
-    if "_leito" in sid:
-        return "Leito"
-    if "_nibbles" in sid:
-        return "Nibbles"
-    if "_nck30" in sid:
-        return "NCK30"
-    # Shared cross-pack Tetherball hub (e.g. tt_fm, tt_f, tt_f_regular) -> OStim
+    """Shared cross-pack tt_*.json hubs default to OStim; single-pack hubs are reassigned below."""
     return "OStim"
 
 
@@ -1643,12 +1522,12 @@ def process_and_write_scenes(
     available_anims: Set[str],
 ) -> Tuple[Dict[str, Dict], List[Dict], int, int]:
     """
-    1. Deduplicate & merge Tetherball manualHubs/tt_*.json across modules/packs.
-    2. Normalize "modpack" to clean 10-pack labels.
+    1. Deduplicate & merge shared manualHubs/tt_*.json hubs across packs.
+    2. Normalize "modpack" to clean pack labels.
     3. Filter out speeds with missing animation clips and exclude scenes with 0 valid speeds.
     4. Materialize reverse "origin" navigations into forward "destination" edges so C++
-       GraphTable natively navigates into all 10 packs & merged Tetherball hubs!
-    5. Prune dead destinations pointing to excluded packs (e.g. BadBoys/BadGirls/Wizard).
+       GraphTable natively navigates across all packs & merged hubs.
+    5. Prune dead destinations pointing to missing/uninstalled scenes.
     6. Write cleanly to dist/OStimGTA/data/scenes/<PackName>/<subpath>.json.
 
     Returns: (pack_stats, skipped_scenes_list, merged_hub_count, materialized_origin_edges)
@@ -1656,9 +1535,12 @@ def process_and_write_scenes(
     # Step A: Deduplicate scenes (merging navigations on tt_*.json hubs)
     merged_scenes: Dict[str, SceneSource] = {}
     tt_merge_count = 0
+    hub_src_packs: Dict[str, Set[str]] = {}   # tt_ hub id -> packs that ship a copy of it
 
     for ss in scene_sources:
         sid = ss.scene_id
+        if sid.startswith("tt_"):
+            hub_src_packs.setdefault(sid, set()).add(ss.pack)
         if sid not in merged_scenes:
             data_copy = json.loads(json.dumps(ss.data))
             if sid.startswith("tt_"):
@@ -1691,8 +1573,24 @@ def process_and_write_scenes(
                         ex_tag_low.add(str(t).lower())
                         ex_tags.append(t)
             else:
-                # Non-tt collision: later overlay wins (already handled for OARE/OSex)
-                merged_scenes[sid] = SceneSource(sid, ss.pack, ss.src_path, ss.rel_subpath, json.loads(json.dumps(ss.data)))
+                # Non-tt collision: keep earlier pack (higher in list wins), unless it was an empty {} stub
+                if not existing.data and ss.data:
+                    merged_scenes[sid] = SceneSource(sid, ss.pack, ss.src_path, ss.rel_subpath, json.loads(json.dumps(ss.data)))
+                elif existing.pack == "OStim" and ss.pack != "OStim" and ss.data:
+                    merged_scenes[sid] = SceneSource(sid, ss.pack, ss.src_path, ss.rel_subpath, json.loads(json.dumps(ss.data)))
+
+    # Imported packs often name their own hubs <shared hub>_<pack name>: keep single-pack hubs with
+    # that pack; shared hubs without the pack's name stay under OStim.
+    generic_names = {lbl: (lbl.lower(), folder.lower()) for lbl, folder in GENERIC_PACKS}
+    for sid, srcs in hub_src_packs.items():
+        ms = merged_scenes.get(sid)
+        if ms is None or ms.pack != "OStim" or len(srcs) != 1:
+            continue
+        only = next(iter(srcs))
+        names = generic_names.get(only)
+        suffix = sid.rsplit("_", 1)[-1] if "_" in sid[3:] else ""
+        if names and len(suffix) >= 3 and any(suffix[:4] in n for n in names):
+            merged_scenes[sid] = SceneSource(sid, only, ms.src_path, ms.rel_subpath, ms.data)
 
     # Step B: Validate animation coverage per scene & normalize modpack
     playable: Dict[str, SceneSource] = {}
@@ -2060,8 +1958,7 @@ def run_conversion(
         packs_dir: Path to directory containing unpacked addon packs (or None).
         out_dir: Output directory (e.g., <mods>/OStimGTA).
         enabled_packs: Optional iterable/set of pack names (e.g. {"OStim", "OARE"}).
-                       None means all discovered packs. assorted_patches is automatically
-                       applied whenever OARE or OSex is enabled and present in packs_dir.
+                       None means all discovered packs.
         progress_cb: Optional callback(stage, current, total, message).
         log_cb: Optional callback(line) for log output. Defaults to print().
         workers: Number of parallel worker processes (default: CPU count).
@@ -2154,7 +2051,7 @@ def run_conversion(
     verified_files = 0
     alias_count = 0
     if not skip_anims:
-        log("[3/7] Converting Havok .hkx animations to .oanim v1...")
+        log("[3/7] Converting Havok .hkx animations to .oanim v2...")
         t_anim = time.perf_counter()
         os.makedirs(out_anims_dir, exist_ok=True)
 
@@ -2273,7 +2170,7 @@ def run_conversion(
 
         _check_cancel(cancel_event)
 
-        # Materialize event-name aliases (base OStim 9 + OARE 46 + any others)
+        # Materialize event-name aliases across base and imported packs
         for alias_ev, target_stem, pack_lbl, is_looping in all_aliases:
             if alias_ev in manifest_anims or target_stem not in manifest_anims:
                 continue
@@ -2344,7 +2241,6 @@ def run_conversion(
             "fps": OANIM_TARGET_FPS,
             "skyPelvisHeight": round(bind.sky_pelvis_height_m, 6),
             "coordinateBasis": "Right=+X, Forward=+Y, Up=+Z, Ground=Z0, Units=meters",
-            "tetherballVariant": "Adapted (verified ground/furniture Z alignment; Spawned excluded)",
             "boneSlots": [{"id": sid, "name": name} for sid, name, _, _ in CANONICAL_SLOTS],
             "totalSourceHkx": total_hkx_scanned,
             "uniqueClips": len(clips),
@@ -2377,7 +2273,7 @@ def run_conversion(
     # Step 4: Normalize, merge hubs, filter & emit scene JSONs
     _check_cancel(cancel_event)
     prog("scenes", 0, 1, "Processing scene JSONs & navigation graph...")
-    log("[4/7] Normalizing scene JSONs, merging Tetherball hubs & materializing origin navigations...")
+    log("[4/7] Normalizing scene JSONs, merging shared hubs & materializing origin navigations...")
     pack_stats, skipped_scenes, tt_merges, mat_edges = process_and_write_scenes(
         scene_sources, out_dir_abs, set(manifest_anims.keys())
     )
@@ -2408,7 +2304,7 @@ def run_conversion(
             json.dump(skipped_scenes, f, indent=2)
         log("")
 
-    # Step 5: Convert DDS/PNG icons across all packs (hub-icons/ostim for Tetherball)
+    # Step 5: Convert DDS/PNG icons across all packs
     _check_cancel(cancel_event)
     prog("icons", 0, 1, "Converting UI icons to PNG...")
     log("[5/7] Converting UI icons across all packs to RGBA .png (max 128x128)...")
@@ -2468,7 +2364,7 @@ def run_conversion(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Convert OStimNG + all 9 addon packs to OStimGTA format")
+    ap = argparse.ArgumentParser(description="Convert OStimNG + user-imported OStim Standalone packs to OStimGTA format")
     ap.add_argument("--ref-data", default=DEFAULT_REF_DATA, help="Path to _ref/OStimNG/data")
     ap.add_argument(
         "--packs-dir",
@@ -2479,7 +2375,7 @@ def main() -> None:
     ap.add_argument(
         "--packs",
         default="",
-        help="Optional comma-separated subset of packs to convert (e.g. OStim,OARE,Lovemaking). Empty = all.",
+        help="Optional comma-separated subset of packs to convert (e.g. OStim,OARE). Empty = all.",
     )
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 8)), help="Parallel workers")
     ap.add_argument("--skip-anims", action="store_true", help="Skip .hkx -> .oanim conversion")

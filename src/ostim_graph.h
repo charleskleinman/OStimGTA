@@ -13,6 +13,7 @@
 #include <map>
 #include <queue>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -136,6 +137,199 @@ inline bool furnitureMatches(const std::string& nodeFurnRaw, const std::string& 
 }  // namespace strutil
 
 // ============================================================================
+//  Scene search (SEARCH_MENU): every query word must match a word of a precomputed per-scene key
+// ============================================================================
+namespace scene_search {
+
+// Query words shorter than this must match the START of a key word ("ffm" must not hit "xfffmistress",
+// "bj" must not hit "boobjob"); longer ones may occur anywhere ("cowgirl" also finds "Reversecowgirl").
+constexpr int kAnywhereMinLen = 4;
+constexpr int kMaxQueryWords  = 16;
+constexpr int kWordCap        = 128;
+
+// Writes the lowercase words of s[0..n) to out, separated by single spaces; returns the length written (truncated
+// at cap - 1, always NUL-terminated). Anything that is not a letter, digit or UTF-8 byte separates words. With
+// splitParts words also break between letters and digits and at camelCase / acronym boundaries:
+// "PackFFFMistress-2" -> "pack fff mistress 2", "OStim2PDoggyStyleMF" -> "o stim 2 p doggy style mf".
+inline int splitWords(const char* s, size_t n, bool splitParts, char* out, int cap) {
+    enum : int { kSep = 0, kLower, kUpper, kDigit, kOther };
+    auto cls = [](unsigned char c) -> int {
+        if (c >= 'a' && c <= 'z') return kLower;
+        if (c >= 'A' && c <= 'Z') return kUpper;
+        if (c >= '0' && c <= '9') return kDigit;
+        return (c >= 0x80) ? kOther : kSep;
+    };
+    if (out == nullptr || cap <= 0) return 0;
+    int  len    = 0;
+    bool inWord = false;
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        const int k = cls(c);
+        if (k == kSep) {
+            inWord = false;
+            continue;
+        }
+        if (inWord && splitParts) {
+            const int p  = cls(static_cast<unsigned char>(s[i - 1]));
+            const int nx = (i + 1 < n) ? cls(static_cast<unsigned char>(s[i + 1])) : kSep;
+            if ((p == kDigit) != (k == kDigit) || (p == kLower && k == kUpper) ||
+                (p == kUpper && k == kUpper && nx == kLower)) {
+                inWord = false;
+            }
+        }
+        if (!inWord) {
+            if (len > 0) {
+                if (len + 1 >= cap) break;
+                out[len++] = ' ';
+            }
+            inWord = true;
+        }
+        if (len + 1 >= cap) break;
+        out[len++] = static_cast<char>(k == kUpper ? (c + ('a' - 'A')) : c);
+    }
+    out[len] = '\0';
+    return len;
+}
+
+// True if w[0..len) occurs in key starting at the beginning of a key word.
+inline bool startsKeyWord(const std::string& key, const char* w, size_t len) {
+    if (len == 0) return true;
+    if (key.size() < len) return false;
+    const size_t last = key.size() - len;
+    for (size_t i = 0; i <= last; ++i) {
+        if (i > 0 && key[i - 1] != ' ') continue;
+        if (key.compare(i, len, w, len) == 0) return true;
+    }
+    return false;
+}
+
+// Search key of one scene: the words of its display name, of its file id (split into parts and as whole runs) and
+// its pack name. Each source is added only once, so "tt_fm_regular" is not repeated.
+inline std::string buildKey(const std::string& name, const std::string& rawId, const std::string& pack) {
+    std::string key;
+    std::string buf;
+    auto add = [&](const std::string& src, bool parts) {
+        buf.assign(src.size() * 2 + 2, '\0');
+        const int len = splitWords(src.data(), src.size(), parts, buf.data(), static_cast<int>(buf.size()));
+        if (len <= 0) return;
+        const size_t ulen = static_cast<size_t>(len);
+        for (size_t i = 0; i + ulen <= key.size(); ++i) {  // whole source already present as a word run?
+            if ((i == 0 || key[i - 1] == ' ') && (i + ulen == key.size() || key[i + ulen] == ' ') &&
+                key.compare(i, ulen, buf.data(), ulen) == 0) {
+                return;
+            }
+        }
+        if (!key.empty()) key.push_back(' ');
+        key.append(buf.data(), ulen);
+    };
+    add(name, true);
+    add(rawId, true);
+    add(rawId, false);
+    add(pack, false);
+    return key;
+}
+
+// Long forms of common abbreviations (scene names spell them out: "Blowjob", "Reverse Cowgirl", ...).
+inline const char* const* abbreviationLongForms(const char* w, size_t len) {
+    static const char* const kBj[]  = {"blowjob", nullptr};
+    static const char* const kHj[]  = {"handjob", "hand job", nullptr};
+    static const char* const kFj[]  = {"footjob", nullptr};
+    static const char* const kTj[]  = {"titfuck", "boobjob", nullptr};
+    static const char* const kCg[]  = {"cowgirl", nullptr};
+    static const char* const kRcg[] = {"reverse cowgirl", "reversecowgirl", "rev cowgirl", nullptr};
+    static const char* const kGb[]  = {"gangbang", nullptr};
+    struct Entry { const char* abbr; const char* const* forms; };
+    static const Entry kTable[] = {
+        {"bj", kBj}, {"hj", kHj}, {"fj", kFj}, {"tj", kTj}, {"cg", kCg}, {"rcg", kRcg}, {"gb", kGb},
+    };
+    for (const Entry& e : kTable) {
+        if (std::strlen(e.abbr) == len && std::memcmp(e.abbr, w, len) == 0) return e.forms;
+    }
+    return nullptr;
+}
+
+// One prepared query word.
+struct QueryWord {
+    char               text[kWordCap] = {};
+    int                len     = 0;
+    int                females = -1;        // >= 0: gender code ("ffm", "mf", "fff"): f/m counts must match exactly
+    int                males   = 0;
+    const char* const* forms   = nullptr;   // long forms of an abbreviation (nullptr-terminated)
+};
+
+// Splits the typed query at spaces/tabs and prepares each word; returns the number of words (<= maxWords).
+inline int parseQuery(const char* query, int queryLen, QueryWord* out, int maxWords) {
+    int count = 0;
+    int i = 0;
+    while (query != nullptr && i < queryLen && count < maxWords) {
+        while (i < queryLen && (query[i] == ' ' || query[i] == '\t')) ++i;
+        const int start = i;
+        while (i < queryLen && query[i] != ' ' && query[i] != '\t') ++i;
+        if (i <= start) continue;
+        QueryWord& q = out[count];
+        q = QueryWord{};
+        q.len = splitWords(query + start, static_cast<size_t>(i - start), true, q.text, kWordCap);
+        if (q.len <= 0) continue;  // e.g. a lone "-"
+        int f = 0;
+        int m = 0;
+        for (int k = 0; k < q.len; ++k) {
+            if (q.text[k] == 'f') ++f;
+            else if (q.text[k] == 'm') ++m;
+        }
+        if (q.len >= 2 && f + m == q.len) {
+            q.females = f;
+            q.males   = m;
+        }
+        q.forms = abbreviationLongForms(q.text, static_cast<size_t>(q.len));
+        ++count;
+    }
+    return count;
+}
+
+inline bool textMatches(const std::string& key, const char* w, size_t len) {
+    if (len >= static_cast<size_t>(kAnywhereMinLen)) {
+        return std::string_view(key).find(std::string_view(w, len)) != std::string_view::npos;
+    }
+    return startsKeyWord(key, w, len);
+}
+
+inline bool wordMatches(const std::string& key, const QueryWord& q) {
+    if (q.females >= 0) {  // a key word made only of f/m with the same counts ("ffm" = "fmf" = "mff")
+        size_t i = 0;
+        while (i < key.size()) {
+            int f = 0;
+            int m = 0;
+            bool genderWord = true;
+            size_t j = i;
+            for (; j < key.size() && key[j] != ' '; ++j) {
+                if (key[j] == 'f') ++f;
+                else if (key[j] == 'm') ++m;
+                else genderWord = false;
+            }
+            if (genderWord && f == q.females && m == q.males) return true;
+            i = j + 1;
+        }
+        return false;
+    }
+    if (textMatches(key, q.text, static_cast<size_t>(q.len))) return true;
+    if (q.forms != nullptr) {
+        for (const char* const* f = q.forms; *f != nullptr; ++f) {
+            if (textMatches(key, *f, std::strlen(*f))) return true;
+        }
+    }
+    return false;
+}
+
+inline bool matchesAll(const std::string& key, const QueryWord* words, int count) {
+    for (int i = 0; i < count; ++i) {
+        if (!wordMatches(key, words[i])) return false;
+    }
+    return true;
+}
+
+}  // namespace scene_search
+
+// ============================================================================
 //  Action Definitions (data/actions/*.json)
 // ============================================================================
 struct ActionRoleDef {
@@ -199,6 +393,7 @@ struct SceneActorDef {
     bool                               talk               = false;
     bool                               muffled            = false;
     std::string                        expressionOverride;
+    int                                expressionAction   = -1;  // index into actions[] that picks the facial expression
     float                              lookUp             = 0.0f;
     float                              lookDown           = 0.0f;
     float                              lookLeft           = 0.0f;
@@ -252,6 +447,15 @@ struct SceneNode {
     std::vector<NavOption>             navigations;
     std::map<std::string, std::string> autoTransitions;
     bool                               hasAnimation             = false;
+    std::string                        fileStem;                // JSON file name without extension, original case
+
+    // Linear "Next" sequence (set by linkGraph): staged packs chain one position as
+    // X-1 -> X-2 -> ... -> X-N with "Next" / "Next(climax)" navigations. seqPos = 0 for scenes outside such a
+    // chain (pack hub idles and free-form packs such as OStim or OARE).
+    std::string                        seqHead;                 // first scene id of the sequence
+    std::string                        seqNext;                 // next scene id ("" for the last one)
+    int                                seqPos                   = 0;  // 1-based position
+    int                                seqLen                   = 0;  // scenes in the sequence (>= 2)
 
     int actorCount() const { return static_cast<int>(actors.size()); }
 
@@ -290,6 +494,8 @@ struct GraphLoadStats {
     size_t manifestClips        = 0;
     size_t diskOnlyClips        = 0;
     size_t missingManifestClips = 0;
+    size_t sequences            = 0;  // linear "Next" sequences found by linkGraph
+    size_t sequencedScenes      = 0;  // playable scenes that belong to one of them
 };
 
 // ============================================================================
@@ -660,7 +866,7 @@ private:
         if (!f.is_open()) return false;
         OAnimHeaderPod hdr{};
         if (!f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return false;
-        if (std::memcmp(hdr.magic, "OANM", 4) != 0 || hdr.version != 1u ||
+        if (std::memcmp(hdr.magic, "OANM", 4) != 0 || (hdr.version != 1u && hdr.version != 2u) ||
             hdr.numFrames == 0u || hdr.numBones > 56u) {
             return false;
         }
@@ -914,6 +1120,7 @@ private:
             const std::string stemRaw = p.stem().string();
             SceneNode node{};
             node.id                = strutil::toLower(stemRaw);
+            node.fileStem          = stemRaw;
             node.rawName           = root["name"].asString(stemRaw);
             node.displayName       = translate(node.rawName);
             node.modpack           = strutil::trim(root["modpack"].asString());
@@ -990,6 +1197,7 @@ private:
                         a.expressionOverride = strutil::toLower(
                             av.has("expressionOverride") ? av["expressionOverride"].asString()
                                                          : av["expressionAction"].asString());
+                        a.expressionAction = av["expressionAction"].asInt(-1);
                         a.lookUp    = av["lookUp"].asFloat(0.0f);
                         a.lookDown  = av["lookDown"].asFloat(0.0f);
                         a.lookLeft  = av["lookLeft"].asFloat(0.0f);
@@ -1171,6 +1379,85 @@ private:
                              [](const NavOption& a, const NavOption& b) {
                                  return a.priority < b.priority;
                              });
+        }
+
+        // 4. Linear "Next" sequences (scene order for the SEARCH_MENU stage filter)
+        linkSequences();
+    }
+
+    // "Next" / "Next(climax)" navigation or a next / arrow_right icon.
+    static bool isForwardNav(const NavOption& nav) {
+        std::string d;
+        d.reserve(nav.descriptionKey.size());
+        for (const char ch : nav.descriptionKey) {
+            if (ch != ' ') d.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        }
+        if (d == "next" || d == "next(climax)") return true;
+        const size_t slash = nav.icon.find_last_of('/');
+        const std::string icon = strutil::toLower(slash == std::string::npos ? nav.icon : nav.icon.substr(slash + 1));
+        return icon == "next" || icon == "arrow_right";
+    }
+
+    // Orders scenes along their forward navigations. Only strict one-to-one links count (a scene with one forward
+    // target that no other scene also leads to), so branching or merging graphs stay unordered; every chain is
+    // walked from its first scene (the one no forward link leads to), which also makes cycles impossible.
+    void linkSequences() {
+        auto playable = [](const SceneNode& n) { return n.hasAnimation && !n.isTransition && !n.actors.empty(); };
+        std::unordered_map<std::string, std::string> next;   // scene -> its only forward target
+        for (const std::string& id : nodeOrder_) {
+            SceneNode& n = nodes_.at(id);
+            n.seqHead.clear();
+            n.seqNext.clear();
+            n.seqPos = 0;
+            n.seqLen = 0;
+            if (!playable(n)) continue;
+            const std::string* target = nullptr;
+            bool branching = false;
+            for (const NavOption& nav : n.navigations) {
+                if (nav.destination.empty() || nav.destination == n.id || !isForwardNav(nav)) continue;
+                auto it = nodes_.find(nav.destination);
+                if (it == nodes_.end() || !playable(it->second)) continue;
+                if (target == nullptr) {
+                    target = &nav.destination;
+                } else if (*target != nav.destination) {
+                    branching = true;
+                }
+            }
+            if (target != nullptr && !branching) next.emplace(n.id, *target);
+        }
+
+        std::unordered_map<std::string, int> inDeg;
+        inDeg.reserve(next.size() * 2 + 4);
+        for (const auto& kv : next) ++inDeg[kv.second];
+        auto follow = [&](const std::string& from) -> const std::string* {
+            auto it = next.find(from);
+            if (it == next.end()) return nullptr;
+            auto d = inDeg.find(it->second);
+            return (d != inDeg.end() && d->second == 1) ? &it->second : nullptr;
+        };
+
+        loadStats_.sequences       = 0;
+        loadStats_.sequencedScenes = 0;
+        std::vector<std::string> chain;
+        for (const std::string& id : nodeOrder_) {
+            auto d = inDeg.find(id);
+            if (d != inDeg.end() && d->second == 1) continue;  // has a predecessor: not a first scene
+            if (follow(id) == nullptr) continue;
+            chain.clear();
+            for (const std::string* cur = &id; cur != nullptr && chain.size() < 256; cur = follow(*cur)) {
+                chain.push_back(*cur);
+            }
+            const int len = static_cast<int>(chain.size());
+            if (len < 2) continue;
+            for (int i = 0; i < len; ++i) {
+                SceneNode& m = nodes_.at(chain[static_cast<size_t>(i)]);
+                m.seqHead = id;
+                m.seqNext = (i + 1 < len) ? chain[static_cast<size_t>(i + 1)] : std::string();
+                m.seqPos  = i + 1;
+                m.seqLen  = len;
+            }
+            ++loadStats_.sequences;
+            loadStats_.sequencedScenes += static_cast<size_t>(len);
         }
     }
 };

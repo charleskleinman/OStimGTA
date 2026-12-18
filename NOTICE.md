@@ -94,25 +94,18 @@ OStimGTA implements the **OStim Standalone (OStimNG)** scene graph, action/align
 
 ---
 
-## 5. Third-Party Animation Packs (Not Bundled)
+## 5. Open-License Animation Packs (Not Bundled)
 
-**No third-party animation files (`.hkx`, `.oanim`), audio packs, or scene packs are redistributed in the OStimGTA release archive.**
+**No animation files (`.hkx`, `.oanim`), audio packs, or scene packs are redistributed in the OStimGTA release archive.**
 
-Instead, `OStimGTA_Installer.exe` downloads user-selected packs directly from their original official GitHub repositories (or imports user-supplied archives locally) and converts them locally on the user's machine. Full credit belongs to the original animators, pack maintainers, and OStim Standalone porters:
+`OStimGTA_Installer.exe` downloads the open-license OStimNG base directly from its official GitHub repository and provides a universal importer so users can convert any OStim Standalone pack locally on their own machine from a GitHub link or local `.zip` / `.7z` archive.
 
-| Pack | Original Author(s) | OStim SA Port / Source |
-|---|---|---|
-| **OStimNG Base** | OStim Team (VersuchDrei, Sairion350, Qudix, Ace, Moon, Gus Crow, Keed) | `VersuchDrei/OStimNG` |
-| **OARE (Open Animations Romance & Erotica)** | `acepleiades`, Frolique | `acepleiades/OARE-for-OStim-SA` |
-| **Lovemaking Compendium** | Moon (`MoonTheAtticLover`) | `MoonTheAtticLover/Lovemaking-Compendium-for-OStim-Standalone` |
-| **Billyy's Animations** | Billyy | `tetherball88/billyys-port-to-ostim-sa` |
-| **Anub's Animations** | Anub | `tetherball88/anubs-port-to-ostim-sa` |
-| **Leito's Animations** | Leito | `tetherball88/leitos-port-to-ostim-sa` |
-| **Nibbles' Animations** | SirNibbles | `tetherball88/nibbles-port-to-ostim-sa` |
-| **NCK30's Animations** | NCK30 | `tetherball88/NCK30-s-Animations-for-Ostim-Standalone` |
-| **OSex (Vanilla + Attire + DualWield)** | CEO (`legendofceo`) | `tetherball88/OStim-OSA-animations-port` |
-| **OStim Community Resource** | `acepleiades` & contributors | `acepleiades/OStim-Community-Resource` |
-| **Assorted Pack Patches & Ports** | — | `tetherball88`, `Magink666` |
+Thank you to the authors who released their animation packs under open licenses allowing porting to other games:
+
+| Pack | Original Author(s) | Source | License |
+|---|---|---|---|
+| **OStimNG Base** | OStim Team (VersuchDrei, Sairion350, Qudix, Ace, Moon, Gus Crow, Keed) | `VersuchDrei/OStimNG` | GNU GPL v3.0 |
+| **OARE (Open Animations Romance & Erotica)** | `acepleiades`, Frolique | `acepleiades/OARE-for-OStim-SA` | Open license (explicitly allows porting to other games) |
 
 ---
 

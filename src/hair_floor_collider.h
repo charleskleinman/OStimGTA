@@ -14,6 +14,7 @@
 //   - Packed shape type = typeBits & 0x3F (0x04DB6950 remaps 0->2, 1->2, 15->16, 18->20)
 //   - Priority sort: descending by low byte of +0x50 (highest priority first)
 #pragma once
+#include "diag_switch.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -261,6 +262,7 @@ struct Diagnostics {
     std::atomic<uint32_t> matched{0};
     std::atomic<uint32_t> added{0};
     std::atomic<uint32_t> faults{0};
+    std::atomic<uint32_t> bodyDropped{0};
     std::atomic<int>      lastResult{-1};
     std::atomic<int>      lastCount{0};
     std::atomic<int>      lastSpaceMode{0};  // 1=world, 2=ped object space
@@ -281,6 +283,7 @@ struct Diagnostics {
 };
 
 inline FloorTargets g_targets;
+inline std::atomic<bool> g_dropBodyColliders{false};  // tested: no effect on strand hair
 inline Diagnostics  g_diag;
 
 inline void publishTargets(const ActorFloor* items, int count) {
@@ -350,6 +353,13 @@ inline bool guardedApplyFloor(uintptr_t comp,
                     }
                 }
 
+                // Body capsules are built from the motion-tree frame, i.e. the game's idle pose, not the scene
+                // pose: in a scene they cut into the strand hair (pubic hair sinking, bald patch on the head).
+                // Keep only our floor sphere at index 0.
+                if (g_dropBodyColliders.load(std::memory_order_relaxed)) {
+                    vec.count = (r == Result::Added) ? 1 : 0;
+                    g_diag.bodyDropped.fetch_add(1u, std::memory_order_relaxed);
+                }
                 if (outResult)    *outResult    = static_cast<int>(r);
                 if (outCount)     *outCount     = vec.count;
                 if (outSpaceMode) *outSpaceMode = spaceMode;
@@ -362,9 +372,67 @@ inline bool guardedApplyFloor(uintptr_t comp,
     }
 }
 
+// ============================================================================
+//  Collider recorder (debug, poseRecord): snapshots every hair component's colliders of one ped together with
+//  that ped's skeleton object-space bone transforms, read in the same hook call.
+// ============================================================================
+struct ColRec {
+    static constexpr int kMaxComps = 4, kMaxCols = 40, kMaxBones = 64;
+    std::atomic<uintptr_t> cped{0};      // 0 = off
+    uintptr_t              skelBuf = 0;  // set together with cped by the script thread
+    int                    nSlots  = 0;  // posed slot count of that skeleton
+    int                    boneCount = 0;
+    int16_t                boneSlot[kMaxBones] = {};
+    // snapshot (seqlock)
+    std::atomic<uint32_t>  seq{0};
+    uint32_t               frame = 0;
+    int                    comps = 0;
+    uintptr_t              compId[kMaxComps] = {};
+    int                    colCount[kMaxComps] = {};
+    Collider               cols[kMaxComps][kMaxCols];
+    float                  bones[kMaxBones][8];
+};
+inline ColRec g_colRec;
+
+inline void guardedRecordColliders(uintptr_t comp) {
+    ColRec& r = g_colRec;
+    const uintptr_t want = r.cped.load(std::memory_order_acquire);
+    if (want == 0 || comp <= 0x10000) return;
+    __try {
+        const uintptr_t owner = *reinterpret_cast<const uintptr_t*>(comp + 0x08);
+        if (owner <= 0x10000 || *reinterpret_cast<const uintptr_t*>(owner) != want) return;
+        const auto& vec = *reinterpret_cast<const ColliderVec*>(comp + 0xC0);
+        if (!vec.data || vec.count < 0 || vec.count > 512) return;
+        const uint32_t s = r.seq.load(std::memory_order_relaxed);
+        r.seq.store(s + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        int ci = -1;
+        for (int i = 0; i < r.comps; ++i) if (r.compId[i] == comp) ci = i;
+        if (ci < 0 && r.comps < ColRec::kMaxComps) { ci = r.comps++; r.compId[ci] = comp; }
+        if (ci >= 0) {
+            const int n = vec.count < ColRec::kMaxCols ? vec.count : ColRec::kMaxCols;
+            std::memcpy(r.cols[ci], vec.data, static_cast<size_t>(n) * sizeof(Collider));
+            r.colCount[ci] = vec.count;
+            if (r.skelBuf > 0x10000) {
+                for (int b = 0; b < r.boneCount; ++b) {
+                    const int sl = r.boneSlot[b];
+                    if (sl < 0 || sl >= r.nSlots) continue;
+                    std::memcpy(r.bones[b], reinterpret_cast<const void*>(r.skelBuf + static_cast<size_t>(r.nSlots + 1 + sl) * 48), 32);
+                }
+            }
+            ++r.frame;
+        }
+        r.seq.store(s + 2u, std::memory_order_release);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        r.cped.store(0, std::memory_order_relaxed);
+        r.seq.fetch_add(1u, std::memory_order_relaxed);  // leave it odd: readers give up
+    }
+}
+
 inline void onAfterHairCollect(uintptr_t comp) {
+    guardedRecordColliders(comp);
     // Zero-overhead fast exit when no OStim scene is active (zero atomic writes, zero fences!)
-    if (g_targets.activeCount.load(std::memory_order_relaxed) <= 0) return;
+    if (g_targets.activeCount.load(std::memory_order_relaxed) <= 0 || diag::off(diag::kHair)) return;
     g_diag.calls.fetch_add(1u, std::memory_order_relaxed);
     if (g_diag.faults.load(std::memory_order_relaxed) >= 4u) return;
 

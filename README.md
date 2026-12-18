@@ -1,134 +1,131 @@
-# OStimGTA v1.5.1 — OStim Standalone for Grand Theft Auto VI (1.0.2.1)
+# OStimGTA v2.0.0 — OStim Standalone for Grand Theft Auto VI (1.0.2.1)
 
-**OStimGTA** is a native C++20 ViceHook plugin for **Grand Theft Auto VI (Xbox Series build `1.0.2.1`)** running under **VODKA / Larp / VIctory / Darner**. It brings the **OStim Standalone** scene graph, real-time `.oanim` skeleton retargeting engine, 3D XAudio2 sound mixer, native facial animation, safe MetaPed undressing/anatomy customization, saved actors, FreeCam, and a full 2D overlay UI to GTA VI.
+**OStimGTA** is a plugin for **Grand Theft Auto VI (Xbox Series build `1.0.2.1` under VODKA / Larp / VIctory / Darner)** that brings the **OStim Standalone** animation framework into GTA VI — complete with smooth real-time character animations, realistic body contact, expressive faces, 3D audio, undressing & anatomy customization, saved actors, FreeCam, and a full in-game interface.
 
-> **18+ Adult-Only Modification.** OStimGTA automatically blocks minors, animals, and dead peds from being selected or participating in any scene.  
-> **Clean Distribution:** This release contains **no** bundled third-party animation packs. `OStimGTA_Installer.exe` downloads official packs directly from their original GitHub pages and converts them locally on your PC.
+> **18+ Adult-Only Modification.** Minors, animals, and dead NPCs are automatically excluded from all scenes.  
+> **Clean Distribution:** No animation packs are bundled in the archive. The included `OStimGTA_Installer.exe` sets up the open-license OStimNG base automatically and lets you import any OStim Standalone animation pack from a GitHub link or a local `.zip` / `.7z` archive.
 
-*[Читать краткое описание на русском ниже ↓](#краткое-описание-на-русском)*
+*[Читать описание на русском ниже ↓](#краткое-описание-на-русском)*
 
 ---
 
 ## Features
 
-- **Up to 5,504 Scenes Across 10 Animation Packs (`1P` / `2P` / `3P+`):** Full OStim Standalone scene graph, actions, transitions, BFS navigation, speed tiers (`S1..SN`), Auto-Mode (AI Director), pullout/climax handling, and LOS furniture scanner.
-- **12 UI Languages with Auto-Detection:** English, Russian, French, German, Italian, Spanish, Portuguese, Polish, Korean, Japanese, Simplified Chinese, and Traditional Chinese — automatically matched to your GTA VI language (`language=auto`) or selectable in-game.
-- **Appearance & Anatomy Customization (`APPEARANCE_MENU`) + Presets:** Built-in safe MetaPed undressing/redressing and anatomy toggles (female nipples, areola styles, genital packs, pubic styles; male genitals & pubic styles) with presets and persistence — **no `BodyDetails.asi` required**.
-- **1:1 Saved Actors & Actor Swapping (`ACTORS_MENU`):** Save favorite NPCs/peds with their full MetaPed appearance and swap them 1:1 into active or new scenes.
-- **6-Tab In-Game Settings & Live Keybind Remapping (`KEYBINDS_MENU`):** Configure Gameplay, Undressing, Excitement/Auto-Mode, Audio, Facial/Camera, HUD, and rebind any hotkey directly in-game (saved to `OStimGTA.ini`).
-- **Scene Search Browser (`K`):** Search scenes by name and filter by category/pack with persistent filter and scroll state.
-- **FreeCam (FreeFly / Orbit) + Normal Camera Zoom:** Smooth FreeFly/Orbit camera with speed & FOV control, mouse wheel zoom in normal third-person camera, and automatic suppression of GTA VI's AFK cinematic idle camera.
-- **Real-Time Skeleton Retargeting, Hair Floor Collider & Cloth Stabilization:** Process-persistent hooks on `SkeletonPose`, `PoseJob`, and `CopyJob` with soft-tissue & clothing stabilization, floor collider for hair physics, `Watch_Root` wrist re-attachment, dynamic `sosBend` (`-10..+9`), 6-DOF per-scene alignment (`alignment.json`), and native GTA VI facial moods + eye/tongue animation.
-- **Full Compatibility & `Insert` Hot-Reload:** Works cleanly alongside `Kerosene.asi`, `BodyDetails.asi`, and other ViceHook plugins, and survives ViceHook's `Insert` hot-reload.
+- **1P, 2P & 3P+ Scenes with Universal Pack Importer:** Supports the base OStimNG scene library plus any OStim Standalone animation pack you add via GitHub link or local `.zip` / `.7z` archive — with transitions, speed tiers, Auto-Mode, pullout/climax, and furniture detection.
+- **Natural Contact & Movement:** Automatic alignment for kissing, oral, handjobs (including two-handed), and penetration; planted feet with leg collision avoidance; fingertip surface alignment for solo and partner touch; natural body deformations and hair floor collision.
+- **Expressive Faces & 3D Sound:** Full facial animation driven by OStim expression profiles and live scene intensity (up to 8 actors at once) paired with directional 3D audio.
+- **Appearance, Undressing & Anatomy Menu:** Built-in undressing/redressing, body anatomy customization with presets, and an automatic "Don't get dirty" option that keeps characters clean from ground dirt and smudges — **no `BodyDetails.asi` required**.
+- **Saved Characters (1:1):** Save any NPC you like with their exact look and drop them into any active or new scene.
+- **Smart Scene Search (`K`):** Search by words in any order, filter by category, pack, or scene stage (`First` / `Middle` / `Endings`), and expand multi-step scene sequences inline (`X`).
+- **FreeCam & Camera Controls:** Smooth FreeFly and Orbit FreeCam (`'`) with unrestricted downward pitch, mouse-wheel zoom in normal camera, and AFK idle camera suppression.
+- **12 UI Languages:** English, Russian, French, German, Italian, Spanish, Portuguese, Polish, Korean, Japanese, Simplified Chinese, and Traditional Chinese — auto-detected from GTA VI or selectable in-game.
+- **In-Game Settings & Keybind Remapping:** 6 settings tabs with live keybind remapping saved to `OStimGTA.ini`.
+- **Full Mod Compatibility:** Works alongside `Kerosene.asi`, `BodyDetails.asi`, `VISF`, `BBC Mods`, and other ViceHook plugins, and survives `Insert` hot-reload.
 
 ---
 
 ## Requirements
 
-- **Grand Theft Auto VI (Xbox Series build `1.0.2.1`)** running via **VODKA**, **Larp**, **VIctory**, or **Darner**.
+- **Grand Theft Auto VI (Xbox Series build `1.0.2.1`)** via **VODKA**, **Larp**, **VIctory**, or **Darner**.
 - **ViceHook `>= 0.3.2`** — compatible with both official ViceHook `0.9.x` ([0x000NULL/vicehook](https://github.com/0x000NULL/vicehook/releases)) and the `0.3.4` fork included with Kerosene.
-- **Standalone:** Does **not** require `BodyDetails.asi` or `Kerosene.asi`, while remaining 100% compatible if you use them.
+- **Standalone:** `BodyDetails.asi` and `Kerosene.asi` are not required (and 100% compatible if installed).
 
 ---
 
 ## Installation
 
-### 1-Click Installation (Recommended)
-1. Extract the release archive to any folder.
-2. Run **`OStimGTA_Installer.exe`**.
-3. Verify the auto-detected `mods\` folder (e.g., `%LOCALAPPDATA%\VODKA\mods`) and ensure **"Install / update OStimGTA.asi"** is checked.
-4. Select **OStimNG Base** (required) plus any optional animation packs you want (up to 10 packs / 5,504 scenes), or import local `.zip`/`.7z` archives.
-5. Click **Install** — the installer downloads the selected packs directly from their official sources and converts them into `mods\OStimGTA\`.
-6. Launch GTA VI. `OStimGTA.ini` is generated automatically next to `OStimGTA.asi` on first run.
+> **Upgrading from v1.5.x:** Older installers are no longer supported — download the new `OStimGTA_v2.0.0.zip` and run the new `OStimGTA_Installer.exe`. Click **Install / Update** to update `OStimGTA.asi` and automatically generate contact data for your already-installed packs **without losing or re-downloading them**. (Only check *"Re-convert from scratch"* or import new packs if you want to rebuild your pack library.)
 
-### Manual / Developer Setup (Python CLI)
-If you are building from source or converting custom Skyrim OStim packs manually:
-```bat
-build.bat
-python tools\convert_ostim.py --ostim-root "C:\Path\To\YourOStimPack" --out "dist\OStimGTA"
-deploy.bat
-```
-`deploy.bat` deploys `OStimGTA.asi` and `dist\OStimGTA\` to `%LOCALAPPDATA%\VODKA\mods`. If the game is already running, press `Insert` to hot-reload ViceHook plugins.
+1. Extract `OStimGTA_v2.0.0.zip` to any folder.
+2. Run **`OStimGTA_Installer.exe`**.
+3. Confirm the auto-detected `mods\` folder (usually `%LOCALAPPDATA%\VODKA\mods`) and keep **"Install / update OStimGTA.asi"** checked.
+4. Click **Install / Update** to install the plugin and base OStimNG pack. To add more animation packs, paste any GitHub pack link or pick a local `.zip` / `.7z` archive in the importer at the top of the window.
+5. Launch GTA VI. `OStimGTA.ini` is created automatically on first run.
 
 ---
 
-## Default Controls (65% Keyboard Layout — No Numpad)
-
-All hotkeys can be rebound in-game via **Settings → Keybinds (`KEYBINDS_MENU`)** or in `OStimGTA.ini`. Defaults are chosen to avoid conflicts with VODKA (`F5–F10`), Kerosene (`F2–F4`, `F11–F12`), ViceHook (`` ` ``, `Insert`), and BodyDetails (`\`, `[`, `]`, `Del`, `PgUp`, `PgDn`, `Home`).
+## Default Controls (65% Keyboard — Fully Rebindable In-Game)
 
 ### Idle (Out of Scene)
 | Key | Action |
 |---|---|
-| `;` *(RU `Ж`)* — **Tap** | Open **Start Menu** (start 2P/3P+/1P, Saved Actors, Appearance, Furniture, Settings) |
+| `;` *(RU `Ж`)* — **Tap** | Open **Start Menu** (start 1P/2P/3P+, Saved Characters, Appearance, Furniture, Settings) |
 | `;` *(RU `Ж`)* — **Hold ≥ 1.0s** | Instant **1P Solo** scene |
-| `Right Alt + ;` | Dump player skeleton to `OStimGTA_skeleton_dump.json` |
 
-### Active Scene *(in-scene hotkeys only)*
+### Active Scene
 | Key | Action |
 |---|---|
-| `;` *(RU `Ж`)* | Toggle **Scene Menu** (graph transitions, quick actions, Actors/Appearance/Settings) |
-| `End` | End scene immediately (and redress actors if `redressOnEnd=true`) |
-| `'` *(RU `Э`)* | Toggle **FreeCam** (`FreeFly` ↔ `Off`) |
-| `Tab` or `O` *(in FreeCam)* | Switch FreeCam mode **`FreeFly` ↔ `Orbit`** |
-| `WASD` / `Space` `E` (up) / `Ctrl` `Q` (down) | Move FreeCam (`Shift` = 3x faster, `Alt` = 0.25x slower) |
-| `Z` / `X` or `[` / `]` *(in FreeCam)* | Decrease / increase FreeCam FOV |
-| **Mouse Wheel** *(normal camera)* | Zoom camera in / out during a scene |
-| `,` / `.` | Decrease / increase animation speed (`S1..SN`) |
-| `/` | Open / close **6-DOF Alignment Editor + Penis Angle (`SoS -10..+9`)** |
-| `K` | Open / close **Scene Search Browser** (name & category filters) |
-| `L` | Toggle **Auto-Mode (AI Director)** |
+| `;` *(RU `Ж`)* | Toggle **Scene Menu** |
+| `End` | End scene immediately |
+| `'` *(RU `Э`)* | Toggle **FreeCam** (`Tab` / `O` — FreeFly ↔ Orbit; `WASD` / `Space` `E` / `Ctrl` `Q`; `Z`/`X` or `[`/`]` — FOV) |
+| **Mouse Wheel** | Zoom camera in / out |
+| `,` / `.` | Decrease / increase speed |
+| `/` | Open / close **Position Alignment & Angle Editor** |
+| `K` | Open / close **Scene Search** (`R` — stage filter, `X` — expand sequence) |
+| `L` | Toggle **Auto-Mode** |
 | `P` | **Pullout / Climax** |
-| `-` | Show / hide HUD (excitement bars & key hints) |
+| `-` | Show / hide HUD |
 
-### Menu Navigation
-- `↑` / `↓` — Move selection
-- `←` / `→` — Switch tabs, adjust sliders/values
-- `Enter` — Confirm / transition
-- `Backspace` / `Esc` — Back / close menu
-
----
-
-## Configuration & Troubleshooting
-
-- **`OStimGTA.ini`** (next to `OStimGTA.asi`): Stores `[Keys]`, `[Gameplay]`, `[Undressing]`, `[Appearance]`, `[Excitement]`, `[AutoMode]`, `[Audio]`, `[Facial]`, `[Camera]`, `[HUD]`, and `[Paths]`.
-- **`OStimGTA\alignment.json`**: Stores per-scene 6-DOF actor offsets and `sosBend`.
-- **`ViceHook.log`** (in your `mods\` folder): Look for `[OStimGTA]` lines to verify initialization, loaded scene count, and audio status.
-- **Unsupported build warning:** Ensure you are running GTA VI Xbox Series build `1.0.2.1` (PE timestamp `1794606036`, image size `0x0B06D000`).
+Menu navigation: Arrow keys, `Enter` — confirm, `Backspace` / `Esc` — back / close.
 
 ---
 
 ## License & Credits
 
 OStimGTA is released under the **GNU General Public License v3.0** ([LICENSE](LICENSE)).  
-See [NOTICE.md](NOTICE.md) for full third-party licenses and credits (ViceHook, GTA VI NativeDB, Kerosene, OStimNG, and all animation pack authors/porters).
+See [NOTICE.md](NOTICE.md) for full third-party licenses and credits:
+- **ViceHook** (Ethan Aldrich), **GTA VI NativeDB** (`modpapi/scripthook-vi`), **Kerosene** (ACDevkit)
+- Open-license animation packs: **OStim Standalone / OStimNG** (VersuchDrei, Sairion350, Qudix, Ace, Moon, Gus Crow, Keed) and **OARE** (`acepleiades`, Frolique).
 
 ---
 
 ## Краткое описание на русском
 
-**OStimGTA v1.5.1** — нативный C++20 плагин ViceHook для **GTA VI (сборка Xbox Series `1.0.2.1` под VODKA / Larp / VIctory / Darner)**, переносящий граф сцен OStim Standalone, ретаргетинг скелета `.oanim`, 3D-аудио (XAudio2), нативную мимику, безопасное раздевание и кастомизацию анатомии MetaPed.
+**OStimGTA v2.0.0** — плагин для **GTA VI (Xbox Series `1.0.2.1` под VODKA / Larp / VIctory / Darner)**, добавляющий систему сцен **OStim Standalone** с плавными анимациями, естественными касаниями, живой мимикой, 3D-звуком, раздеванием, настройкой внешности, сохранением актёров, свободной камерой и полным внутриигровым меню.
 
 ### Основные возможности
-- **До 5 504 сцен из 10 паков анимаций**, поддержка сцен **1P / 2P / 3P+**, авто-режим (AI Director) и сканер мебели.
-- **12 языков интерфейса** с автоопределением языка GTA VI (включая русский).
-- **Настройка анатомии (`APPEARANCE_MENU`) + пресеты** — не требует `BodyDetails.asi`, но полностью с ним совместим.
-- **Сохранение и замена актёров 1:1 (`ACTORS_MENU`)**.
-- **6 вкладок настроек** и **переназначение клавиш прямо в игре (`KEYBINDS_MENU`)**.
-- **Поиск сцен по названию (`K`)** с фильтрами и сохранением состояния.
-- **Свободная камера FreeCam (FreeFly / Orbit)** + **зум колесом мыши в обычной камере** и подавление AFK-облёта.
-- **Физика/коллайдер волос с полом**, стабилизация мягких тканей и одежды, 6-DOF выравнивание (`/`) и настройка угла `SoS` (`-10..+9`).
-- **Строго 18+:** автоматическая фильтрация несовершеннолетних, животных и мёртвых педов.
+- **Сцены 1P, 2P и 3P+ и универсальный импорт паков:** встроенная база OStimNG и возможность подключить любой пак анимаций OStim Standalone по ссылке на GitHub или из локального `.zip`/`.7z` архива. Поддержка переходов, скоростей, авто-режима и мебели.
+- **Естественные контакты и движения:** автоматическая подгонка поцелуев, оральных сцен, ручной стимуляции (включая двумя руками) и проникновения; устойчивые стопы без прохождения ног сквозь партнёра; точные касания пальцами в соло- и парных сценах; естественные изгибы тела и физика волос с учётом пола.
+- **Живая мимика и 3D-звук:** полноценные эмоции лица для всех участников сцены (до 8 актёров одновременно) и объёмное озвучивание.
+- **Внешность, анатомия и чистота кожи:** встроенное меню раздевания и анатомии с пресетами, а также опция «Не пачкаться», автоматически убирающая грязь от земли и поверхностей во время сцен — **`BodyDetails.asi` не требуется**.
+- **Сохранение актёров 1:1:** сохраняйте любых понравившихся NPC и подставляйте их в любые сцены.
+- **Умный поиск сцен (`K`):** поиск по словам в любом порядке, фильтры по категориям, пакам и стадиям сцен (`Начало` / `Середина` / `Финал` по клавише `R`), раскрытие цепочек сцен прямо в списке (`X`).
+- **Свободная камера (`'`)** с полным обзором вниз, зумом колесом мыши в обычной камере и отключением AFK-облёта.
+- **12 языков интерфейса** с автоопределением языка игры (включая русский) и переназначением всех клавиш в игре.
+- **Строго 18+:** несовершеннолетние, животные и мёртвые NPC автоматически исключаются.
 
-### Требования и установка в 1 клик
-- **Требования:** GTA VI Xbox Series `1.0.2.1` (VODKA / Larp / VIctory / Darner) и **ViceHook `>= 0.3.2`** (совместим с официальным `0.9.x` и форком `0.3.4` из Kerosene; `BodyDetails.asi` и `Kerosene.asi` не обязательны).
-- **Установка:** распакуйте архив и запустите **`OStimGTA_Installer.exe`**. Установщик сам найдёт папку `mods\` (например, `%LOCALAPPDATA%\VODKA\mods`), скопирует `OStimGTA.asi`, скачает выбранные вами паки напрямую с официальных страниц GitHub и сконвертирует их в `mods\OStimGTA\`.
-- **Клавиши по умолчанию:** `;` *(Ж)* — меню / старт (удержание 1 сек — соло 1P), `End` — завершить сцену, `'` *(Э)* — FreeCam (`Tab`/`O` — FreeFly/Orbit), колесо мыши — зум в обычной камере, `,` / `.` — скорость, `/` — выравнивание 6-DOF + SoS, `K` — поиск сцен, `L` — авто-режим, `P` — Pullout/Climax, `-` — скрыть HUD.
+### Установка и обновление
+> **Обновление с v1.5.x:** старые лаунчеры больше не поддерживаются — скачайте новый `OStimGTA_v2.0.0.zip` и запустите новый `OStimGTA_Installer.exe`. Нажмите **«Установить / Обновить»**: установщик обновит `OStimGTA.asi` и автоматически рассчитает карту касаний для ваших уже установленных паков **без их удаления и повторного скачивания**.
+
+1. Распакуйте `OStimGTA_v2.0.0.zip` в любую папку и запустите **`OStimGTA_Installer.exe`**.
+2. Проверьте папку модов (обычно `%LOCALAPPDATA%\VODKA\mods`) и оставьте галочку **«Установить / обновить OStimGTA.asi»**.
+3. Нажмите **«Установить / Обновить»** — установщик поставит плагин и базу OStimNG. Дополнительные паки можно добавить в любое время через импортёр в верхней части окна (по ссылке на GitHub или из `.zip`/`.7z`).
+4. Запустите GTA VI.
 
 ---
 
 ## Changelog
 
-- **v1.5.1:** Fixed compatibility with `VISF`, `BBC Mods`, and other third-party mods using `E9`/`FF 25` inline hooks — safe hook chaining over `E9` relays and detoured-prologue support during skeleton and MetaPed initialization.
-- **v1.5.1:** Исправлена совместимость с `VISF`, `BBC Mods` и любыми сторонними модами с `E9`/`FF 25`-хуками — безопасный chaining поверх `E9` relay и поддержка detoured-прологов при инициализации скелета и MetaPed.
-- **v1.5.0:** Completely reworked 44-DOF native FaceEngine facial emotions (thanks to VISF for the crExpressions::ProcessAll discovery), fixed oral/blowjob & handjob targeting + mouth opening, unlocked FreeCam downward pitch, and added one-shot auto ground-floor lift.
-- **v1.5.0:** Полностью переработаны нативные 44-DOF эмоции лица (благодарность VISF за находку crExpressions::ProcessAll), исправлены оральные сцены (blowjob) и раскрытие рта, наведение handjob, снято ограничение наклона FreeCam вниз и добавлен авто-подъём сцены от провала в землю.
+### v2.0.0
+- **Redesigned Installer & Universal Pack Importer:** Completely reworked pack loading interface — paste any GitHub repository link or pick any local `.zip` / `.7z` OStim Standalone archive to import and convert automatically. Existing v1.5.x packs are preserved on update while automatically generating contact maps. *(Old installers are no longer supported — download the new v2.0.0 installer.)*
+- **Natural Contact & Positioning:** Added head/neck alignment for kissing and oral scenes, planted feet with leg collision avoidance (no leg snapping or clipping through partners), fingertip surface alignment for solo and partner touch, baked contact maps for smooth hand placement (including 1P solo scenes and hand-holding), gentler partner auto-resizing (configurable, default 8%), and smooth ground-height transitions between stages.
+- **Oral, Handjob, Penetration & Anatomy Overhaul:** Reworked penetration alignment to match GTA VI anatomy, centered oral aiming with chin/jaw clip prevention and smooth tracking, full multi-hand support for two-handed and 3P handjobs, cleaner scrotum placement, natural wrist/forearm rotation, and organic body deformation curves.
+- **Facial Expressions:** Added native OStim facial expression profile support for up to 8 simultaneous actors.
+- **Smarter Scene Search (`K`):** Multi-word search in any order, stage filtering (`First` / `Middle` / `Endings` via `R`), inline expandable scene chains (`X`), pack match counters, and cleaner name display.
+- **"Don't Get Dirty" & Quality of Life:** Added automatic dirt/mud cleaning during scenes (toggleable in Settings), improved FreeCam downward look responsiveness, fixed occasional missing anatomy textures when swapping actors mid-scene, and added future game-update compatibility support.
+
+### v2.0.0 (RU)
+- **Переработан установщик и добавлен универсальный импорт паков:** полностью обновлён интерфейс загрузки модов — теперь можно подключить любой пак OStim Standalone по ссылке на GitHub или из локального архива `.zip`/`.7z`. Установленные в v1.5.x паки сохраняются при обновлении с автоматическим расчётом карты касаний. *(Старые лаунчеры больше не поддерживаются — необходимо скачать новый.)*
+- **Естественные контакты и позы:** добавлена подгонка головы и шеи для поцелуев и оральных сцен, устойчивые стопы без прохождения ног сквозь партнёра и без рывков на каждом движении, точное прилегание пальцев к телу в соло- и парных сценах, предрасчёт карты касаний (включая соло-сцены и держание за руки), более аккуратное масштабирование роста партнёров (по умолчанию до 8%) и плавные переходы высоты пола при смене стадий.
+- **Улучшения оральных сцен, хендджоба, проникновения и анатомии:** переработана точность наведения при проникновении под анатомию GTA VI, отцентрировано наведение в оральных сценах с защитой от выпирания через подбородок и более быстрой реакцией, добавлена работа со всеми руками при стимуляции двумя руками и в 3P, улучшено положение мошонки, естественный поворот запястий и плавные деформации тела.
+- **Эмоции лица:** добавлена поддержка нативных профилей выражений лица OStim с работой до 8 актёров одновременно.
+- **Улучшенный поиск сцен (`K`):** поиск по словам в любом порядке, фильтр стадий (`Начало` / `Середина` / `Финал` на `R`), раскрытие цепочек сцен прямо в списке (`X`), счётчики совпадений по пакам и аккуратное отображение длинных названий.
+- **Опция «Не пачкаться» и исправления:** добавлена автоматическая очистка грязи и потёртостей с актёров во время сцен, улучшен наклон камеры вниз, исправлено редкое пропадание текстур анатомии при замене актёра и добавлена защита совместимости для будущих обновлений игры.
+
+### v1.5.1
+- Fixed compatibility with `VISF`, `BBC Mods`, and other third-party mods using inline hooks.
+- Исправлена совместимость с `VISF`, `BBC Mods` и другими сторонними модами с inline-хуками.
+
+### v1.5.0
+- Completely reworked facial emotions (thanks to VISF), fixed oral/handjob targeting and mouth opening, unlocked FreeCam downward pitch, and added automatic ground-height lift.
+- Полностью переработаны эмоции лица (спасибо VISF), исправлены оральные и ручные сцены, снят лимит наклона FreeCam вниз и добавлен авто-подъём от провала в землю.

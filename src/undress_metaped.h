@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "addr_resolver.h"
 #include "appearance_config.h"
 #include "natives.h"
 #include "saved_characters.h"
@@ -30,27 +31,28 @@ namespace metaped_detail {
 constexpr uint32_t kBuildStamp     = 1794606036u;
 constexpr uint32_t kImageSize      = 0x0B06D000u;
 
-constexpr uint64_t kResolveRva     = 0x0526E340ull;  // ResolvePed(const uint64_t ref[2]) -> CPed*
-constexpr uint64_t kMetaRva        = 0x00FE83B0ull;  // GetMetaPed(uint32_t ecs) -> CMetaPed*
-constexpr uint64_t kRemoveRva      = 0x027AB720ull;  // RemoveCategories(CPed*, const Slice*, void*, uint8_t flags=0)
-constexpr uint64_t kKeyRva         = 0x01A67930ull;  // BuildItemKey(uint8_t key16[16], uint32_t item, uint32_t gender, uint32_t pack)
-constexpr uint64_t kResidentRva    = 0x019E4DD0ull;  // IsMetaPedAssetResident(const uint8_t key16[16]) -> uint8_t
-constexpr uint64_t kRequestRva     = 0x007A0E80ull;  // RequestMetaPedAsset(...)
-constexpr uint64_t kModelRva       = 0x000BF810ull;  // ModelInfo(uint64_t key, uint32_t* numOut, uint8_t skipCheck)
-constexpr uint64_t kLookRva        = 0x05B56080ull;  // DefaultLook(uint8_t key16[16], uint32_t modelNum, uint32_t lookIdx)
-constexpr uint64_t kRecordRva      = 0x02778940ull;  // OutfitRecord(const uint8_t key16[16]) -> rec*
-constexpr uint64_t kDressRva       = 0x019E4E60ull;  // DirectEquipItem(CPed*, const uint8_t key16[16], mode=2, stamp, del, del)
-constexpr uint64_t kRemoveItemRva  = 0x019E50C0ull;  // RemoveMetaPedItem(uint32_t ecs, uint32_t item, uint32_t hideProxy)
-constexpr uint64_t kLookupRva      = 0x00065FB0ull;  // LookupItem(uint32_t gender, uint32_t item) -> itemDef*
-constexpr uint64_t kGateRva        = 0x03E49960ull;  // LookupIntimateGate (tag 0x92F4B557)
-constexpr uint64_t kExprObjRva     = 0x04D9FA40ull;  // GetAnimRoot(uint32_t ecs) -> void*
-constexpr uint64_t kSetExprRva     = 0x04F95310ull;  // SetExpr(void* realExprObj, uint32_t hash, float val)
-constexpr uint64_t kExprIdx1Rva    = 0x0ABC3B18ull;  // CrExpressions layer 1 node type byte
-constexpr uint64_t kExprIdx2Rva    = 0x099A9FE8ull;  // CrExpressions layer 2 node type byte
-constexpr uint64_t kExprIdx3Rva    = 0x0A95DF30ull;  // CrExpressions layer 3 expr slot type byte
-constexpr uint64_t kRvaEngineLock  = 0x0AAD44E0ull;  // Global recursive engine lock struct (void*)
-constexpr uint64_t kRvaLockAcquire = 0x00004B40ull;  // EngineLockAcquire(void* lock)
-constexpr uint64_t kRvaLockRelease = 0x04D9DAB0ull;  // EngineLockRelease(void* lock)
+// Known-build values; replaced only by applyResolvedAddresses() on an opted-in unknown build.
+inline    uint64_t kResolveRva     = 0x0526E340ull;  // ResolvePed(const uint64_t ref[2]) -> CPed*
+inline    uint64_t kMetaRva        = 0x00FE83B0ull;  // GetMetaPed(uint32_t ecs) -> CMetaPed*
+inline    uint64_t kRemoveRva      = 0x027AB720ull;  // RemoveCategories(CPed*, const Slice*, void*, uint8_t flags=0)
+inline    uint64_t kKeyRva         = 0x01A67930ull;  // BuildItemKey(uint8_t key16[16], uint32_t item, uint32_t gender, uint32_t pack)
+inline    uint64_t kResidentRva    = 0x019E4DD0ull;  // IsMetaPedAssetResident(const uint8_t key16[16]) -> uint8_t
+inline    uint64_t kRequestRva     = 0x007A0E80ull;  // RequestMetaPedAsset(...)
+inline    uint64_t kModelRva       = 0x000BF810ull;  // ModelInfo(uint64_t key, uint32_t* numOut, uint8_t skipCheck)
+inline    uint64_t kLookRva        = 0x05B56080ull;  // DefaultLook(uint8_t key16[16], uint32_t modelNum, uint32_t lookIdx)
+inline    uint64_t kRecordRva      = 0x02778940ull;  // OutfitRecord(const uint8_t key16[16]) -> rec*
+inline    uint64_t kDressRva       = 0x019E4E60ull;  // DirectEquipItem(CPed*, const uint8_t key16[16], mode=2, stamp, del, del)
+inline    uint64_t kRemoveItemRva  = 0x019E50C0ull;  // RemoveMetaPedItem(uint32_t ecs, uint32_t item, uint32_t hideProxy)
+inline    uint64_t kLookupRva      = 0x00065FB0ull;  // LookupItem(uint32_t gender, uint32_t item) -> itemDef*
+inline    uint64_t kGateRva        = 0x03E49960ull;  // LookupIntimateGate (tag 0x92F4B557)
+inline    uint64_t kExprObjRva     = 0x04D9FA40ull;  // GetAnimRoot(uint32_t ecs) -> void*
+inline    uint64_t kSetExprRva     = 0x04F95310ull;  // SetExpr(void* realExprObj, uint32_t hash, float val)
+inline    uint64_t kExprIdx1Rva    = 0x0ABC3B18ull;  // CrExpressions layer 1 node type byte
+inline    uint64_t kExprIdx2Rva    = 0x099A9FE8ull;  // CrExpressions layer 2 node type byte
+inline    uint64_t kExprIdx3Rva    = 0x0A95DF30ull;  // CrExpressions layer 3 expr slot type byte
+inline    uint64_t kRvaEngineLock  = 0x0AAD44E0ull;  // Global recursive engine lock struct (void*)
+inline    uint64_t kRvaLockAcquire = 0x00004B40ull;  // EngineLockAcquire(void* lock)
+inline    uint64_t kRvaLockRelease = 0x04D9DAB0ull;  // EngineLockRelease(void* lock)
 
 // ---- Verified Struct Offsets ----
 constexpr uint32_t kModelInfoOff   = 0x20u;
@@ -414,6 +416,7 @@ inline bool same(uint64_t rva, const uint8_t* sig, size_t n) {
 }
 
 inline bool sameOrDetoured(uint64_t rva, const uint8_t* sig, size_t n, size_t prefix = 0) {
+    if (rva == 0) return false;  // unresolved on an unknown build
     if (same(rva, sig, n)) return true;
     const uint64_t addr = g_base + rva;
     if (!readable(addr, 5)) return false;
@@ -450,7 +453,7 @@ inline bool sameOrDetoured(uint64_t rva, const uint8_t* sig, size_t n, size_t pr
 
 inline bool patchIntimateGate() {
     if (g_gatePatched) return true;
-    if (!g_base || !readable(g_base + kGateRva, sizeof(kGateSig))) return false;
+    if (!g_base || !kGateRva || !readable(g_base + kGateRva, sizeof(kGateSig))) return false;
     uint8_t* p = reinterpret_cast<uint8_t*>(g_base + kGateRva);
 
     // Idempotent if BodyDetails.asi already patched 0x03E49960 -> 31 C0 C3
@@ -523,6 +526,34 @@ inline void restoreIntimateGate() {
     g_wePatchedGate = false;
 }
 
+// Points every MetaPed address at its signature-resolved value (0 = feature off). Unknown builds only.
+// False when undressing cannot run at all: unlike the known build, the engine lock is mandatory here.
+inline bool applyResolvedAddresses(const addr::Resolution& r) {
+    if (r.decision != addr::Decision::SignatureResolved || !r.featureOk(addr::kUndress)) return false;
+    kResolveRva     = r.rva[addr::ResolvePed];
+    kMetaRva        = r.rva[addr::MetaPed];
+    kKeyRva         = r.rva[addr::BuildItemKey];
+    kResidentRva    = r.rva[addr::AssetResident];
+    kRequestRva     = r.rva[addr::RequestAsset];
+    kRvaEngineLock  = r.rva[addr::EngineLock];
+    kRvaLockAcquire = r.rva[addr::LockAcquire];
+    kRvaLockRelease = r.rva[addr::LockRelease];
+    kRemoveRva      = r.forFeature(addr::kRemoval, addr::RemoveCategories);
+    kRemoveItemRva  = r.forFeature(addr::kRemoval, addr::RemoveItem);
+    kModelRva       = r.forFeature(addr::kDonorPin, addr::ModelInfo);
+    kLookRva        = r.forFeature(addr::kDonorPin, addr::DefaultLook);
+    kRecordRva      = r.forFeature(addr::kWholeLook, addr::OutfitRecord);
+    kDressRva       = r.forFeature(addr::kWholeLook, addr::DressItem);
+    kLookupRva      = r.rva[addr::LookupItem];
+    kGateRva        = r.rva[addr::IntimateGate];
+    kExprObjRva     = r.forFeature(addr::kBodyExpr, addr::AnimRoot);
+    kSetExprRva     = r.forFeature(addr::kBodyExpr, addr::SetExpr);
+    kExprIdx1Rva    = r.forFeature(addr::kBodyExpr, addr::ExprIdx1);
+    kExprIdx2Rva    = r.forFeature(addr::kBodyExpr, addr::ExprIdx2);
+    kExprIdx3Rva    = r.forFeature(addr::kBodyExpr, addr::ExprIdx3);
+    return true;
+}
+
 inline bool initMetaPed() {
     if (g_faulted) return false;
     if (g_initState != 0) return g_initState > 0;
@@ -536,7 +567,8 @@ inline bool initMetaPed() {
     if (pe > 0x400 || !readable(g_base + pe, 0x60)) return false;
     std::memcpy(&stamp, reinterpret_cast<const void*>(g_base + pe + 8), 4);
     std::memcpy(&imgSize, reinterpret_cast<const void*>(g_base + pe + 0x50), 4);
-    if (stamp != kBuildStamp || imgSize != kImageSize) return false;
+    const bool knownBuild = (stamp == kBuildStamp && imgSize == kImageSize);
+    if (!knownBuild && !applyResolvedAddresses(addr::g_resolution)) return false;
     if (!nativeExists(nid::WEAR_METAPED_PIECE)) return false;
 
     const bool okCore =
@@ -562,6 +594,7 @@ inline bool initMetaPed() {
         sameOrDetoured(kRvaLockAcquire, kLockAcquireSig, sizeof(kLockAcquireSig)) &&
         sameOrDetoured(kRvaLockRelease, kLockReleaseSig, sizeof(kLockReleaseSig)) &&
         readable(g_base + kRvaEngineLock, 0x18);
+    if (!okLock && !knownBuild) return false;
     if (okLock) {
         g_fnLockAcquire = reinterpret_cast<LockFn>(g_base + kRvaLockAcquire);
         g_fnLockRelease = reinterpret_cast<LockFn>(g_base + kRvaLockRelease);
@@ -2109,6 +2142,112 @@ constexpr uint32_t skyrimSlotBit(int slotNumber) {
     return (slotNumber >= 30 && slotNumber <= 61) ? (1u << (slotNumber - 30)) : 0u;
 }
 
+// ---- TEMPORARY DIAGNOSTICS (Lucia undress investigation) ----
+// Logs the ped's appearance layer kinds (meta+0x150 list, kind = [layer+0x3E8] & 0xF, 3 = composed
+// outfit) and, after a strip, whether the removed pieces come back. Read only, changes nothing.
+namespace metaped_detail {
+struct UndressDiag {
+    Ped                        ped;
+    std::vector<SavedPieceKey> removed;
+    ULONGLONG                  t0   = 0;
+    int                        step = 0;
+};
+inline std::vector<UndressDiag> g_undressDiag;
+inline constexpr ULONGLONG kDiagAtMs[] = {250, 1000, 2000, 4000, 8000};
+
+__declspec(noinline) inline int readLayerKindsSeh(uint64_t meta, uint8_t* kinds, int max) {
+    __try {
+        const uint32_t n   = *reinterpret_cast<const uint32_t*>(meta + 0x154);
+        const uint64_t arr = *reinterpret_cast<const uint64_t*>(meta + 0x158);
+        if (n > 64 || (n && !arr)) return -1;
+        int k = 0;
+        for (uint32_t i = 0; i < n && k < max; ++i) {
+            const uint64_t layer = reinterpret_cast<const uint64_t*>(arr)[i];
+            kinds[k++] = layer ? static_cast<uint8_t>(*reinterpret_cast<const uint8_t*>(layer + 0x3E8) & 0xF)
+                               : static_cast<uint8_t>(0xFF);
+        }
+        return k;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+inline void describeLayers(const Ped& p, char* out, size_t cap) {
+    uint64_t cped = 0, meta = 0;
+    if (!getObjects(p, &cped, &meta)) {
+        std::snprintf(out, cap, "unreadable");
+        return;
+    }
+    uint8_t kinds[32] = {};
+    int n = -1;
+    {
+        ScopedEngineLock lock;
+        n = readLayerKindsSeh(meta, kinds, 32);
+    }
+    if (n < 0) {
+        std::snprintf(out, cap, "fault");
+        return;
+    }
+    size_t len = static_cast<size_t>(std::snprintf(out, cap, "n=%d [", n));
+    for (int i = 0; i < n && len + 4 < cap; ++i) {
+        len += static_cast<size_t>(std::snprintf(out + len, cap - len, i ? " %u" : "%u", kinds[i]));
+    }
+    if (len + 2 < cap) std::snprintf(out + len, cap - len, "]");
+}
+}  // namespace metaped_detail
+
+inline void tickUndressDiag() {
+    using namespace metaped_detail;
+    if (g_undressDiag.empty()) return;
+    const ULONGLONG now = GetTickCount64();
+    for (size_t i = 0; i < g_undressDiag.size();) {
+        UndressDiag& d = g_undressDiag[i];
+        if (now - d.t0 < kDiagAtMs[d.step]) {
+            ++i;
+            continue;
+        }
+        if (!nat::doesEntityExist(d.ped)) {
+            g_undressDiag.erase(g_undressDiag.begin() + static_cast<std::ptrdiff_t>(i));
+            continue;
+        }
+        std::vector<WornItem> worn;
+        const bool ok = readWorn(d.ped, worn);
+        int back = 0, catRefilled = 0;
+        char items[256] = {};
+        size_t len = 0;
+        for (const auto& r : d.removed) {
+            bool sameItem = false, sameCat = false;
+            for (const auto& w : worn) {
+                if (w.item == r.item) sameItem = true;
+                if (w.cat == r.cat) sameCat = true;
+            }
+            if (sameItem) {
+                ++back;
+                if (len + 20 < sizeof(items)) {
+                    len += static_cast<size_t>(std::snprintf(items + len, sizeof(items) - len, "%s%08X:%08X",
+                                                             len ? " " : "", r.cat, r.item));
+                }
+            } else if (sameCat) {
+                ++catRefilled;
+            }
+        }
+        char layers[128] = {};
+        describeLayers(d.ped, layers, sizeof(layers));
+        char logBuf[512];
+        std::snprintf(logBuf, sizeof(logBuf),
+                      "[OStimGTA] DIAG undress: ped=%016llX t=%llums worn=%d back=%d/%d catOther=%d layers=%s items=[%s]",
+                      static_cast<unsigned long long>(d.ped.b), static_cast<unsigned long long>(now - d.t0),
+                      ok ? static_cast<int>(worn.size()) : -1, back, static_cast<int>(d.removed.size()), catRefilled,
+                      layers, items);
+        logLine(logBuf);
+        if (++d.step >= static_cast<int>(std::size(kDiagAtMs))) {
+            g_undressDiag.erase(g_undressDiag.begin() + static_cast<std::ptrdiff_t>(i));
+            continue;
+        }
+        ++i;
+    }
+}
+
 // Strips requested Skyrim slot mask categories (or fullStrip) from an adult living human ped,
 // saving every removed item's 12-byte PieceKey first so redressPed() cleanly restores the outfit.
 // Returns the number of categories stripped.
@@ -2282,6 +2421,26 @@ inline int undressPed(Ped ped, uint32_t skyrimSlotMask, bool fullStrip, bool app
                       strippedCount,
                       equippedCount);
         logLine(logBuf);
+    }
+
+    // TEMPORARY DIAGNOSTICS
+    {
+        char layers[128] = {};
+        describeLayers(ped, layers, sizeof(layers));
+        char logBuf[256];
+        std::snprintf(logBuf, sizeof(logBuf), "[OStimGTA] DIAG undress: ped=%016llX/%016llX player=%d layers=%s",
+                      static_cast<unsigned long long>(ped.a), static_cast<unsigned long long>(ped.b),
+                      isPlayer ? 1 : 0, layers);
+        logLine(logBuf);
+        if (strippedCount > 0 && !newlyRemoved.empty()) {
+            for (size_t i = 0; i < g_undressDiag.size(); ++i) {
+                if (g_undressDiag[i].ped.a == ped.a && g_undressDiag[i].ped.b == ped.b) {
+                    g_undressDiag.erase(g_undressDiag.begin() + static_cast<std::ptrdiff_t>(i));
+                    break;
+                }
+            }
+            g_undressDiag.push_back(UndressDiag{ped, newlyRemoved, GetTickCount64(), 0});
+        }
     }
 
     return strippedCount;

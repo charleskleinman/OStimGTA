@@ -295,7 +295,7 @@ namespace pose_hook {
 
 using PoseCallback = void (*)(uintptr_t skel, uintptr_t frame, uintptr_t map);
 
-static constexpr uint32_t kSkelPoseRva = 0x04DA5740u;
+inline uint32_t           kSkelPoseRva = 0x04DA5740u;  // replaced only by skel::applyResolvedAddresses()
 static constexpr size_t   kPatchSize   = 19;
 static constexpr uint8_t  kOrigProlog[kPatchSize] = {
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
@@ -515,7 +515,7 @@ inline PoseStubPage* findExistingStub(uintptr_t target) {
 inline bool prepareInstall(uintptr_t gameBase, PreparedPatch& outPlan, bool* outChained = nullptr) {
     outPlan = PreparedPatch{};
     if (outChained) *outChained = false;
-    if (!gameBase) return false;
+    if (!gameBase || kSkelPoseRva == 0) return false;
     const uintptr_t target = gameBase + kSkelPoseRva;
 
     if (!g_stub) g_stub = findExistingStub(target);
@@ -685,6 +685,8 @@ struct Slot {
     size_t         patchLen;
     const uint8_t* origBytes;
     JobStubPage*   stub;
+    // Custom stub builder; nullptr = buildJobStub (1-arg post-hook)
+    void (*build)(JobStubPage*, uint64_t magic, uintptr_t target, size_t patchLen, uint64_t chainTarget) = nullptr;
 };
 
 inline Slot g_poseJob = {
@@ -754,7 +756,7 @@ inline JobStubPage* findExisting(const Slot& s, uintptr_t target) {
 
 inline bool prepareSlot(Slot& s, uintptr_t gameBase, PreparedPatch& outPlan) {
     outPlan = PreparedPatch{};
-    if (!gameBase || s.patchLen < 14 || s.patchLen > sizeof(JobStubPage::saved)) return false;
+    if (!gameBase || s.rva == 0 || s.patchLen < 14 || s.patchLen > sizeof(JobStubPage::saved)) return false;
     const uintptr_t target = gameBase + s.rva;
     if (!s.stub) s.stub = findExisting(s, target);
     if (s.stub && s.stub->installed) {
@@ -795,7 +797,7 @@ inline bool prepareSlot(Slot& s, uintptr_t gameBase, PreparedPatch& outPlan) {
             if (nearRelay) VirtualFree(nearRelay, 0, MEM_RELEASE);
             return false;
         }
-        buildJobStub(h, s.magic, target, s.patchLen, chainTarget);
+        (s.build ? s.build : &buildJobStub)(h, s.magic, target, s.patchLen, chainTarget);
         FlushInstructionCache(GetCurrentProcess(), h, 0x1000);
         RtlAddFunctionTable(&h->rf, 1, reinterpret_cast<DWORD64>(h));
         char envBuf[48] = {};
@@ -860,7 +862,7 @@ using ExprCallback = void (*)(uintptr_t frameProxy);
 
 // Verified GTA VI 1.0.2.1 (stamp=1794606036, SizeOfImage=0x0B06D000) prologue at RVA 0x0011B580:
 //   push rbp; push r15..r12; push rsi; push rdi; push rbx; sub rsp, 0x78  (16 bytes, zero RIP-rel)
-static constexpr uint32_t kExprProcessAllRva = 0x0011B580u;
+inline uint32_t           kExprProcessAllRva = 0x0011B580u;  // replaced only by skel::applyResolvedAddresses()
 static constexpr size_t   kPatchSize         = 16;
 static constexpr uint8_t  kOrigProlog[kPatchSize] = {
     0x55,
@@ -991,7 +993,7 @@ inline ExprStubPage* findExistingStub(uintptr_t target) {
 inline bool prepareInstall(uintptr_t gameBase, PreparedPatch& outPlan, bool* outChained = nullptr) {
     outPlan = PreparedPatch{};
     if (outChained) *outChained = false;
-    if (!gameBase) return false;
+    if (!gameBase || kExprProcessAllRva == 0) return false;
     const uintptr_t target = gameBase + kExprProcessAllRva;
 
     if (!g_stub) g_stub = findExistingStub(target);
@@ -1292,6 +1294,15 @@ inline void setWheelCapture(bool enable) {
 inline int consumeWheelDelta() {
     return g_wheelDelta.exchange(0, std::memory_order_relaxed);
 }
+// Relative mouse motion straight from Raw Input (the game keeps the cursor centred, and its gameplay camera stops at
+// its own pitch limit, so neither can drive our scene cameras past that limit).
+inline std::atomic<int> g_rawMouseDx{0};
+inline std::atomic<int> g_rawMouseDy{0};
+inline std::atomic<ULONGLONG> g_lastRawMoveMs{0};
+inline void consumeRawMouse(int& dx, int& dy) {
+    dx = g_rawMouseDx.exchange(0, std::memory_order_relaxed);
+    dy = g_rawMouseDy.exchange(0, std::memory_order_relaxed);
+}
 
 struct alignas(16) StubSlot {
     uint8_t       code[96];    // 0x00..0x5F
@@ -1374,6 +1385,12 @@ inline UINT WINAPI hkGetRawInputData(HRAWINPUT hRaw, UINT cmd, LPVOID pData, PUI
         } else if (ri->header.dwType == RIM_TYPEMOUSE &&
                    g_captureWheel.load(std::memory_order_relaxed) &&
                    r >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE)) {
+            if ((ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 &&
+                (ri->data.mouse.lLastX != 0 || ri->data.mouse.lLastY != 0)) {
+                g_rawMouseDx.fetch_add(static_cast<int>(ri->data.mouse.lLastX), std::memory_order_relaxed);
+                g_rawMouseDy.fetch_add(static_cast<int>(ri->data.mouse.lLastY), std::memory_order_relaxed);
+                g_lastRawMoveMs.store(GetTickCount64(), std::memory_order_relaxed);
+            }
             if ((ri->data.mouse.usButtonFlags & RI_MOUSE_WHEEL) != 0) {
                 const SHORT delta = static_cast<SHORT>(ri->data.mouse.usButtonData);
                 if (delta != 0) {

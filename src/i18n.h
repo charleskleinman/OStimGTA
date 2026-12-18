@@ -378,6 +378,11 @@ enum class Str : uint16_t {
     SearchFooterTyping,
     SearchFooterQueryFmt,
     SearchFooterDefaultFmt,
+    SearchStageAll,
+    SearchStageFirst,
+    SearchStageMiddle,
+    SearchStageLast,
+    SearchEmptyStage,
 
     // FURNITURE_MENU
     FurnTitle,
@@ -398,9 +403,13 @@ enum class Str : uint16_t {
     SetResetPosOnEnd,
     SetAutoScaleActors,
     SetContactIK,
+    SetHeadIK,
+    SetLegIK,
     SetNpcSearchRadius,
     SetFurnSearchRadius,
     SetAutoUseFurniture,
+    SetPenetrationAim,
+    SetMaxPartnerScale,
 
     // Settings Tab 2: Undressing
     SetAutoUndress,
@@ -408,6 +417,7 @@ enum class Str : uint16_t {
     SetPartialUndress,
     SetApplyAnatomy,
     SetRedressOnEnd,
+    SetNoDirt,
 
     // Settings Tab 3: Orgasm
     SetMaleExcMult,
@@ -1026,19 +1036,19 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     {"%d matches  [Del clear]", "%d rés.  [Suppr eff.]", "%d Treffer  [Entf leer]", "%d ris.  [Canc pul.]", "%d coinc.  [Supr limp.]", "%d res.  [Del limp.]", "%d wyn.  [Del czyść]", "%d совп.  [Del сброс]", "%d 일치  [Del 지우기]", "%d件  [Del クリア]", "%d 匹配  [Del 清除]", "%d 符合  [Del 清除]"},
     /* SearchTotalFmt */
     {"Total: %d", "Total : %d", "Gesamt: %d", "Totale: %d", "Total: %d", "Total: %d", "Razem: %d", "Всего: %d", "전체: %d", "合計: %d", "总计: %d", "總計: %d"},
-    /* SearchPackFmt */
-    {"◄ Pack: %s (%d) ►", "◄ Pack : %s (%d) ►", "◄ Pack: %s (%d) ►", "◄ Pack: %s (%d) ►", "◄ Pack: %s (%d) ►", "◄ Pacote: %s (%d) ►", "◄ Paczka: %s (%d) ►", "◄ Пак: %s (%d) ►", "◄ 팩: %s (%d) ►", "◄ パック: %s (%d) ►", "◄ 动作包: %s (%d) ►", "◄ 動作包: %s (%d) ►"},
+    /* SearchPackFmt — pack, scenes found with the current query/filters, (pack total) */
+    {"◄ Pack: %s — %d (%d) ►", "◄ Pack : %s — %d (%d) ►", "◄ Pack: %s — %d (%d) ►", "◄ Pack: %s — %d (%d) ►", "◄ Pack: %s — %d (%d) ►", "◄ Pacote: %s — %d (%d) ►", "◄ Paczka: %s — %d (%d) ►", "◄ Пак: %s — %d (%d) ►", "◄ 팩: %s — %d (%d) ►", "◄ パック: %s — %d (%d) ►", "◄ 动作包: %s — %d (%d) ►", "◄ 動作包: %s — %d (%d) ►"},
     /* SearchPackFallbackFmt */
-    {"Pack: %s (%d)", "Pack : %s (%d)", "Pack: %s (%d)", "Pack: %s (%d)", "Pack: %s (%d)", "Pacote: %s (%d)", "Paczka: %s (%d)", "Пак: %s (%d)", "팩: %s (%d)", "パック: %s (%d)", "动作包: %s (%d)", "動作包: %s (%d)"},
+    {"Pack: %s — %d (%d)", "Pack : %s — %d (%d)", "Pack: %s — %d (%d)", "Pack: %s — %d (%d)", "Pack: %s — %d (%d)", "Pacote: %s — %d (%d)", "Paczka: %s — %d (%d)", "Пак: %s — %d (%d)", "팩: %s — %d (%d)", "パック: %s — %d (%d)", "动作包: %s — %d (%d)", "動作包: %s — %d (%d)"},
     /* SearchPackHint */
-    {"Q/E — switch pack  |  PgUp/PgDn — page",
+    {"Q/E — pack  |  PgUp/PgDn — page",
      "Q/E — pack  |  PgUp/PgDn — page",
      "Q/E — Pack  |  Bild↑/↓ — Seite",
      "Q/E — cambia pack  |  PgSu/Giù — pag.",
      "Q/E — cambiar pack  |  Re/AvPág — pág.",
      "Q/E — trocar pacote  |  PgUp/Dn — pág.",
      "Q/E — zmień paczkę  |  PgUp/Dn — str.",
-     "Q/E — сменить пак  |  PgUp/PgDn — стр.",
+     "Q/E — пак  |  PgUp/PgDn — стр.",
      "Q/E — 팩 전환  |  PgUp/PgDn — 페이지",
      "Q/E — パック切替  |  PgUp/Dn — ページ",
      "Q/E — 切换包  |  PgUp/PgDn — 翻页",
@@ -1082,32 +1092,53 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
      "入力中  Bksp 削除  Del クリア  ↑/↓ 一覧  Enter/Esc 完了",
      "输入中  Bksp 删除  Del 清空  ↑/↓ 列表  Enter/Esc 完成",
      "輸入中  Bksp 刪除  Del 清空  ↑/↓ 清單  Enter/Esc 完成"},
-    /* SearchFooterQueryFmt */
-    {"/ or F Search  Del Clear  ←/→ Cat.  Q/E Pack  Enter Start  %d/%d",
-     "/ ou F Cherch.  Suppr Vider  ←/→ Cat.  Q/E Pack  Entrée OK  %d/%d",
-     "/ o. F Suche  Entf Leer  ←/→ Kat.  Q/E Pack  Enter Start  %d/%d",
-     "/ o F Cerca  Canc Pul.  ←/→ Cat.  Q/E Pack  Invio Avvia  %d/%d",
-     "/ o F Buscar  Supr Limp.  ←/→ Cat.  Q/E Pack  Enter Ini.  %d/%d",
-     "/ ou F Buscar  Del Limp.  ←/→ Cat.  Q/E Pack  Enter Ini.  %d/%d",
-     "/ lub F Szukaj  Del Czyść  ←/→ Kat.  Q/E Pacz.  Enter Start  %d/%d",
-     "/ или F Поиск  Del Сброс  ←/→ Кат.  Q/E Пак  Enter Старт  %d/%d",
-     "/ 또는 F 검색  Del 지움  ←/→ 분류  Q/E 팩  Enter 시작  %d/%d",
-     "/・F 検索  Del 消去  ←/→ 分類  Q/E パック  Enter 開始  %d/%d",
-     "/ 或 F 搜索  Del 清除  ←/→ 分类  Q/E 包  Enter 开始  %d/%d",
-     "/ 或 F 搜尋  Del 清除  ←/→ 分類  Q/E 包  Enter 開始  %d/%d"},
-    /* SearchFooterDefaultFmt */
-    {"/ or F Search  ←/→ Cat.  Q/E Pack  PgUp/Dn  Enter Start  %d/%d",
-     "/ ou F Cherch.  ←/→ Cat.  Q/E Pack  PgUp/Dn  Entrée OK  %d/%d",
-     "/ o. F Suche  ←/→ Kat.  Q/E Pack  Bild↑/↓  Enter Start  %d/%d",
-     "/ o F Cerca  ←/→ Cat.  Q/E Pack  PgSu/Giù  Invio Avvia  %d/%d",
-     "/ o F Buscar  ←/→ Cat.  Q/E Pack  Re/AvPág  Enter Ini.  %d/%d",
-     "/ ou F Buscar  ←/→ Cat.  Q/E Pack  PgUp/Dn  Enter Ini.  %d/%d",
-     "/ lub F Szukaj  ←/→ Kat.  Q/E Pacz.  PgUp/Dn  Enter Start  %d/%d",
-     "/ или F Поиск  ←/→ Кат.  Q/E Пак  PgUp/Dn  Enter Старт  %d/%d",
-     "/ 또는 F 검색  ←/→ 분류  Q/E 팩  PgUp/Dn  Enter 시작  %d/%d",
-     "/・F 検索  ←/→ 分類  Q/E パック  PgUp/Dn  Enter 開始  %d/%d",
-     "/ 或 F 搜索  ←/→ 分类  Q/E 包  PgUp/Dn  Enter 开始  %d/%d",
-     "/ 或 F 搜尋  ←/→ 分類  Q/E 包  PgUp/Dn  Enter 開始  %d/%d"},
+    /* SearchFooterQueryFmt (Del clears: shown in the search bar) */
+    {"F Search  ←/→ Cat.  Q/E Pack  R Stage  X Expand  Enter Start  %d/%d",
+     "F Cherch.  ←/→ Cat.  Q/E Pack  R Étape  X Déplier  Entrée OK  %d/%d",
+     "F Suche  ←/→ Kat.  Q/E Pack  R Phase  X Aufklapp.  Enter Start  %d/%d",
+     "F Cerca  ←/→ Cat.  Q/E Pack  R Fase  X Espandi  Invio Avvia  %d/%d",
+     "F Buscar  ←/→ Cat.  Q/E Pack  R Fase  X Expandir  Enter Ini.  %d/%d",
+     "F Buscar  ←/→ Cat.  Q/E Pack  R Fase  X Expandir  Enter Ini.  %d/%d",
+     "F Szukaj  ←/→ Kat.  Q/E Pacz.  R Etap  X Rozwiń  Enter Start  %d/%d",
+     "F Поиск  ←/→ Кат.  Q/E Пак  R Этап  X Раскрыть  Enter Старт  %d/%d",
+     "F 검색  ←/→ 분류  Q/E 팩  R 단계  X 펼치기  Enter 시작  %d/%d",
+     "F 検索  ←/→ 分類  Q/E パック  R 段階  X 展開  Enter 開始  %d/%d",
+     "F 搜索  ←/→ 分类  Q/E 包  R 阶段  X 展开  Enter 开始  %d/%d",
+     "F 搜尋  ←/→ 分類  Q/E 包  R 階段  X 展開  Enter 開始  %d/%d"},
+    /* SearchFooterDefaultFmt (PgUp/PgDn: shown in the pack bar) */
+    {"F Search  ←/→ Cat.  Q/E Pack  R Stage  X Expand  Enter Start  %d/%d",
+     "F Cherch.  ←/→ Cat.  Q/E Pack  R Étape  X Déplier  Entrée OK  %d/%d",
+     "F Suche  ←/→ Kat.  Q/E Pack  R Phase  X Aufklapp.  Enter Start  %d/%d",
+     "F Cerca  ←/→ Cat.  Q/E Pack  R Fase  X Espandi  Invio Avvia  %d/%d",
+     "F Buscar  ←/→ Cat.  Q/E Pack  R Fase  X Expandir  Enter Ini.  %d/%d",
+     "F Buscar  ←/→ Cat.  Q/E Pack  R Fase  X Expandir  Enter Ini.  %d/%d",
+     "F Szukaj  ←/→ Kat.  Q/E Pacz.  R Etap  X Rozwiń  Enter Start  %d/%d",
+     "F Поиск  ←/→ Кат.  Q/E Пак  R Этап  X Раскрыть  Enter Старт  %d/%d",
+     "F 검색  ←/→ 분류  Q/E 팩  R 단계  X 펼치기  Enter 시작  %d/%d",
+     "F 検索  ←/→ 分類  Q/E パック  R 段階  X 展開  Enter 開始  %d/%d",
+     "F 搜索  ←/→ 分类  Q/E 包  R 阶段  X 展开  Enter 开始  %d/%d",
+     "F 搜尋  ←/→ 分類  Q/E 包  R 階段  X 展開  Enter 開始  %d/%d"},
+    /* SearchStageAll — stage tabs: position in a pack's ordered "Next" sequence */
+    {"All stages", "Toutes", "Alle Phasen", "Tutte le fasi", "Todas", "Todas", "Wszystkie", "Все этапы", "모든 단계", "全段階", "全部阶段", "全部階段"},
+    /* SearchStageFirst */
+    {"First", "Débuts", "Anfang", "Inizi", "Inicios", "Inícios", "Początki", "Первые", "처음", "最初", "开头", "開頭"},
+    /* SearchStageMiddle */
+    {"Middle", "Milieu", "Mitte", "Intermedie", "Intermedias", "Intermediárias", "Środkowe", "Промежуточные", "중간", "途中", "中间", "中間"},
+    /* SearchStageLast */
+    {"Endings", "Fins", "Enden", "Finali", "Finales", "Finais", "Zakończenia", "Окончания", "마무리", "終わり", "结尾", "結尾"},
+    /* SearchEmptyStage */
+    {"No scenes at this stage: no Next-chains here",
+     "Aucune scène à cette étape : pas de chaîne « Suivant »",
+     "Keine Szenen dieser Phase: keine Weiter-Ketten",
+     "Nessuna scena in questa fase: niente catene «Avanti»",
+     "Sin escenas de esta fase: no hay cadenas «Siguiente»",
+     "Sem cenas nesta fase: não há cadeias \"Próximo\"",
+     "Brak scen tego etapu: brak łańcuchów „Dalej”",
+     "Нет сцен этого этапа: нет цепочек «Далее»",
+     "이 단계의 장면 없음: '다음' 연결 없음",
+     "この段階のシーンなし:「次へ」の連続なし",
+     "此阶段无场景:没有“下一步”链",
+     "此階段無場景:沒有「下一步」鏈"},
 
     // ---- FURNITURE_MENU ----
     /* FurnTitle */
@@ -1208,12 +1239,20 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     {"Auto-scale actors", "Échelle auto des acteurs", "Akteure auto-skalieren", "Scala auto attori", "Auto-escalar actores", "Auto-escala de atores", "Auto-skalowanie aktorów", "Авто-масштаб актёров", "배우 자동 크기 조절", "アクター自動スケール", "自动缩放角色", "自動縮放角色"},
     /* SetContactIK */
     {"Contact IK", "IK de contact (Contact IK)", "Kontakt-IK (Contact IK)", "IK di contatto (Contact IK)", "IK de contacto (Contact IK)", "IK de contato (Contact IK)", "Kontaktowe IK (Contact IK)", "Контактная ИК (Contact IK)", "접촉 IK (Contact IK)", "コンタクトIK", "接触逆运动学 (Contact IK)", "接觸逆運動學 (Contact IK)"},
+    /* SetHeadIK */
+    {"Head & neck IK", "IK tête et cou", "Kopf- & Nacken-IK", "IK testa e collo", "IK de cabeza y cuello", "IK de cabeça e pescoço", "IK głowy i szyi", "ИК головы и шеи", "머리·목 IK", "頭・首IK", "头颈IK", "頭頸IK"},
+    /* SetLegIK */
+    {"Planted feet IK", "IK des pieds au sol", "Fuß-Boden-IK", "IK piedi a terra", "IK de pies apoyados", "IK de pés apoiados", "IK stóp na podłożu", "ИК опорных ног", "발 고정 IK", "接地足IK", "脚部着地IK", "腳部著地IK"},
     /* SetNpcSearchRadius */
     {"NPC search radius", "Rayon recherche PNJ", "NPC-Suchradius", "Raggio ricerca NPC", "Radio búsqueda NPC", "Raio de busca NPC", "Promień szukania NPC", "Радиус поиска NPC", "NPC 검색 반경", "NPC検索半径", "NPC搜索半径", "NPC搜尋半徑"},
     /* SetFurnSearchRadius */
     {"Furniture search radius", "Rayon recherche meubles", "Möbel-Suchradius", "Raggio ricerca mobili", "Radio búsqueda muebles", "Raio de busca móveis", "Promień szukania mebli", "Радиус поиска мебели", "가구 검색 반경", "家具検索半径", "家具搜索半径", "家具搜尋半徑"},
     /* SetAutoUseFurniture */
     {"Auto-select furniture", "Choix auto de meuble", "Möbel auto-wählen", "Scelta auto mobili", "Auto-elegir mueble", "Auto-escolher móvel", "Auto-wybór mebli", "Авто-выбор мебели", "가구 자동 선택", "家具を自動選択", "自动选择家具", "自動選擇家具"},
+    /* SetPenetrationAim */
+    {"Penetration aiming", "Visée de pénétration", "Penetrations-Ausrichtung", "Mira penetrazione", "Guía de penetración", "Mira de penetração", "Celowanie penetracji", "Наведение при проникновении", "삽입 조준", "挿入の照準", "插入对准", "插入對準"},
+    /* SetMaxPartnerScale */
+    {"Max partner resize", "Redim. max du partenaire", "Max. Partner-Skalierung", "Ridimens. max partner", "Escala máx. de pareja", "Escala máx. do parceiro", "Maks. skalowanie partnera", "Макс. изменение роста партнёра", "파트너 최대 크기 변경", "相手の最大サイズ変更", "伴侣最大缩放", "伴侶最大縮放"},
 
     // ---- Settings Tab 2: Undressing ----
     /* SetAutoUndress */
@@ -1226,6 +1265,8 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     {"Anatomy (BodyDetails)", "Anatomie (BodyDetails)", "Anatomie (BodyDetails)", "Anatomia (BodyDetails)", "Anatomía (BodyDetails)", "Anatomia (BodyDetails)", "Anatomia (BodyDetails)", "Анатомия (BodyDetails)", "신체 디테일 (BodyDetails)", "ボディ詳細 (BodyDetails)", "身体细节 (BodyDetails)", "身體細節 (BodyDetails)"},
     /* SetRedressOnEnd */
     {"Redress on end", "Rhabiller à la fin", "Am Ende anziehen", "Rivesti alla fine", "Vestir al terminar", "Vestir ao encerrar", "Ubierz na końcu", "Одевать при завершении", "종료 시 착의", "終了時に着衣", "结束时穿回衣物", "結束時穿回衣物"},
+    /* SetNoDirt */
+    {"Don't get dirty", "Ne pas se salir", "Nicht schmutzig werden", "Non sporcarsi", "No ensuciarse", "Não se sujar", "Nie brudzić się", "Не пачкаться (смывать грязь)", "더러워지지 않기", "汚れない", "不沾污垢", "不沾汙垢"},
 
     // ---- Settings Tab 3: Orgasm ----
     /* SetMaleExcMult */

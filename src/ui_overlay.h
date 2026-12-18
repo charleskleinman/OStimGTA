@@ -32,6 +32,7 @@
 #include "config.h"
 #include "i18n.h"
 #include "main.h"
+#include "ostim_graph.h"  // scene_search (SEARCH_MENU word matching)
 #include "saved_characters.h"
 
 namespace ostim::ui {
@@ -106,6 +107,27 @@ inline const char* categoryLabel(SceneCategory c) {
     }
 }
 
+// Position of a scene in its pack's linear "Next" sequence (SceneNode::seqPos). As a SEARCH_MENU filter ALL shows
+// everything; as a per-scene value (SceneEntryView::stage) ALL means "not part of an ordered sequence".
+enum class SceneStage : uint8_t {
+    ALL = 0,
+    FIRST,
+    MIDDLE,
+    LAST,
+    COUNT,
+};
+
+inline const char* stageLabel(SceneStage s) {
+    using ostim::i18n::Str;
+    using ostim::i18n::tr;
+    switch (s) {
+        case SceneStage::FIRST:  return tr(Str::SearchStageFirst);
+        case SceneStage::MIDDLE: return tr(Str::SearchStageMiddle);
+        case SceneStage::LAST:   return tr(Str::SearchStageLast);
+        default:                 return tr(Str::SearchStageAll);
+    }
+}
+
 enum class SettingsTab : uint8_t {
     GENERAL = 0,
     UNDRESSING,
@@ -155,17 +177,23 @@ struct NavItemView {
 struct SceneEntryView {
     std::string   sceneId;
     std::string   name;                 // Translated display name
-    std::string   modpack;              // Pack display name (e.g. "OStim", "Billyy", "Anub")
+    std::string   modpack;              // Pack display name (e.g. "OStim", "OARE")
     int           packIndex    = 0;     // Index in UiViewState::availablePacks (1..N; 0 = unknown)
     std::string   iconPath;
     int           actorCount   = 2;
     std::string   furnitureType;        // Empty if ground scene
     uint32_t      categoryMask = 0;     // Bitmask of (1u << static_cast<uint8_t>(SceneCategory))
+    std::string   searchKey;            // scene_search::buildKey(name, file id, pack): lowercase words
+    SceneStage    stage        = SceneStage::ALL;  // FIRST/MIDDLE/LAST in an ordered sequence, ALL = unordered
+    int           seqPos       = 0;     // 1-based position in the sequence (0 = none)
+    int           seqLen       = 0;     // scenes in the sequence
+    int           seqHeadIdx   = -1;    // index in UiViewState::allScenes of the sequence's first scene
+    int           seqNextIdx   = -1;    // index in UiViewState::allScenes of the next scene (-1 = last)
 };
 
 struct PackOptionView {
     std::string   name;                 // Empty for "Все", else exact modpack name
-    std::string   label;                // Display label ("Все", "OStim", "Billyy", ...)
+    std::string   label;                // Display label ("Все", "OStim", "OARE", ...)
     int           sceneCount   = 0;
 };
 
@@ -302,6 +330,7 @@ enum class UiCommandType : uint8_t {
     START_2P_SCENE,
     START_3P_SCENE,
     START_1P_SOLO,
+    START_PHOTO_SCENE,
     END_SCENE,
     NAVIGATE_SCENE,         // strArg = destination sceneId
     JUMP_TO_SCENE,          // strArg = sceneId
@@ -686,6 +715,14 @@ public:
             }
             return true;
         }
+        if (isSearchPanel && (vk == 'R' || vk == VK_GAMEPAD_Y)) {  // stage filter (Shift+R = back)
+            cycleSearchStageLocked((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ? -1 : +1);
+            return true;
+        }
+        if (isSearchPanel && (vk == 'X' || vk == VK_GAMEPAD_X)) {  // expand / fold a sequence
+            toggleSearchExpandLocked();
+            return true;
+        }
 
         const bool isSettingsPanel = (panel_ == UiPanel::SETTINGS_MENU);
         const bool isTabPrev       = isSettingsPanel && (vk == 'Q' || vk == VK_GAMEPAD_LEFT_SHOULDER);
@@ -796,6 +833,8 @@ public:
         int         alignStep  = 1;
         SceneCategory searchCat = SceneCategory::ALL;
         int         searchPack  = 0;
+        SceneStage  searchStg   = SceneStage::ALL;
+        int         searchExp   = -1;
         char        searchQ[kSearchQueryCap] = {};
         int         searchQLen  = 0;
         bool        searchType  = false;
@@ -822,6 +861,8 @@ public:
             alignStep    = alignStepIdx_;
             searchCat    = searchCategory_;
             searchPack   = searchPackIdx_;
+            searchStg    = searchStage_;
+            searchExp    = searchExpandedIdx_;
             std::memcpy(searchQ, searchQuery_, sizeof(searchQ));
             searchQLen   = searchQueryLen_;
             searchType   = searchTyping_;
@@ -876,7 +917,8 @@ public:
                 drawAlignMenu(st, cursor, alignActor, alignStep);
                 break;
             case UiPanel::SEARCH_MENU:
-                drawSearchMenu(st, cursor, scroll, searchCat, searchPack, searchQ, searchQLen, searchType, nowMs);
+                drawSearchMenu(st, cursor, scroll, searchCat, searchPack, searchQ, searchQLen, searchType, nowMs,
+                               searchStg, searchExp);
                 break;
             case UiPanel::FURNITURE_MENU:
                 drawFurnitureMenu(st, cursor, scroll);
@@ -945,9 +987,13 @@ private:
             {Str::SetResetPosOnEnd,    SettingKind::Bool,        &OStimConfig::resetPositionOnEnd,      nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetAutoScaleActors,  SettingKind::Bool,        &OStimConfig::autoScaleActors,         nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetContactIK,        SettingKind::Bool,        &OStimConfig::enableContactIK,         nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetHeadIK,           SettingKind::Bool,        &OStimConfig::enableHeadIK,            nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetLegIK,            SettingKind::Bool,        &OStimConfig::enableLegIK,             nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetNpcSearchRadius,  SettingKind::FloatMeters, nullptr, &OStimConfig::npcSearchRadius,         4.0f, 40.0f, 2.0f},
             {Str::SetFurnSearchRadius, SettingKind::FloatMeters, nullptr, &OStimConfig::furnitureSearchRadius,   2.0f, 20.0f, 1.0f},
             {Str::SetAutoUseFurniture, SettingKind::Bool,        &OStimConfig::autoUseFurniture,        nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetPenetrationAim,   SettingKind::Bool,        &OStimConfig::enablePenetrationAim,    nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetMaxPartnerScale,  SettingKind::FloatPct,    nullptr, &OStimConfig::maxPartnerScaleChange,   0.0f, 0.25f, 0.01f},
         };
         static const SettingItemDesc kUndressing[] = {
             {Str::SetAutoUndress,      SettingKind::Bool,        &OStimConfig::autoUndress,             nullptr, 0.0f, 0.0f, 0.0f},
@@ -955,6 +1001,7 @@ private:
             {Str::SetPartialUndress,   SettingKind::Bool,        &OStimConfig::partialUndressing,       nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetApplyAnatomy,     SettingKind::Bool,        &OStimConfig::applyAnatomy,            nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetRedressOnEnd,     SettingKind::Bool,        &OStimConfig::redressOnEnd,            nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetNoDirt,           SettingKind::Bool,        &OStimConfig::noDirt,                  nullptr, 0.0f, 0.0f, 0.0f},
         };
         static const SettingItemDesc kOrgasm[] = {
             {Str::SetMaleExcMult,      SettingKind::FloatMult,   nullptr, &OStimConfig::maleExcitementMult,      0.1f,  5.0f, 0.1f},
@@ -1039,6 +1086,12 @@ private:
             case 4:  return col::kAccentAmber;
             default: return col::kAccentGreen;
         }
+    }
+
+    static size_t utf8Codepoints(const char* s) {
+        size_t n = 0;
+        for (; s && *s; ++s) n += (static_cast<unsigned char>(*s) & 0xC0u) != 0x80u;
+        return n;
     }
 
     static std::string truncateUtf8(const std::string& s, size_t maxCodepoints) {
@@ -1128,19 +1181,55 @@ private:
         return false;
     }
 
+    // Plain substring test on name / id, used only for entries that have no search key.
+    static bool matchesAllWordsPlain(const SceneEntryView& sc, const char* query, int queryLen) {
+        int i = 0;
+        while (i < queryLen) {
+            while (i < queryLen && (query[i] == ' ' || query[i] == '\t')) ++i;
+            const int start = i;
+            while (i < queryLen && query[i] != ' ' && query[i] != '\t') ++i;
+            const int len = i - start;
+            if (len <= 0) continue;
+            if (!containsIgnoreCaseAscii(sc.name, query + start, len) &&
+                !containsIgnoreCaseAscii(sc.sceneId, query + start, len)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Rows of the SEARCH_MENU list. Every query word must match the scene's search key, in any order
+    // ("bed oare" finds "OARE Bed ..."): words shorter than 4 characters must start a word of the name,
+    // file id or pack ("ffm" no longer hits "XFffmistress"), gender codes match their exact f/m count ("ffm" =
+    // "MFF"), longer words may occur anywhere ("mist" -> "Mistress"), and bj/hj/fj/tj/cg/rcg/gb also match their
+    // long forms. If expandedIdx is the first scene of an ordered sequence, the whole sequence follows it in order
+    // whatever the filters, and its other scenes are not listed anywhere else. outMatched receives the number of
+    // scenes that pass the filters (each once, however the list is unfolded).
     static std::vector<const SceneEntryView*> filterScenes(const UiViewState& st,
                                                            SceneCategory cat,
                                                            int packIdx,
                                                            const char* query = nullptr,
-                                                           int queryLen = 0) {
+                                                           int queryLen = 0,
+                                                           SceneStage stage = SceneStage::ALL,
+                                                           int expandedIdx = -1,
+                                                           int* outMatched = nullptr) {
+        if (outMatched != nullptr) *outMatched = 0;
         std::vector<const SceneEntryView*> out;
         if (!st.allScenes || st.allScenes->empty()) return out;
+        const std::vector<SceneEntryView>& all = *st.allScenes;
+        const int n = static_cast<int>(all.size());
         const uint32_t bit = (cat == SceneCategory::ALL) ? 0u : (1u << static_cast<uint8_t>(cat));
         const int targetActors = (cat == SceneCategory::SOLO) ? 1 : (st.sceneActive ? st.actorCount : 0);
         const bool hasQuery = (query != nullptr && queryLen > 0);
+        scene_search::QueryWord words[scene_search::kMaxQueryWords];
+        const int nWords = hasQuery ? scene_search::parseQuery(query, queryLen, words, scene_search::kMaxQueryWords)
+                                    : 0;
+        const bool expand = (expandedIdx >= 0 && expandedIdx < n &&
+                             all[static_cast<size_t>(expandedIdx)].stage == SceneStage::FIRST);
 
-        out.reserve((packIdx > 0 || hasQuery) ? 256 : std::min<size_t>(st.allScenes->size(), 4096));
-        for (const SceneEntryView& sc : *st.allScenes) {
+        out.reserve((packIdx > 0 || hasQuery || stage != SceneStage::ALL) ? 256 : std::min<size_t>(all.size(), 4096));
+        for (int i = 0; i < n; ++i) {
+            const SceneEntryView& sc = all[static_cast<size_t>(i)];
             if (packIdx > 0 && sc.packIndex != packIdx) continue;
             if (cat == SceneCategory::SOLO) {
                 if (sc.actorCount != 1) continue;
@@ -1148,15 +1237,92 @@ private:
                 if (targetActors > 0 && sc.actorCount != targetActors) continue;
                 if (bit != 0u && (sc.categoryMask & bit) == 0u) continue;
             }
+            if (stage != SceneStage::ALL && sc.stage != stage) continue;
             if (hasQuery) {
-                if (!containsIgnoreCaseAscii(sc.name, query, queryLen) &&
-                    !containsIgnoreCaseAscii(sc.sceneId, query, queryLen)) {
-                    continue;
+                const bool ok = sc.searchKey.empty() ? matchesAllWordsPlain(sc, query, queryLen)
+                                                     : scene_search::matchesAll(sc.searchKey, words, nWords);
+                if (!ok) continue;
+            }
+            if (outMatched != nullptr) ++*outMatched;
+            if (expand && i != expandedIdx && sc.seqHeadIdx == expandedIdx) continue;  // listed under its first scene
+            out.push_back(&sc);
+            if (expand && i == expandedIdx) {
+                int guard = 0;
+                for (int j = sc.seqNextIdx; j >= 0 && j < n && guard < 255;
+                     j = all[static_cast<size_t>(j)].seqNextIdx, ++guard) {
+                    out.push_back(&all[static_cast<size_t>(j)]);
                 }
             }
-            out.push_back(&sc);
         }
         return out;
+    }
+
+    // Is this row one of the scenes listed under an expanded sequence head?
+    static bool isSequenceChildRow(const UiViewState& st, const SceneEntryView& sc, int expandedIdx) {
+        if (expandedIdx < 0 || !st.allScenes || expandedIdx >= static_cast<int>(st.allScenes->size())) return false;
+        return sc.seqHeadIdx == expandedIdx && &sc != &(*st.allScenes)[static_cast<size_t>(expandedIdx)];
+    }
+
+    std::vector<const SceneEntryView*> filterSearchRowsLocked() const {
+        return filterScenes(view_, searchCategory_, searchPackIdx_, searchQuery_, searchQueryLen_,
+                            searchStage_, searchExpandedIdx_);
+    }
+
+    void resetSearchListLocked() {
+        cursor_       = 0;
+        scroll_       = 0;
+        searchCursor_ = 0;
+        searchScroll_ = 0;
+    }
+
+    // R / Shift+R: All stages -> First -> Middle -> Endings of ordered sequences.
+    void cycleSearchStageLocked(int dir) {
+        constexpr int nStages = static_cast<int>(SceneStage::COUNT);
+        searchStage_       = static_cast<SceneStage>((static_cast<int>(searchStage_) + dir + nStages) % nStages);
+        searchExpandedIdx_ = -1;
+        resetSearchListLocked();
+    }
+
+    // X: on the first scene of a sequence, list the whole sequence in order under it; on it again (or on one of the
+    // listed scenes) fold it back. One sequence is expanded at a time.
+    void toggleSearchExpandLocked() {
+        const auto rows = filterSearchRowsLocked();
+        const int total = static_cast<int>(rows.size());
+        if (!view_.allScenes || cursor_ < 0 || cursor_ >= total) return;
+        const SceneEntryView* base = view_.allScenes->data();
+        const SceneEntryView& sc   = *rows[static_cast<size_t>(cursor_)];
+        const int idx = static_cast<int>(&sc - base);
+
+        int focusIdx = -1;  // allScenes index whose row gets the cursor afterwards
+        int showRows = 1;   // rows from it that should be visible
+        if (searchExpandedIdx_ >= 0 && (idx == searchExpandedIdx_ || isSequenceChildRow(view_, sc, searchExpandedIdx_))) {
+            focusIdx           = searchExpandedIdx_;
+            searchExpandedIdx_ = -1;
+        } else if (sc.stage == SceneStage::FIRST && sc.seqNextIdx >= 0) {
+            searchExpandedIdx_ = idx;
+            focusIdx           = idx;
+            showRows           = std::max(1, sc.seqLen);
+        } else {
+            return;
+        }
+
+        const auto after = filterSearchRowsLocked();
+        const int newTotal = static_cast<int>(after.size());
+        for (int r = 0; r < newTotal; ++r) {
+            if (after[static_cast<size_t>(r)] == base + focusIdx) {
+                cursor_ = r;
+                break;
+            }
+        }
+        clampScroll(cursor_, scroll_, newTotal);
+        // Bring the whole sequence into view while keeping its first scene visible.
+        const int lastRow = cursor_ + showRows - 1;
+        if (lastRow >= scroll_ + kMaxVisibleRows) {
+            scroll_ = std::min(cursor_, lastRow - kMaxVisibleRows + 1);
+            clampScroll(cursor_, scroll_, newTotal);
+        }
+        searchCursor_ = cursor_;
+        searchScroll_ = scroll_;
     }
 
     void setSearchTypingLocked(bool typing) {
@@ -1208,8 +1374,7 @@ private:
         if (p == UiPanel::SEARCH_MENU) {
             cursor_ = searchCursor_;
             scroll_ = searchScroll_;
-            const auto filtered = filterScenes(view_, searchCategory_, searchPackIdx_,
-                                               searchQuery_, searchQueryLen_);
+            const auto filtered = filterSearchRowsLocked();
             clampScroll(cursor_, scroll_, static_cast<int>(filtered.size()));
             searchCursor_ = cursor_;
             searchScroll_ = scroll_;
@@ -1241,7 +1406,7 @@ private:
 
     // ---- Input Handlers (called with stateMtx_ held) ----
     void handleStartMenuInputLocked(bool up, bool down, bool select) {
-        constexpr int kCount = 10;
+        constexpr int kCount = 11;
         stepCursor(cursor_, scroll_, kCount, up, down);
         if (!select) return;
 
@@ -1256,25 +1421,28 @@ private:
                 pushCommand({UiCommandType::START_1P_SOLO});
                 break;
             case 3:
-                setPanelLocked(UiPanel::SEARCH_MENU);
+                pushCommand({UiCommandType::START_PHOTO_SCENE});
                 break;
             case 4:
+                setPanelLocked(UiPanel::SEARCH_MENU);
+                break;
+            case 5:
                 pushCommand({UiCommandType::SCAN_FURNITURE});
                 setPanelLocked(UiPanel::FURNITURE_MENU);
                 break;
-            case 5:
+            case 6:
                 setPanelLocked(UiPanel::APPEARANCE_MENU);
                 break;
-            case 6:
+            case 7:
                 setPanelLocked(UiPanel::ACTORS_MENU);
                 break;
-            case 7:
+            case 8:
                 setPanelLocked(UiPanel::SETTINGS_MENU);
                 break;
-            case 8:
+            case 9:
                 setPanelLocked(UiPanel::KEYBINDS_MENU);
                 break;
-            case 9:
+            case 10:
                 pushCommand({UiCommandType::DUMP_SKELETON});
                 break;
             default:
@@ -1436,8 +1604,7 @@ private:
 
         // Allow scrolling filtered results even while typing
         if (vk == VK_UP || vk == VK_DOWN || vk == VK_PRIOR || vk == VK_NEXT) {
-            const auto filtered = filterScenes(view_, searchCategory_, searchPackIdx_,
-                                               searchQuery_, searchQueryLen_);
+            const auto filtered = filterSearchRowsLocked();
             const int total = static_cast<int>(filtered.size());
             if (total > 0) {
                 if (vk == VK_PRIOR) {
@@ -1493,11 +1660,9 @@ private:
         if (packPrev || packNext) {
             const int nPacks = view_.availablePacks ? static_cast<int>(view_.availablePacks->size()) : 1;
             if (nPacks > 1) {
-                searchPackIdx_ = (searchPackIdx_ + (packNext ? 1 : -1) + nPacks) % nPacks;
-                cursor_       = 0;
-                scroll_       = 0;
-                searchCursor_ = 0;
-                searchScroll_ = 0;
+                searchPackIdx_     = (searchPackIdx_ + (packNext ? 1 : -1) + nPacks) % nPacks;
+                searchExpandedIdx_ = -1;
+                resetSearchListLocked();
             }
             return;
         }
@@ -1506,16 +1671,13 @@ private:
             constexpr int nCat = static_cast<int>(SceneCategory::COUNT);
             int cur = static_cast<int>(searchCategory_);
             cur = (cur + (right ? 1 : -1) + nCat) % nCat;
-            searchCategory_ = static_cast<SceneCategory>(cur);
-            cursor_       = 0;
-            scroll_       = 0;
-            searchCursor_ = 0;
-            searchScroll_ = 0;
+            searchCategory_    = static_cast<SceneCategory>(cur);
+            searchExpandedIdx_ = -1;
+            resetSearchListLocked();
             return;
         }
 
-        const auto filtered = filterScenes(view_, searchCategory_, searchPackIdx_,
-                                           searchQuery_, searchQueryLen_);
+        const auto filtered = filterSearchRowsLocked();
         const int total = static_cast<int>(filtered.size());
 
         if (total > 0) {
@@ -2370,7 +2532,7 @@ private:
         constexpr float headerH = 0.056f;
         constexpr float rowH    = 0.036f;
         constexpr float footerH = 0.030f;
-        constexpr int   kRows   = 10;
+        constexpr int   kRows   = 11;
         constexpr float h       = headerH + kRows * rowH + footerH + 0.012f;
 
         drawFrameBox(x, y, w, h, col::kPanelBg, col::kBorder);
@@ -2425,6 +2587,7 @@ private:
             {tr(Str::Start2P),           npcHint,     st.hasNearestNpc ? col::kAccentGreen : col::kTextDim, "OStim/symbols/gender_mf"},
             {tr(Str::Start3P),           npc3pHint,   (st.nearbyAdultNpcCount >= 2) ? col::kAccentPurple : col::kTextDim, "OStim/symbols/gender_mff"},
             {tr(Str::Start1P),           "1P",        col::kAccentBlue,  "OStim/symbols/gender_f"},
+            {i18n::getLang() == i18n::Lang::RU ? "Фото-сцена (4 актора)" : "Photo Shoot Scene (4P)", "4P • F6", col::kAccentPink, "OStim/symbols/gender_mff"},
             {tr(Str::StartCatalog),      catalogHint, col::kAccentPurple, ""},
             {tr(Str::StartFurniture),    furnHint,    col::kAccentAmber, "OStim/positional/squatting_f"},
             {tr(Str::StartAppearance),   "▸",         col::kAccentPink,  ""},
@@ -2648,7 +2811,7 @@ private:
         constexpr float headerH = 0.056f;
         constexpr float rowH    = 0.036f;
         constexpr float footerH = 0.030f;
-        constexpr int   kRows   = 10;
+        constexpr int   kRows   = 11;
         constexpr float h       = headerH + kRows * rowH + footerH + 0.012f;
 
         using i18n::Str;
@@ -2729,7 +2892,8 @@ private:
 
     // 5. SEARCH_MENU (5,000+ Scene Categorized, Pack-Filtered & Text-Searchable Browser)
     void drawSearchMenu(const UiViewState& st, int cursor, int scroll, SceneCategory cat, int packIdx,
-                        const char* searchQuery, int searchQueryLen, bool searchTyping, ULONGLONG nowMs) {
+                        const char* searchQuery, int searchQueryLen, bool searchTyping, ULONGLONG nowMs,
+                        SceneStage stage = SceneStage::ALL, int expandedIdx = -1) {
         constexpr float x = 0.022f;
         constexpr float y = 0.045f;
         constexpr float w = 0.390f;
@@ -2737,18 +2901,21 @@ private:
         constexpr float searchBarH = 0.030f;
         constexpr float tabsH      = 0.030f;
         constexpr float packBarH   = 0.028f;
+        constexpr float stageBarH  = 0.028f;
         constexpr float rowH       = 0.034f;
         constexpr float footerH    = 0.030f;
 
         const int nPacks = st.availablePacks ? static_cast<int>(st.availablePacks->size()) : 0;
         const int safePackIdx = (nPacks > 0) ? std::clamp(packIdx, 0, nPacks - 1) : 0;
 
-        const auto filtered = filterScenes(st, cat, safePackIdx, searchQuery, searchQueryLen);
+        int found = 0;  // scenes matching the filters (rows of an unfolded sequence that do not match excluded)
+        const auto filtered = filterScenes(st, cat, safePackIdx, searchQuery, searchQueryLen, stage, expandedIdx,
+                                           &found);
         const int total   = static_cast<int>(filtered.size());
         clampScroll(cursor, scroll, total);
         const int visible = std::min(std::max(1, total), kMaxVisibleRows);
         const float listH = static_cast<float>(visible) * rowH + 0.010f;
-        const float h     = headerH + searchBarH + tabsH + packBarH + listH + footerH;
+        const float h     = headerH + searchBarH + tabsH + packBarH + stageBarH + listH + footerH;
 
         using i18n::Str;
         using i18n::tr;
@@ -2757,10 +2924,10 @@ private:
         char sub[160];
         if (st.sceneActive) {
             std::snprintf(sub, sizeof(sub), tr(Str::SearchSubActiveFmt),
-                          categoryLabel(cat), total, std::max(1, st.actorCount));
+                          categoryLabel(cat), found, std::max(1, st.actorCount));
         } else {
             std::snprintf(sub, sizeof(sub), tr(Str::SearchSubIdleFmt),
-                          categoryLabel(cat), total);
+                          categoryLabel(cat), found);
         }
         drawPanelHeader(x, y, w, headerH, tr(Str::SearchTitle), sub, col::kAccentPurple);
 
@@ -2793,13 +2960,13 @@ private:
         char searchRight[64];
         uint32_t searchRightCol = col::kTextSecondary;
         if (searchTyping) {
-            std::snprintf(searchRight, sizeof(searchRight), tr(Str::SearchMatchesTypingFmt), total);
-            searchRightCol = (total == 0 && searchQueryLen > 0) ? col::kAccentRed : col::kAccentPink;
+            std::snprintf(searchRight, sizeof(searchRight), tr(Str::SearchMatchesTypingFmt), found);
+            searchRightCol = (found == 0 && searchQueryLen > 0) ? col::kAccentRed : col::kAccentPink;
         } else if (searchQueryLen > 0) {
-            std::snprintf(searchRight, sizeof(searchRight), tr(Str::SearchMatchesClearFmt), total);
-            searchRightCol = (total == 0) ? col::kAccentRed : col::kAccentPurple;
+            std::snprintf(searchRight, sizeof(searchRight), tr(Str::SearchMatchesClearFmt), found);
+            searchRightCol = (found == 0) ? col::kAccentRed : col::kAccentPurple;
         } else {
-            std::snprintf(searchRight, sizeof(searchRight), tr(Str::SearchTotalFmt), total);
+            std::snprintf(searchRight, sizeof(searchRight), tr(Str::SearchTotalFmt), found);
             searchRightCol = col::kTextDim;
         }
         drawText(searchRight, x + w - 0.015f, sy + 0.0052f, 0.0110f, searchRightCol, 2);
@@ -2827,24 +2994,44 @@ private:
         drawRect(x + 0.008f, py, 0.0028f, packBarH - 0.004f,
                  (safePackIdx > 0) ? col::kAccentTeal : col::kAccentPurple);
 
-        char packLeft[96];
+        // "◄ Пак: OARE — 12 (289) ►": scenes found with the current query/filters, the pack's total in parentheses
+        char packLeft[128];
         if (nPacks > 0) {
             const PackOptionView& pk = (*st.availablePacks)[static_cast<size_t>(safePackIdx)];
             const char* pkLbl = pk.name.empty() ? tr(Str::CatAll) : pk.label.c_str();
             std::snprintf(packLeft, sizeof(packLeft), tr(Str::SearchPackFmt),
-                          pkLbl, pk.sceneCount);
+                          pkLbl, found, pk.sceneCount);
         } else {
             std::snprintf(packLeft, sizeof(packLeft), tr(Str::SearchPackFallbackFmt),
-                          tr(Str::CatAll), st.loadedSceneCount);
+                          tr(Str::CatAll), found, st.loadedSceneCount);
         }
         drawText(packLeft, x + 0.016f, py + 0.0045f, 0.0122f,
                  (safePackIdx > 0) ? col::kAccentTeal : col::kTextPrimary, 0);
         drawText(tr(Str::SearchPackHint), x + w - 0.014f, py + 0.0055f, 0.0108f,
                  col::kTextDim, 2);
 
-        const float listY = y + headerH + searchBarH + tabsH + packBarH + 0.004f;
+        // Stage filter tabs (R): first / middle / last scene of the packs' ordered "Next" sequences
+        const float gy = y + headerH + searchBarH + tabsH + packBarH + 0.001f;
+        constexpr int nStages = static_cast<int>(SceneStage::COUNT);
+        const float stW = (w - 0.016f) / static_cast<float>(nStages);
+        for (int t = 0; t < nStages; ++t) {
+            const SceneStage sg = static_cast<SceneStage>(t);
+            const bool active = (sg == stage);
+            const float tx = x + 0.008f + static_cast<float>(t) * stW;
+            drawRect(tx + 0.001f, gy, stW - 0.002f, stageBarH - 0.006f, active ? 0x14B8A655u : col::kTabInactiveBg);
+            if (active) {
+                drawRect(tx + 0.001f, gy + stageBarH - 0.0085f, stW - 0.002f, 0.0025f, col::kAccentTeal);
+            }
+            drawText(stageLabel(sg), tx + stW * 0.5f, gy + 0.0040f, 0.0108f,
+                     active ? col::kTextPrimary : col::kTextSecondary, 1);
+        }
+
+        const float listY = y + headerH + searchBarH + tabsH + packBarH + stageBarH + 0.004f;
         if (total == 0) {
-            if (searchQueryLen > 0) {
+            if (stage != SceneStage::ALL &&
+                !filterScenes(st, cat, safePackIdx, searchQuery, searchQueryLen).empty()) {
+                drawText(tr(Str::SearchEmptyStage), x + w * 0.5f, listY + 0.009f, 0.0130f, col::kTextDim, 1);
+            } else if (searchQueryLen > 0) {
                 char emptyMsg[160];
                 std::snprintf(emptyMsg, sizeof(emptyMsg), tr(Str::SearchEmptyQueryFmt), searchQuery);
                 drawText(emptyMsg, x + w * 0.5f, listY + 0.009f, 0.0130f, col::kTextDim, 1);
@@ -2860,7 +3047,13 @@ private:
                 const SceneEntryView& sc = *filtered[static_cast<size_t>(idx)];
                 const float ry = listY + static_cast<float>(vi) * rowH;
                 const bool sel = (idx == cursor);
+                // Scenes of an expanded sequence are listed indented under its first scene
+                const bool  seqChild = isSequenceChildRow(st, sc, expandedIdx);
+                const float ix       = x + (seqChild ? 0.031f : 0.013f);
 
+                if (seqChild) {
+                    drawRect(x + 0.019f, ry, 0.0016f, rowH, col::kAccentTeal);
+                }
                 if (sel) {
                     drawRect(x + 0.006f, ry + 0.0015f, w - 0.016f, rowH - 0.003f, 0xA855F738u);
                     drawRect(x + 0.006f, ry + 0.0015f, 0.0032f, rowH - 0.003f, col::kAccentPurple);
@@ -2869,9 +3062,9 @@ private:
                 const int tex = iconCache_.get(sc.iconPath);
                 constexpr float iconH = 0.023f;
                 const float iconW = iconWidthForHeight(iconH);
-                const float tx = x + 0.013f + std::max(iconW, 0.016f) + 0.007f;
+                const float tx = ix + std::max(iconW, 0.016f) + 0.007f;
                 if (tex >= 0) {
-                    drawImage(tex, x + 0.013f, ry + (rowH - iconH) * 0.5f, iconW, iconH, sel ? 1.0f : 0.80f);
+                    drawImage(tex, ix, ry + (rowH - iconH) * 0.5f, iconW, iconH, sel ? 1.0f : 0.80f);
                 } else {
                     // Crisp category/actor fallback glyph when icon texture isn't loaded
                     uint32_t gCol = col::kAccentBlue;
@@ -2895,17 +3088,13 @@ private:
                         gCol = col::kAccentPurple;
                         glyph = "+";
                     }
-                    drawRect(x + 0.013f, ry + 0.0060f, 0.016f, 0.021f, (gCol & 0xFFFFFF00u) | 0x30u);
-                    drawText(glyph, x + 0.021f, ry + 0.0080f, 0.0122f, gCol, 1);
+                    drawRect(ix, ry + 0.0060f, 0.016f, 0.021f, (gCol & 0xFFFFFF00u) | 0x30u);
+                    drawText(glyph, ix + 0.008f, ry + 0.0080f, 0.0122f, gCol, 1);
                 }
 
-                const size_t maxNameChars = showPackTag ? 28u : 36u;
-                const std::string nm = truncateUtf8(sc.name.empty() ? sc.sceneId : sc.name, maxNameChars);
-                drawText(nm.c_str(), tx, ry + 0.008f, 0.0132f,
-                         sel ? col::kTextPrimary : col::kTextSecondary, 0);
-
-                // Right badges: [Pack] (when Pack: All) + [XP] + optional furniture
-                char tag[96];
+                // Right badges: [Pack] (when Pack: All) + [XP] + optional furniture + position in an ordered
+                // sequence ("3/5": 1 = first scene, 5/5 = ending)
+                char tag[112];
                 const char* pkStr = sc.modpack.empty() ? "OStim" : sc.modpack.c_str();
                 const char* furnStr = i18n::translateFurnitureType(sc.furnitureType.c_str());
                 const bool hasFurn = (furnStr && furnStr[0] != '\0');
@@ -2923,6 +3112,32 @@ private:
                         std::snprintf(tag, sizeof(tag), "[%dP]", sc.actorCount);
                     }
                 }
+                const bool inSeq = (sc.seqPos > 0 && sc.seqLen > 0);
+                if (inSeq) {
+                    const size_t tl = std::strlen(tag);
+                    std::snprintf(tag + tl, sizeof(tag) - tl, "  %d/%d", sc.seqPos, sc.seqLen);
+                }
+
+                // Name; "[+]" / "[-]" marks the first scene of a sequence (X unfolds / folds it).
+                // Cut only where it would run into the tag on the right (widths estimated: no text metrics API).
+                const float nameCharW = iconWidthForHeight(0.0132f) * 0.54f;
+                const float tagCharW  = iconWidthForHeight(0.0114f) * 0.54f;
+                const float tagLeft   = (x + w - 0.015f) - static_cast<float>(utf8Codepoints(tag)) * tagCharW;
+                const float room      = tagLeft - 0.012f - tx;
+                const size_t maxNameChars =
+                    static_cast<size_t>(std::clamp(room / std::max(nameCharW, 1e-4f), 10.0f, 200.0f));
+                const std::string& baseName = sc.name.empty() ? sc.sceneId : sc.name;
+                std::string nm;
+                if (sc.stage == SceneStage::FIRST && !seqChild) {
+                    const bool open = (st.allScenes && expandedIdx >= 0 &&
+                                       expandedIdx < static_cast<int>(st.allScenes->size()) &&
+                                       &sc == &(*st.allScenes)[static_cast<size_t>(expandedIdx)]);
+                    nm = std::string(open ? "[-] " : "[+] ") + truncateUtf8(baseName, maxNameChars - 4u);
+                } else {
+                    nm = truncateUtf8(baseName, maxNameChars);
+                }
+                drawText(nm.c_str(), tx, ry + 0.008f, 0.0132f,
+                         sel ? col::kTextPrimary : col::kTextSecondary, 0);
                 uint32_t tagCol = col::kTextDim;
                 if (hasFurn) {
                     tagCol = col::kAccentAmber;
@@ -3744,6 +3959,8 @@ private:
     int                   alignStepIdx_   = 1;  // Default 0.01m / 5°
     SceneCategory         searchCategory_ = SceneCategory::ALL;
     int                   searchPackIdx_  = 0;  // 0 = "Все"
+    SceneStage            searchStage_    = SceneStage::ALL;  // R: stage filter
+    int                   searchExpandedIdx_ = -1;  // X: allScenes index of the expanded sequence head (-1 = none)
     char                  searchQuery_[kSearchQueryCap] = {};
     int                   searchQueryLen_ = 0;
     bool                  searchTyping_   = false;

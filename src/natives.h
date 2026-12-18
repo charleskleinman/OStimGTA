@@ -106,6 +106,14 @@ constexpr uint64_t _CLEAR_PLAYER_FACIAL_MOOD             = 0xCFD4D778F92C407Cull
 constexpr uint64_t CLEAR_FACIAL_IDLE_ANIM_OVERRIDE       = 0xE114E7D08D9DA933ull;
 constexpr uint64_t PLAY_FACIAL_ANIM                      = 0x5363FF121E19A357ull;
 
+// ---- Ped dirt / blood ("noDirt" option) ----
+// Source: _ref/vi-natives (PED/ClearPedEnvDirt.md, ClearPedBloodDamage.md, _GetPedDirtLevel.md)
+// and the ViceHook SDK natives.h; the two CLEAR_ ids are hash-proven (GTA V hash with its
+// 32-bit halves swapped and inverted). Every call is guarded by nativeExists.
+constexpr uint64_t CLEAR_PED_ENV_DIRT                    = 0x597BAD5A9A7A26AAull;  // GTA V 0x6585D955A68452A5
+constexpr uint64_t CLEAR_PED_BLOOD_DAMAGE                = 0x5A5BA7E8701DD98Aull;  // GTA V 0x8FE22675A5A45817
+constexpr uint64_t _GET_PED_DIRT_LEVEL                   = 0xE9FD50E9639E69CCull;  // float 0 (clean) .. 2, read-only
+
 // ---- Localization ----
 constexpr uint64_t GET_CURRENT_LANGUAGE                  = 0x397CA033246E825Aull;
 
@@ -570,6 +578,28 @@ inline void playFacialAnim(Ped ped, uint32_t clipHash, uint32_t dictHash = 0) {
     if (ped.valid() && nativeExists(nid::PLAY_FACIAL_ANIM)) {
         vh::invoke<void>(nid::PLAY_FACIAL_ANIM, ped, static_cast<int>(clipHash), static_cast<int>(dictHash));
     }
+}
+
+// ---- Ped dirt / blood ("noDirt" option; script fiber only) ----
+// Deliberately NOT used: CLEAR_PED_DECORATIONS / CLEAR_PED_DAMAGE_DECAL_BY_ZONE / overlay & wear
+// decal clears (may take tattoos, makeup or other overlays), CLEAR_PED_WETNESS / _CLEAR_PED_SWEAT
+// (wet / sweaty look is wanted), _RESET_PERSCHAR_DIRT (rewrites Lucia/Jason's saved dirt state and
+// collection items, which could interfere with the undress/anatomy MetaPed items).
+inline bool clearPedEnvDirt(Ped ped) {
+    if (!ped.valid() || !nativeExists(nid::CLEAR_PED_ENV_DIRT)) return false;
+    vh::invoke<void>(nid::CLEAR_PED_ENV_DIRT, ped);
+    return true;
+}
+inline bool clearPedBloodDamage(Ped ped) {
+    if (!ped.valid() || !nativeExists(nid::CLEAR_PED_BLOOD_DAMAGE)) return false;
+    vh::invoke<void>(nid::CLEAR_PED_BLOOD_DAMAGE, ped);
+    return true;
+}
+// Returns -1.0f when the native is missing or the value is not finite.
+inline float getPedDirtLevel(Ped ped) {
+    if (!ped.valid() || !nativeExists(nid::_GET_PED_DIRT_LEVEL)) return -1.0f;
+    const float v = vh::invoke<float>(nid::_GET_PED_DIRT_LEVEL, ped);
+    return std::isfinite(v) ? v : -1.0f;
 }
 
 // ---- Localization (strictly call on scriptMain fiber only!) ----

@@ -218,11 +218,21 @@ public:
         haveGpRot_ = true;
 
         // Cursor fallback when gameplay cam rotation is locked/frozen or hits its built-in pitch cap
+        // Raw mouse motion (Raw Input hook): works past the gameplay camera's pitch limit and with a centred cursor.
+        int rawDx = 0, rawDy = 0;
+        hooks::kb_filter::consumeRawMouse(rawDx, rawDy);
+        const ULONGLONG rawAt  = hooks::kb_filter::g_lastRawMoveMs.load(std::memory_order_relaxed);
+        const bool      rawLive = rawAt != 0 && GetTickCount64() - rawAt < 2000ULL;
+
         POINT pt{};
         if (GetCursorPos(&pt)) {
             const bool needYawFallback   = !gpYawMoved && gpStaticFrames_ >= 6;
             const bool needPitchFallback = !gpPitchMoved && gpPitchStaticFrames_ >= 2;
-            if (haveCursor_ && (needYawFallback || needPitchFallback) && allowLookInput) {
+            if (rawLive && allowLookInput) {
+                constexpr float kRawRadPerCount = 0.0032f;
+                if (needYawFallback && std::abs(rawDx) < 2000) dYawRad -= static_cast<float>(rawDx) * kRawRadPerCount;
+                if (needPitchFallback && std::abs(rawDy) < 2000) dPitchRad -= static_cast<float>(rawDy) * kRawRadPerCount;
+            } else if (haveCursor_ && (needYawFallback || needPitchFallback) && allowLookInput) {
                 const int dx = pt.x - lastCursor_.x;
                 const int dy = pt.y - lastCursor_.y;
                 if ((dx != 0 || dy != 0) && std::abs(dx) < 350 && std::abs(dy) < 350) {
@@ -351,6 +361,19 @@ public:
             orbitElevTgt_     = orbitElevation_;
             orbitAzimuth_     = std::atan2(-dx, dy);
             orbitAzimuthTgt_  = orbitAzimuth_;
+        }
+    }
+
+    void setLookAt(Vector3 pos, Vector3 target, float fovDeg) {
+        orbit_    = false;
+        camPos_   = pos;
+        const Vector3 d = normalize3(Vector3{target.x - pos.x, target.y - pos.y, target.z - pos.z});
+        pitchRad_ = std::asin(std::clamp(d.z, -0.999f, 0.999f));
+        yawRad_   = std::atan2(-d.x, d.y);
+        fov_      = std::clamp(fovDeg, kMinFov, kMaxFov);
+        if (active_) {
+            applyCamTransform();
+            nat::setFocusPosAndVel(camPos_, Vector3{0.0f, 0.0f, 0.0f});
         }
     }
 
@@ -619,11 +642,21 @@ public:
         lastGpRot_ = gpRot;
         haveGpRot_ = true;
 
+        // Raw mouse motion (Raw Input hook): works past the gameplay camera's pitch limit and with a centred cursor.
+        int rawDx = 0, rawDy = 0;
+        hooks::kb_filter::consumeRawMouse(rawDx, rawDy);
+        const ULONGLONG rawAt  = hooks::kb_filter::g_lastRawMoveMs.load(std::memory_order_relaxed);
+        const bool      rawLive = rawAt != 0 && GetTickCount64() - rawAt < 2000ULL;
+
         POINT pt{};
         if (GetCursorPos(&pt)) {
             const bool needYawFallback   = !gpYawMoved && gpStaticFrames_ >= 6;
             const bool needPitchFallback = !gpPitchMoved && gpPitchStaticFrames_ >= 2;
-            if (haveCursor_ && (needYawFallback || needPitchFallback) && allowLookInput) {
+            if (rawLive && allowLookInput) {
+                constexpr float kRawRadPerCount = 0.0032f;
+                if (needYawFallback && std::abs(rawDx) < 2000) dYawRad -= static_cast<float>(rawDx) * kRawRadPerCount;
+                if (needPitchFallback && std::abs(rawDy) < 2000) dPitchRad -= static_cast<float>(rawDy) * kRawRadPerCount;
+            } else if (haveCursor_ && (needYawFallback || needPitchFallback) && allowLookInput) {
                 const int dx = pt.x - lastCursor_.x;
                 const int dy = pt.y - lastCursor_.y;
                 if ((dx != 0 || dy != 0) && std::abs(dx) < 350 && std::abs(dy) < 350) {

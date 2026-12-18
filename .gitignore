@@ -11,3 +11,13 @@ __pycache__/
 *.spec
 *.ini
 *.log
+
+# Local-only add-ons and private release pipeline: never commit
+local/
+_backup_*/
+_diag_build/
+_pose_rec/
+tools/*.bak_*
+install_mod.ps1
+set_redress.ps1
+RESEARCH_NOTES.md

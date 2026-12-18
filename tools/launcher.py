@@ -5,8 +5,8 @@ OStimGTA Standalone GUI Installer & Pack Manager (tkinter, dark OStim theme).
 Features:
   - Bilingual RU / EN UI (auto-detected from Windows locale + instant toggle).
   - Auto-detects VODKA / Larp / VIctory mods folder, ViceHook.dll, and OStimGTA.asi.
-  - 1-Click GitHub download + local .zip/.7z import for all 10 OStim animation packs
-    (+ automatic assorted_patches overlay for OARE and OSex).
+  - Built-in OStimNG base (GPL-3.0) + universal importer for any GitHub repo or local .zip/.7z OStim pack.
+  - Preserves existing installed packs on OStimGTA.asi updates and auto-bakes contact_tracks.bin.
   - Persistent download & extract cache in %LOCALAPPDATA%\\OStimGTA_Installer\\cache\\
     plus incremental .oanim manifest cache reuse in convert_ostim.py.
   - Thread-safe live progress bar (MB/s download speed, extraction, clip conversion),
@@ -35,7 +35,8 @@ import time
 import urllib.request
 import webbrowser
 import zipfile
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import tkinter as tk
@@ -55,14 +56,17 @@ try:
     import convert_ostim  # noqa: E402
 except ImportError:
     from tools import convert_ostim  # type: ignore  # noqa: E402
-
+try:
+    import bake_contacts  # noqa: E402
+except ImportError:
+    from tools import bake_contacts  # type: ignore  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# Constants, Palette & Verified Pack Catalog (all URLs live-verified HTTP 200)
+# Constants, Palette & Base Pack Catalog
 # ---------------------------------------------------------------------------
 
 APP_TITLE = "OStimGTA Installer"
-APP_VERSION = "1.5.1"
+APP_VERSION = "2.0.0"
 VICEHOOK_RELEASES_URL = "https://github.com/0x000NULL/vicehook/releases"
 OSTIMGTA_RELEASES_API = "https://api.github.com/repos/charleskleinman/OStimGTA/releases/latest"
 ASI_NAME = "OStimGTA.asi"
@@ -108,12 +112,12 @@ class PackInfo:
     required: bool = False
     needs_assorted_patches: bool = False
     manual_only: bool = False
+    tier: int = 2                          # licence tier: 1 open, 2 no licence, 3 Skyrim-only, 4 porting forbidden
+    repo: str = ""                         # owner/name on GitHub: copied by the row button, matched by the importer
+    generic: bool = False                  # added through the universal importer (layout auto-detected)
+    note: str = ""                         # imported packs: the repository description from GitHub
+    anims: int = 0                         # animation clips (.hkx) the pack brings
 
-
-ASSORTED_PATCHES_ITEM = DownloadItem(
-    key="assorted_patches",
-    url="https://github.com/tetherball88/assorted-packs-patches/archive/refs/heads/master.zip",
-)
 
 PACK_CATALOG: List[PackInfo] = [
     PackInfo(
@@ -131,165 +135,213 @@ PACK_CATALOG: List[PackInfo] = [
             ),
         ),
         required=True,
+        tier=1,
+        repo="VersuchDrei/OStimNG",
+        anims=972,
     ),
-    PackInfo(
+]
+
+
+@dataclass(frozen=True)
+class ReferencePack:
+    """Read-only directory entry shown for user reference (copy link only, never auto-downloaded)."""
+    pack_id: str
+    display_en: str
+    display_ru: str
+    scenes: int
+    anims: int
+    tier: int                              # 1 open licence, 2 no licence, 3 Skyrim-only, 4 porting forbidden
+    repos: Tuple[str, ...]                 # GitHub owner/name links copied by the row button
+    note_ru: str = ""
+    note_en: str = ""
+
+    @property
+    def repo(self) -> str:
+        return self.repos[0] if self.repos else ""
+
+
+# Short per-pack note for PACK_CATALOG entries (OStim base).
+PACK_NOTES: Dict[str, Tuple[str, str]] = {
+    "OStim": ("GPL-3.0", "GPL-3.0"),
+}
+
+# Informational reference directory grouped by licence tier (copy-link only).
+REFERENCE_PACKS: List[ReferencePack] = [
+    ReferencePack(
         pack_id="OARE",
         display_en="OARE (Open Animations Romance & Erotica)",
         display_ru="OARE (Романтика и эротика)",
         scenes=289,
-        approx_mb=122,
-        cache_folder="oare",
-        page_url="https://github.com/acepleiades/OARE-for-OStim-SA",
-        downloads=(
-            DownloadItem(
-                key="oare_main",
-                url="https://github.com/acepleiades/OARE-for-OStim-SA/archive/refs/heads/main.zip",
-            ),
-        ),
-        needs_assorted_patches=True,
+        anims=1672,
+        tier=1,
+        repos=("acepleiades/OARE-for-OStim-SA",),
+        note_ru="Своя лицензия: перенос в другие игры прямо разрешён",
+        note_en="Own licence: retargeting to other games explicitly allowed",
     ),
-    PackInfo(
+    ReferencePack(
         pack_id="Lovemaking",
         display_en="Lovemaking Compendium",
         display_ru="Lovemaking Compendium",
         scenes=353,
-        approx_mb=48,
-        cache_folder="lovemaking",
-        page_url="https://github.com/MoonTheAtticLover/Lovemaking-Compendium-for-OStim-Standalone",
-        downloads=(
-            DownloadItem(
-                key="lovemaking_main",
-                url="https://github.com/MoonTheAtticLover/Lovemaking-Compendium-for-OStim-Standalone/archive/refs/heads/main.zip",
-            ),
-        ),
+        anims=714,
+        tier=2,
+        repos=("MoonTheAtticLover/Lovemaking-Compendium-for-OStim-Standalone",),
     ),
-    PackInfo(
-        pack_id="Billyy",
-        display_en="Billyy's Animations (Adapted)",
-        display_ru="Billyy's Animations (Adapted)",
-        scenes=2027,
-        approx_mb=185,
-        cache_folder="billyys",
-        page_url="https://github.com/tetherball88/billyys-port-to-ostim-sa/releases",
-        downloads=(
-            DownloadItem(
-                key="billyys_release",
-                url="https://github.com/tetherball88/billyys-port-to-ostim-sa/releases/download/v4.3.0/Billyys_Animations_OStim_v4.3.0.zip",
-                github_release_repo="tetherball88/billyys-port-to-ostim-sa",
-                asset_substring=".zip",
-            ),
-        ),
-    ),
-    PackInfo(
-        pack_id="Anub",
-        display_en="Anub's Animations (Adapted)",
-        display_ru="Anub's Animations (Adapted)",
-        scenes=1114,
-        approx_mb=167,
-        cache_folder="anubs",
-        page_url="https://github.com/tetherball88/anubs-port-to-ostim-sa/releases",
-        downloads=(
-            DownloadItem(
-                key="anubs_release",
-                url="https://github.com/tetherball88/anubs-port-to-ostim-sa/releases/download/v3.2.0/Anubs_Animations_OStim_v3.2.0.zip",
-                github_release_repo="tetherball88/anubs-port-to-ostim-sa",
-                asset_substring=".zip",
-            ),
-        ),
-    ),
-    PackInfo(
-        pack_id="Leito",
-        display_en="Leito's Animations (Adapted)",
-        display_ru="Leito's Animations (Adapted)",
-        scenes=405,
-        approx_mb=24,
-        cache_folder="leitos",
-        page_url="https://github.com/tetherball88/leitos-port-to-ostim-sa/releases",
-        downloads=(
-            DownloadItem(
-                key="leitos_release",
-                url="https://github.com/tetherball88/leitos-port-to-ostim-sa/releases/download/v3.2.1/Leitos_Animations_OStim_v3.2.1.zip",
-                github_release_repo="tetherball88/leitos-port-to-ostim-sa",
-                asset_substring=".zip",
-            ),
-        ),
-    ),
-    PackInfo(
-        pack_id="Nibbles",
-        display_en="Nibbles' Animations (Adapted)",
-        display_ru="Nibbles' Animations (Adapted)",
-        scenes=348,
-        approx_mb=49,
-        cache_folder="nibbles",
-        page_url="https://github.com/tetherball88/nibbles-port-to-ostim-sa/releases",
-        downloads=(
-            DownloadItem(
-                key="nibbles_release",
-                url="https://github.com/tetherball88/nibbles-port-to-ostim-sa/releases/download/v3.2.0/Nibbles_Animations_OStim_v3.2.0.zip",
-                github_release_repo="tetherball88/nibbles-port-to-ostim-sa",
-                asset_substring=".zip",
-            ),
-        ),
-    ),
-    PackInfo(
+    ReferencePack(
         pack_id="NCK30",
         display_en="NCK30's Animations (Adapted)",
         display_ru="NCK30's Animations (Adapted)",
         scenes=172,
-        approx_mb=54,
-        cache_folder="nck30",
-        page_url="https://github.com/tetherball88/NCK30-s-Animations-for-Ostim-Standalone/releases",
-        downloads=(
-            DownloadItem(
-                key="nck30_fomod",
-                url="https://github.com/tetherball88/NCK30-s-Animations-for-Ostim-Standalone/releases/download/new/NCK30-fomod.zip",
-                github_release_repo="tetherball88/NCK30-s-Animations-for-Ostim-Standalone",
-                asset_substring="fomod",
-            ),
-        ),
+        anims=322,
+        tier=2,
+        repos=("tetherball88/NCK30-s-Animations-for-Ostim-Standalone",),
     ),
-    PackInfo(
+    ReferencePack(
         pack_id="OSex",
         display_en="OSex Port (Vanilla + Attire + DualWield)",
         display_ru="OSex Port (Vanilla + Attire + DualWield)",
         scenes=382,
-        approx_mb=51,
-        cache_folder="osex_port",
-        page_url="https://github.com/tetherball88/OStim-OSA-animations-port",
-        downloads=(
-            DownloadItem(
-                key="osex_port_osa",
-                url="https://github.com/tetherball88/OStim-OSA-animations-port/archive/refs/heads/master.zip",
-            ),
-            DownloadItem(
-                key="osex_port_se",
-                url="https://github.com/legendofceo/skyrim_osex_se/archive/refs/heads/master.zip",
-            ),
-            DownloadItem(
-                key="osex_port_dualwield",
-                url="https://github.com/legendofceo/skyrim_osex_se_plugin_dualwield/archive/refs/heads/master.zip",
-            ),
+        anims=1230,
+        tier=2,
+        repos=(
+            "tetherball88/OStim-OSA-animations-port",
+            "legendofceo/skyrim_osex_se",
+            "legendofceo/skyrim_osex_se_plugin_dualwield",
         ),
-        needs_assorted_patches=True,
+        note_ru="Анимации CEO, порт tetherball88",
+        note_en="CEO's animations, tetherball88 port",
     ),
-    PackInfo(
+    ReferencePack(
         pack_id="Community",
         display_en="OStim Community Resource",
         display_ru="OStim Community Resource",
         scenes=40,
-        approx_mb=323,
-        cache_folder="community_resource",
-        page_url="https://github.com/acepleiades/OStim-Community-Resource",
-        downloads=(
-            DownloadItem(
-                key="community_resource_main",
-                url="https://github.com/acepleiades/OStim-Community-Resource/archive/refs/heads/main.zip",
-            ),
-        ),
+        anims=91,
+        tier=2,
+        repos=("acepleiades/OStim-Community-Resource",),
+        note_ru="Автор за открытую лицензию, но меши/текстуры чужие",
+        note_en="Author wants it open, but meshes/textures belong to others",
+    ),
+    ReferencePack(
+        pack_id="Billyy",
+        display_en="Billyy's Animations (Adapted)",
+        display_ru="Billyy's Animations (Adapted)",
+        scenes=2027,
+        anims=4261,
+        tier=3,
+        repos=("tetherball88/billyys-port-to-ostim-sa",),
+    ),
+    ReferencePack(
+        pack_id="Leito",
+        display_en="Leito's Animations (Adapted)",
+        display_ru="Leito's Animations (Adapted)",
+        scenes=405,
+        anims=563,
+        tier=3,
+        repos=("tetherball88/leitos-port-to-ostim-sa",),
+    ),
+    ReferencePack(
+        pack_id="Nibbles",
+        display_en="Nibbles' Animations (Adapted)",
+        display_ru="Nibbles' Animations (Adapted)",
+        scenes=348,
+        anims=604,
+        tier=3,
+        repos=("tetherball88/nibbles-port-to-ostim-sa",),
+    ),
+    ReferencePack(
+        pack_id="Anub",
+        display_en="Anub's Animations",
+        display_ru="Anub's Animations",
+        scenes=1114,
+        anims=1970,
+        tier=4,
+        repos=("tetherball88/anubs-port-to-ostim-sa",),
     ),
 ]
 
+
+def parse_github_repo(text: str) -> Optional[str]:
+    """'https://github.com/o/r/...', 'github.com/o/r.git' or 'o/r' -> 'o/r'."""
+    t = text.strip().strip("<>\"' ")
+    m = re.match(r"^(?:https?://)?(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)", t, re.I)
+    if not m:
+        m = re.match(r"^([\w.-]+)/([\w.-]+)$", t)
+    if not m:
+        return None
+    owner, name = m.group(1), m.group(2)
+    if name.lower().endswith(".git"):
+        name = name[:-4]
+    return f"{owner}/{name}" if owner and name else None
+
+
+def imported_packs_file() -> str:
+    local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(local_app, "OStimGTA_Installer", "imported_packs.json")
+
+
+def generic_pack_info(rec: Dict[str, object]) -> PackInfo:
+    repo = str(rec.get("repo") or "")
+    title = str(rec.get("title") or (repo.split("/")[-1] if repo else rec["pack_id"]))
+    return PackInfo(
+        pack_id=str(rec["pack_id"]),
+        display_en=title,
+        display_ru=title,
+        scenes=int(rec.get("scenes", 0)),
+        approx_mb=int(rec.get("mb", 0)),
+        cache_folder=str(rec["folder"]),
+        page_url=f"https://github.com/{repo}" if repo else "",
+        downloads=(DownloadItem(key=str(rec["key"]), url=str(rec.get("url") or "")),),
+        tier=int(rec.get("tier", 0)),
+        repo=repo,
+        generic=True,
+        note=str(rec.get("description") or ""),
+        anims=int(rec.get("hkx", 0) or 0),
+    )
+
+
+def load_imported_packs() -> List[Dict[str, object]]:
+    try:
+        with open(imported_packs_file(), encoding="utf-8") as f:
+            data = json.load(f)
+        return [r for r in data if isinstance(r, dict) and r.get("pack_id") and (r.get("repo") or r.get("archive"))]
+    except (OSError, ValueError):
+        return []
+
+
+def save_imported_packs(records: List[Dict[str, object]]) -> None:
+    path = imported_packs_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(records, f, ensure_ascii=False, indent=1)
+
+
+def register_generic(rec: Dict[str, object]) -> PackInfo:
+    pk = generic_pack_info(rec)
+    if pk.pack_id not in {p.pack_id for p in PACK_CATALOG}:
+        PACK_CATALOG.append(pk)
+    convert_ostim.register_generic_pack(pk.pack_id, pk.cache_folder)
+    return pk
+
 PACK_BY_ID: Dict[str, PackInfo] = {p.pack_id: p for p in PACK_CATALOG}
+for _rec in load_imported_packs():
+    try:
+        _pk = register_generic(_rec)
+        PACK_BY_ID[_pk.pack_id] = _pk
+    except (KeyError, ValueError, TypeError):
+        pass
+
+
+def stale_packs_present(mods_dir: str) -> Set[str]:
+    """Pack folders in <mods>/OStimGTA/data/scenes/ that this installer build does not know (older install)."""
+    if not mods_dir:
+        return set()
+    scenes_root = os.path.join(mods_dir, "OStimGTA", "data", "scenes")
+    try:
+        return {e for e in os.listdir(scenes_root)
+                if os.path.isdir(os.path.join(scenes_root, e)) and e not in PACK_BY_ID}
+    except OSError:
+        return set()
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +372,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "preset_all": "Выбрать все GitHub-паки",
         "col_pack": "Пак",
         "col_scenes": "Сцены",
+        "col_anims": "Анимации",
         "col_size": "Размер",
         "col_source": "Источник",
         "col_status": "Статус",
@@ -332,7 +385,34 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "btn_page": "↗",
         "tip_pick_zip": "Указать локальный архив .zip / .7z",
         "tip_page": "Открыть страницу мода",
-        "summary_fmt": "Выбрано паков: {n}  •  ~{scenes:,} сцен  •  ~{mb} МБ скачивания",
+        "tier1": "Открытые лицензии — спасибо авторам за открытость! ♥",
+        "tier1_sub": "Авторы разрешили свободно переносить свою работу. Кнопка git копирует ссылку для установки.",
+        "tier2": "Без лицензии — все права у авторов",
+        "tier2_sub": "Разрешения на перенос нет, но и прямого запрета нет.",
+        "tier3": "Авторы против использования вне Skyrim",
+        "tier3_sub": "Лицензия добавлена 5 декабря 2026 года: авторы разрешают только Skyrim.",
+        "tier4": "Авторы явно запретили портирование",
+        "tier4_sub": "Автор попросил не переносить его анимации в другие игры.",
+        "tier_imported": "Добавлены вами по ссылке",
+        "tier_imported_sub": "Импортированы универсальным импортёром.",
+        "btn_git_install": "⎇ git · для установки",
+        "btn_git_read": "⎇ git · для ознакомления",
+        "tip_git_read": "Скопировать ссылку на GitHub",
+        "tip_move_up": "Выше: при совпадении сцен или анимаций приоритет у пака выше",
+        "tip_move_down": "Ниже",
+        "link_copied": "Ссылка скопирована: {url}",
+        "imp_label": "Импорт по ссылке на GitHub:",
+        "imp_do": "Импортировать",
+        "imp_archive": "Из архива .zip/.7z…",
+        "imp_bad_url": "Это не похоже на ссылку на репозиторий GitHub.",
+        "imp_not_found": "Репозиторий {repo} не найден или GitHub недоступен.",
+        "imp_not_ostim": "{repo}: в нём нет ни анимаций (.hkx), ни сцен OStim.",
+        "imp_base_already": "OStimNG База уже встроена и устанавливается автоматически.",
+        "confirm_legacy_title": "Обнаружены паки от прошлой версии",
+        "confirm_legacy_body": "В папке OStimGTA найдены уже установленные паки от прошлой версии:\n{packs}\n\nПолная конвертация пересоберёт папку только из базы OStimNG и паков из раздела «Добавлены вами» (старые паки будут заменены — их можно заново импортировать по ссылке или из архива).\n\nЕсли вы хотите просто обновить OStimGTA.asi и сохранить старые паки — нажмите «Нет» и снимите галочку «Переконвертировать с нуля».\n\nПродолжить пересборку?",
+        "status_queued": "К установке",
+        "status_not_imported": "Не импортирован",
+        "summary_fmt": "Паков в установке: {n}  •  ~{scenes:,} сцен",
         "sec_install": "3. Установка и прогресс",
         "btn_install": "Установить / Обновить",
         "btn_cancel": "Отмена",
@@ -383,6 +463,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "preset_all": "Select All GitHub Packs",
         "col_pack": "Pack",
         "col_scenes": "Scenes",
+        "col_anims": "Animations",
         "col_size": "Size",
         "col_source": "Source",
         "col_status": "Status",
@@ -395,7 +476,34 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "btn_page": "↗",
         "tip_pick_zip": "Pick a local .zip / .7z archive",
         "tip_page": "Open mod page in browser",
-        "summary_fmt": "Selected packs: {n}  •  ~{scenes:,} scenes  •  ~{mb} MB download",
+        "tier1": "Open licences — thank you to the authors for being open! ♥",
+        "tier1_sub": "The authors allow their work to be ported freely. The git button copies the link for installing.",
+        "tier2": "No licence — all rights stay with the authors",
+        "tier2_sub": "No permission to port, but no explicit ban either.",
+        "tier3": "Authors object to use outside Skyrim",
+        "tier3_sub": "Licence added on 5 December 2026: the authors allow Skyrim only.",
+        "tier4": "Authors explicitly forbid porting",
+        "tier4_sub": "The author asked not to port his animations to other games.",
+        "tier_imported": "Added by you via link",
+        "tier_imported_sub": "Imported with the universal importer.",
+        "btn_git_install": "⎇ git · to install",
+        "btn_git_read": "⎇ git · to read",
+        "tip_git_read": "Copy the GitHub link",
+        "tip_move_up": "Up: when scenes or animations overlap, the pack higher in the list wins",
+        "tip_move_down": "Down",
+        "link_copied": "Link copied: {url}",
+        "imp_label": "Import from a GitHub link:",
+        "imp_do": "Import",
+        "imp_archive": "From a .zip/.7z archive…",
+        "imp_bad_url": "That does not look like a GitHub repository link.",
+        "imp_not_found": "Repository {repo} not found, or GitHub is unreachable.",
+        "imp_not_ostim": "{repo}: no animations (.hkx) and no OStim scenes in it.",
+        "imp_base_already": "OStimNG Base is already built in and installed automatically.",
+        "confirm_legacy_title": "Existing packs from previous version",
+        "confirm_legacy_body": "Packs from a previous installation were found in OStimGTA:\n{packs}\n\nA full conversion rebuilds the folder using only OStimNG Base and packs listed under \"Added by you\" (older packs will be replaced — you can re-import them via link or archive).\n\nTo just update OStimGTA.asi and keep your existing packs, click No and uncheck \"Re-convert from scratch\".\n\nContinue rebuilding?",
+        "status_queued": "Queued",
+        "status_not_imported": "Not imported",
+        "summary_fmt": "Packs in the install: {n}  •  ~{scenes:,} scenes",
         "sec_install": "3. Install & Progress",
         "btn_install": "Install / Update",
         "btn_cancel": "Cancel",
@@ -473,6 +581,83 @@ def apply_dark_titlebar(root: tk.Tk) -> None:
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
     except Exception:
         pass
+
+
+class DarkDialogs:
+    """Message boxes drawn in the installer's own style (replaces the native Windows ones)."""
+
+    @staticmethod
+    def _show(title: str, message: str, kind: str, buttons: Tuple[Tuple[str, object], ...]) -> object:
+        root = tk._default_root  # type: ignore[attr-defined]
+        win = tk.Toplevel(root, bg=BG_CARD)
+        win.withdraw()
+        win.title(title)
+        win.resizable(False, False)
+        win.transient(root)
+        win.configure(highlightbackground=BORDER, highlightthickness=1)
+        color = {"info": COLOR_GREEN, "error": COLOR_RED, "warning": ACCENT, "question": ACCENT}[kind]
+        tk.Frame(win, bg=color, height=3).pack(fill="x")
+        body = tk.Frame(win, bg=BG_CARD, padx=22, pady=18)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text=title, bg=BG_CARD, fg=color, font=("Segoe UI", 11, "bold"), anchor="w").pack(fill="x")
+        tk.Label(body, text=message, bg=BG_CARD, fg=TEXT_PRIMARY, font=("Segoe UI", 9), anchor="w",
+                 justify="left", wraplength=460).pack(fill="x", pady=(8, 16))
+        row = tk.Frame(body, bg=BG_CARD)
+        row.pack(fill="x")
+        result: List[object] = [buttons[-1][1]]
+
+        def close(val: object) -> None:
+            result[0] = val
+            win.destroy()
+
+        for i, (label, val) in enumerate(reversed(buttons)):
+            primary = i == 0
+            b = tk.Button(row, text=label, command=lambda v=val: close(v), relief="flat", bd=0, cursor="hand2",
+                          bg=ACCENT if primary else BG_CARD_ALT, fg="#FFFFFF" if primary else TEXT_PRIMARY,
+                          activebackground=ACCENT_HOVER if primary else "#30364D", activeforeground="#FFFFFF",
+                          font=("Segoe UI", 9, "bold" if primary else "normal"), padx=18, pady=5)
+            b.pack(side="right", padx=(8, 0))
+            if primary:
+                b.focus_set()
+        win.bind("<Return>", lambda _e: close(buttons[-1][1]))  # Enter = the highlighted (safe) button
+        win.bind("<Escape>", lambda _e: close(buttons[-1][1]))
+        win.protocol("WM_DELETE_WINDOW", lambda: close(buttons[-1][1]))
+        win.update_idletasks()
+        try:
+            x = root.winfo_rootx() + (root.winfo_width() - win.winfo_reqwidth()) // 2
+            y = root.winfo_rooty() + (root.winfo_height() - win.winfo_reqheight()) // 3
+            win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        except Exception:
+            pass
+        win.deiconify()
+        apply_dark_titlebar(win)  # type: ignore[arg-type]
+        win.grab_set()
+        win.wait_window()
+        return result[0]
+
+    @classmethod
+    def showinfo(cls, title: str, message: str, **_k) -> str:
+        cls._show(title, message, "info", (("OK", "ok"),))
+        return "ok"
+
+    @classmethod
+    def showerror(cls, title: str, message: str, **_k) -> str:
+        cls._show(title, message, "error", (("OK", "ok"),))
+        return "ok"
+
+    @classmethod
+    def showwarning(cls, title: str, message: str, **_k) -> str:
+        cls._show(title, message, "warning", (("OK", "ok"),))
+        return "ok"
+
+    @classmethod
+    def askyesno(cls, title: str, message: str, **_k) -> bool:
+        ru = any("\u0400" <= ch <= "\u04FF" for ch in message + title)
+        return bool(cls._show(title, message, "question",
+                              (("Да" if ru else "Yes", True), ("Нет" if ru else "No", False))))
+
+
+messagebox = DarkDialogs  # every dialog in the installer uses the app's style
 
 
 def get_app_dir() -> str:
@@ -931,6 +1116,12 @@ class OStimLauncherApp:
         self.pack_vars: Dict[str, tk.BooleanVar] = {}
         self.local_archives: Dict[str, str] = {}   # pack_id -> custom .zip/.7z path
         self.pack_row_widgets: Dict[str, Dict[str, tk.Widget]] = {}
+        self.imported: Set[str] = {p.pack_id for p in PACK_CATALOG if p.required or p.generic}
+        self.import_var = tk.StringVar(value="")
+        self.import_busy = False
+        for _r in load_imported_packs():
+            if _r.get("archive"):
+                self.local_archives[str(_r["pack_id"])] = str(_r["archive"])
 
         self.mods_dir_var = tk.StringVar(value=detect_default_mods_dir())
         self.install_asi_var = tk.BooleanVar(value=True)
@@ -941,7 +1132,8 @@ class OStimLauncherApp:
         self._setup_window()
         self._setup_styles()
         self._build_ui()
-        self._sync_packs_from_mods_dir(fallback_preset="recommended")
+        self._install_edit_shortcuts()
+        self._sync_packs_from_mods_dir(fallback_preset="base")
         self._refresh_texts()
         self._refresh_env_indicators()
         self._refresh_pack_statuses()
@@ -961,7 +1153,7 @@ class OStimLauncherApp:
     def _setup_window(self) -> None:
         self.root.title(f"{APP_TITLE} v{APP_VERSION}")
         self.root.configure(bg=BG_MAIN)
-        self.root.geometry("940x740")
+        self.root.geometry("980x820")
         self.root.minsize(840, 620)
         icon_path = find_app_icon()
         if icon_path:
@@ -991,10 +1183,22 @@ class OStimLauncherApp:
         )
         style.configure(
             "Dark.Vertical.TScrollbar",
-            background=BG_CARD_ALT,
-            troughcolor=BG_MAIN,
-            bordercolor=BG_MAIN,
+            background="#30364D",
+            troughcolor=BG_INPUT,
+            bordercolor=BG_INPUT,
+            lightcolor="#30364D",
+            darkcolor="#30364D",
             arrowcolor=TEXT_SECONDARY,
+            gripcount=0,
+            relief="flat",
+            arrowsize=12,
+        )
+        style.map(
+            "Dark.Vertical.TScrollbar",
+            background=[("pressed", "#4A5170"), ("active", "#3B4260"), ("disabled", BG_INPUT)],
+            lightcolor=[("pressed", "#4A5170"), ("active", "#3B4260"), ("disabled", BG_INPUT)],
+            darkcolor=[("pressed", "#4A5170"), ("active", "#3B4260"), ("disabled", BG_INPUT)],
+            arrowcolor=[("disabled", BG_INPUT)],
         )
 
     def _make_btn(
@@ -1110,6 +1314,7 @@ class OStimLauncherApp:
             highlightcolor=ACCENT,
             highlightthickness=1,
             font=("Segoe UI", 10),
+            disabledbackground=BG_INPUT, disabledforeground=TEXT_SECONDARY, readonlybackground=BG_INPUT
         )
         self.ent_mods.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
 
@@ -1169,14 +1374,49 @@ class OStimLauncherApp:
         self.lbl_sec2 = tk.Label(sec2_top, text="", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Segoe UI Semibold", 10))
         self.lbl_sec2.pack(side="left")
 
-        preset_box = tk.Frame(sec2_top, bg=BG_CARD)
-        preset_box.pack(side="right")
+        preset_box = tk.Frame(sec2_top, bg=BG_CARD)  # presets hidden: packs are added through the importer
         self.btn_preset_base = self._make_btn(preset_box, "", lambda: self._apply_preset("base"), small=True)
         self.btn_preset_base.pack(side="left", padx=(0, 6))
         self.btn_preset_rec = self._make_btn(preset_box, "", lambda: self._apply_preset("recommended"), small=True)
         self.btn_preset_rec.pack(side="left", padx=(0, 6))
         self.btn_preset_all = self._make_btn(preset_box, "", lambda: self._apply_preset("all"), small=True)
         self.btn_preset_all.pack(side="left")
+
+        # Universal importer: GitHub link -> check -> import
+        imp_row = tk.Frame(card2, bg=BG_CARD)
+        imp_row.pack(fill="x", pady=(0, 4))
+        self.lbl_imp = tk.Label(imp_row, text="", bg=BG_CARD, fg=TEXT_PRIMARY, font=("Segoe UI", 9))
+        self.lbl_imp.pack(side="left", padx=(0, 8))
+        self.ent_import = tk.Entry(
+            imp_row, textvariable=self.import_var, bg=BG_INPUT, fg=TEXT_PRIMARY, insertbackground=TEXT_PRIMARY,
+            relief="flat", font=("Segoe UI", 9), highlightbackground=BORDER, highlightthickness=1,
+            disabledbackground=BG_INPUT, disabledforeground=TEXT_SECONDARY, readonlybackground=BG_INPUT
+        )
+        self.ent_import.pack(side="left", fill="x", expand=True, ipady=3)
+        self.ent_import.bind("<Return>", lambda _e: self._importer_link())
+        self.btn_imp_do = self._make_btn(imp_row, "", self._importer_link, small=True, fg=COLOR_GREEN)
+        self.btn_imp_do.pack(side="left", padx=(8, 4))
+        self.btn_imp_arch = self._make_btn(imp_row, "", self._importer_archive, small=True)
+        self.btn_imp_arch.pack(side="left")
+        tk.Frame(card2, bg=BG_CARD, height=6).pack(fill="x")
+
+        # Column captions (fixed, aligned with the row columns)
+        hdr = tk.Frame(card2, bg=BG_CARD, padx=9)
+        hdr.pack(fill="x", pady=(0, 2))
+        tk.Label(hdr, text="", bg=BG_CARD, width=2).pack(side="left")
+        self.lbl_col_pack = tk.Label(hdr, text="", bg=BG_CARD, fg=TEXT_SECONDARY, font=("Segoe UI", 9),
+                                     anchor="w")
+        self.lbl_col_pack.pack(side="left", fill="x", expand=True)
+        tk.Frame(hdr, bg=BG_CARD, width=13).pack(side="right")  # scrollbar
+        hdr_git = self._make_btn(hdr, "", lambda: None, small=True)
+        hdr_git.configure(width=20, state="disabled", bg=BG_CARD, relief="flat", cursor="arrow")
+        hdr_git.pack(side="right")
+        self.lbl_col_scenes = tk.Label(hdr, text="", bg=BG_CARD, fg=TEXT_SECONDARY, font=("Segoe UI", 9),
+                                       width=8, anchor="e")
+        self.lbl_col_scenes.pack(side="right", padx=(4, 8))
+        self.lbl_col_anims = tk.Label(hdr, text="", bg=BG_CARD, fg=TEXT_SECONDARY, font=("Segoe UI", 9),
+                                      width=9, anchor="e")
+        self.lbl_col_anims.pack(side="right", padx=(4, 0))
 
         # Scrollable list container
         list_wrap = tk.Frame(card2, bg=BG_INPUT, highlightbackground=BORDER, highlightthickness=1)
@@ -1188,121 +1428,32 @@ class OStimLauncherApp:
         )
         self.pack_inner = tk.Frame(self.pack_canvas, bg=BG_INPUT)
 
-        self.pack_inner.bind(
-            "<Configure>",
-            lambda _e: self.pack_canvas.configure(scrollregion=self.pack_canvas.bbox("all")),
-        )
+        self.pack_inner.bind("<Configure>", lambda _e: self._fit_pack_scroll())
         self.pack_canvas_win = self.pack_canvas.create_window((0, 0), window=self.pack_inner, anchor="nw")
         self.pack_canvas.configure(yscrollcommand=self.pack_scroll.set)
-        self.pack_canvas.bind(
-            "<Configure>",
-            lambda e: self.pack_canvas.itemconfigure(self.pack_canvas_win, width=e.width),
-        )
+        def _on_canvas_cfg(e):
+            self.pack_canvas.itemconfigure(self.pack_canvas_win, width=e.width)
+            self._fit_pack_scroll()
+
+        self.pack_canvas.bind("<Configure>", _on_canvas_cfg)
         self.pack_canvas.pack(side="left", fill="both", expand=True)
         self.pack_scroll.pack(side="right", fill="y")
 
         # Mouse wheel scrolling inside pack list
         def _on_mousewheel(event):
+            if self.pack_inner.winfo_reqheight() <= self.pack_canvas.winfo_height():
+                return  # everything fits: nothing to scroll
             self.pack_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
         self.pack_canvas.bind("<Enter>", lambda _e: self.root.bind_all("<MouseWheel>", _on_mousewheel))
         self.pack_canvas.bind("<Leave>", lambda _e: self.root.unbind_all("<MouseWheel>"))
 
-        # Populate pack rows
-        for idx, pk in enumerate(PACK_CATALOG):
-            row_bg = BG_INPUT if idx % 2 == 0 else "#151822"
-            row = tk.Frame(self.pack_inner, bg=row_bg, padx=8, pady=5)
-            row.pack(fill="x")
-
-            var = tk.BooleanVar(value=pk.required)
-            self.pack_vars[pk.pack_id] = var
-
-            cb = tk.Checkbutton(
-                row,
-                variable=var,
-                command=self._update_summary,
-                bg=row_bg,
-                fg=TEXT_PRIMARY,
-                selectcolor=BG_CARD_ALT,
-                activebackground=row_bg,
-                activeforeground=TEXT_PRIMARY,
-                disabledforeground=TEXT_SECONDARY,
-                state="disabled" if pk.required else "normal",
-                cursor="arrow" if pk.required else "hand2",
-            )
-            cb.pack(side="left")
-
-            lbl_name = tk.Label(
-                row,
-                text=pk.display_en,
-                bg=row_bg,
-                fg=TEXT_PRIMARY,
-                font=("Segoe UI Semibold" if pk.required else "Segoe UI", 9),
-                anchor="w",
-                width=36,
-            )
-            lbl_name.pack(side="left", fill="x", expand=True)
-
-            lbl_meta = tk.Label(
-                row,
-                text=f"{pk.scenes:,}  •  ~{pk.approx_mb} MB",
-                bg=row_bg,
-                fg=TEXT_SECONDARY,
-                font=("Segoe UI", 9),
-                width=18,
-                anchor="e",
-            )
-            lbl_meta.pack(side="left", padx=(4, 10))
-
-            lbl_src = tk.Label(
-                row,
-                text="GitHub 1-Click",
-                bg="#162836",
-                fg=COLOR_CYAN,
-                font=("Segoe UI", 8, "bold"),
-                padx=7,
-                pady=2,
-                width=13,
-            )
-            lbl_src.pack(side="left", padx=(0, 8))
-
-            lbl_status = tk.Label(
-                row,
-                text="",
-                bg=row_bg,
-                fg=TEXT_SECONDARY,
-                font=("Segoe UI", 8, "bold"),
-                width=13,
-                anchor="center",
-            )
-            lbl_status.pack(side="left", padx=(0, 8))
-
-            btn_zip = self._make_btn(
-                row, ".zip/.7z", lambda pid=pk.pack_id: self._pick_local_archive(pid), small=True
-            )
-            btn_zip.pack(side="left", padx=(0, 4))
-            ToolTip(btn_zip, lambda: self.tr("tip_pick_zip"))
-
-            btn_page = self._make_btn(
-                row, "↗", lambda url=pk.page_url: webbrowser.open(url), small=True, fg=COLOR_CYAN
-            )
-            btn_page.pack(side="left")
-            ToolTip(btn_page, lambda: self.tr("tip_page"))
-
-            self.pack_row_widgets[pk.pack_id] = {
-                "cb": cb,
-                "name": lbl_name,
-                "meta": lbl_meta,
-                "src": lbl_src,
-                "status": lbl_status,
-                "btn_zip": btn_zip,
-                "btn_page": btn_page,
-            }
+        self._build_pack_rows()
 
         self.lbl_summary = tk.Label(
             card2, text="", bg=BG_CARD, fg=TEXT_SECONDARY, font=("Segoe UI", 9), anchor="w"
         )
-        self.lbl_summary.pack(fill="x", pady=(6, 0))
+        # summary line hidden: the list itself is the information
 
         # ---- Section 3: Install, Progress & Collapsible Log ----
         card3 = tk.Frame(outer, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=10)
@@ -1377,6 +1528,397 @@ class OStimLauncherApp:
         self.txt_log.pack(side="left", fill="both", expand=True, padx=4, pady=4)
         log_sb.pack(side="right", fill="y")
 
+
+    # -----------------------------------------------------------------------
+    # Pack list (grouped by licence tier)
+    # -----------------------------------------------------------------------
+
+    TIER_COLORS = {1: COLOR_GREEN, 2: COLOR_AMBER, 3: "#F08A4B", 4: COLOR_RED, 0: COLOR_PURPLE}
+
+    def _fit_pack_scroll(self) -> None:
+        """Scroll region = exactly the list (never smaller than the view, never above 0)."""
+        h = max(self.pack_inner.winfo_reqheight(), self.pack_canvas.winfo_height())
+        self.pack_canvas.configure(scrollregion=(0, 0, self.pack_canvas.winfo_width(), h))
+        if self.pack_canvas.yview()[0] < 0:
+            self.pack_canvas.yview_moveto(0.0)
+
+    def _build_pack_rows(self) -> None:
+        for child in list(self.pack_inner.winfo_children()):
+            child.destroy()
+        self.pack_row_widgets = {}
+        groups = [
+            (0, "tier_imported", [p for p in PACK_CATALOG if p.generic]),
+            (1, "tier1", [p for p in PACK_CATALOG if not p.generic and p.tier == 1]
+             + [r for r in REFERENCE_PACKS if r.tier == 1]),
+            (2, "tier2", [r for r in REFERENCE_PACKS if r.tier == 2]),
+            (3, "tier3", [r for r in REFERENCE_PACKS if r.tier == 3]),
+            (4, "tier4", [r for r in REFERENCE_PACKS if r.tier == 4]),
+        ]
+        idx = 0
+        for tier, key, items in groups:
+            if not items:
+                continue
+            col = self.TIER_COLORS[tier]
+            head = tk.Frame(self.pack_inner, bg=BG_CARD_ALT, padx=8, pady=5)
+            head.pack(fill="x", pady=(6 if idx else 0, 0))
+            tk.Frame(head, bg=col, width=4).pack(side="left", fill="y", padx=(0, 8))
+            htxt = tk.Frame(head, bg=BG_CARD_ALT)
+            htxt.pack(side="left", fill="x", expand=True)
+            tk.Label(htxt, text=self.tr(key), bg=BG_CARD_ALT, fg=col, font=("Segoe UI Semibold", 9),
+                     anchor="w").pack(fill="x")
+            tk.Label(htxt, text=self.tr(key + "_sub"), bg=BG_CARD_ALT, fg=TEXT_SECONDARY, font=("Segoe UI", 8),
+                     anchor="w", justify="left", wraplength=780).pack(fill="x")
+            for it in items:
+                self._build_pack_row(it, idx, tier)
+                idx += 1
+
+    def _copy_link(self, url: str) -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(url)
+        self.status_var.set(self.tr("link_copied", url=url))
+
+    def _install_edit_shortcuts(self) -> None:
+        """Ctrl+V/C/X/A by physical key (Tk ignores them on a Cyrillic layout) + right-click menu in entries."""
+        ops = {86: "<<Paste>>", 67: "<<Copy>>", 88: "<<Cut>>"}
+
+        def on_ctrl(event):
+            w = event.widget
+            if not isinstance(w, tk.Entry) or event.keysym.lower() in ("v", "c", "x", "a"):
+                return None  # Latin layout: Tk's own bindings already handle it
+            if event.keycode in ops:
+                w.event_generate(ops[event.keycode])
+                return "break"
+            if event.keycode == 65:
+                w.select_range(0, "end")
+                w.icursor("end")
+                return "break"
+            return None
+
+        self.root.bind_all("<Control-KeyPress>", on_ctrl, add="+")
+        menu = tk.Menu(self.root, tearoff=0, bg=BG_CARD_ALT, fg=TEXT_PRIMARY, activebackground=ACCENT)
+
+        def on_menu(event):
+            w = event.widget
+            menu.delete(0, "end")
+            for label, ev in (("Вставить / Paste", "<<Paste>>"), ("Копировать / Copy", "<<Copy>>"),
+                              ("Вырезать / Cut", "<<Cut>>")):
+                menu.add_command(label=label, command=lambda e=ev: w.event_generate(e))
+            menu.tk_popup(event.x_root, event.y_root)
+
+        self.root.bind_class("Entry", "<Button-3>", on_menu, add="+")
+
+    def _move_imported(self, pid: str, delta: int) -> None:
+        """Move an imported pack up/down; the order is the conversion priority and is saved."""
+        if self.is_running:
+            return
+        records = load_imported_packs()
+        ids = [r.get("pack_id") for r in records]
+        if pid not in ids:
+            return
+        i = ids.index(pid)
+        j = i + delta
+        if not 0 <= j < len(records):
+            return
+        records[i], records[j] = records[j], records[i]
+        save_imported_packs(records)
+        order = [str(r.get("pack_id")) for r in records]
+        rank = {p: n for n, p in enumerate(order)}
+        gen = sorted((p for p in PACK_CATALOG if p.generic), key=lambda p: rank.get(p.pack_id, 1 << 30))
+        PACK_CATALOG[:] = [p for p in PACK_CATALOG if not p.generic] + gen
+        convert_ostim.GENERIC_PACKS.sort(key=lambda lf: rank.get(lf[0], 1 << 30))
+        builtin = [l for l in convert_ostim.PACK_ORDER if l not in rank]
+        convert_ostim.PACK_ORDER[:] = builtin + [l for l in order if l in convert_ostim.PACK_ORDER]
+        y = self.pack_canvas.yview()[0]
+        self._build_pack_rows()
+        self.root.update_idletasks()
+        self.pack_canvas.yview_moveto(y)
+
+    def _bake_contacts(self, out_dir: str) -> None:
+        """data/contact_tracks.bin: where hands, mouth and feet touch in every scene. Without it the game runs
+        solo scenes with no hand IK at all (the hand misses the body by ~10 cm)."""
+        self._emit("log", "[Contacts] Расчёт касаний рук, рта и ног по всем сценам...")
+
+        def prog(done: int, total: int) -> None:
+            self._emit("progress", (99.0, f"Касания: {done:,} / {total:,} сцен"))
+
+        try:
+            bake_contacts.bake_dist(out_dir, log=lambda line: self._emit("log", line), progress=prog,
+                                    cancel=self.cancel_event)
+        except Exception as exc:
+            self._emit("log", f"[Contacts] ОШИБКА расчёта касаний: {exc}")
+        if self.cancel_event.is_set():
+            raise convert_ostim.ConversionCancelled()
+
+    @staticmethod
+    def _pack_repos(pk: object) -> List[str]:
+        """Every GitHub repository listed for a pack (main repo first)."""
+        if isinstance(pk, ReferencePack):
+            return list(pk.repos)
+        repos: List[str] = []
+        for r in [getattr(pk, "repo", "")] + [parse_github_repo(d.url) or "" for d in getattr(pk, "downloads", ())]:
+            if r and r.lower() not in {x.lower() for x in repos}:
+                repos.append(r)
+        return repos
+
+    def _build_pack_row(self, pk: object, idx: int, tier: int) -> None:
+        row_bg = BG_INPUT if idx % 2 == 0 else "#151822"
+        is_info = isinstance(pk, ReferencePack)
+        repos = [] if getattr(pk, "generic", False) else self._pack_repos(pk)
+        parent: tk.Widget = self.pack_inner
+        if len(repos) > 1:  # pack built from several repositories: one frame around all of them
+            parent = tk.Frame(self.pack_inner, bg=row_bg, highlightthickness=1,
+                              highlightbackground=self.TIER_COLORS.get(tier, BORDER))
+            parent.pack(fill="x", padx=2, pady=2)
+        row = tk.Frame(parent, bg=row_bg, padx=8, pady=4)
+        row.pack(fill="x")
+        pid = pk.pack_id
+        repo = pk.repo
+        url = f"https://github.com/{repo}" if repo else getattr(pk, "page_url", "")
+
+        if not is_info and self.pack_vars.get(pid) is None:
+            self.pack_vars[pid] = tk.BooleanVar(value=pk.required)
+        cb = tk.Label(row, text="●", bg=row_bg, fg=self.TIER_COLORS.get(tier, TEXT_SECONDARY),
+                      font=("Segoe UI", 8), width=2)
+        cb.pack(side="left")
+        if getattr(pk, "generic", False):  # imported packs: order = priority, movable
+            order = [r.get("pack_id") for r in load_imported_packs()]
+            pos = order.index(pid) if pid in order else -1
+            for txt, delta, tip in (("▲", -1, "tip_move_up"), ("▼", 1, "tip_move_down")):
+                can = 0 <= pos + delta < len(order) and pos >= 0
+                mb = tk.Button(row, text=txt, command=lambda d=delta: self._move_imported(pid, d), relief="flat",
+                               bd=0, bg=row_bg, fg=TEXT_PRIMARY if can else BORDER, activebackground="#30364D",
+                               activeforeground=TEXT_PRIMARY, disabledforeground=BORDER, font=("Segoe UI", 8),
+                               width=2, cursor="hand2" if can else "arrow", state="normal" if can else "disabled")
+                mb.pack(side="left", padx=(0, 2))
+                ToolTip(mb, lambda t=tip: self.tr(t))
+
+        name_box = tk.Frame(row, bg=row_bg)
+        name_box.pack(side="left", fill="x", expand=True)
+        name = pk.display_ru if self.lang == "ru" else pk.display_en
+        lbl_name = tk.Label(name_box, text=name, bg=row_bg,
+                            fg=TEXT_SECONDARY if (is_info and tier == 4) else TEXT_PRIMARY,
+                            font=("Segoe UI Semibold" if getattr(pk, "required", False) else "Segoe UI", 9),
+                            anchor="w")
+        lbl_name.pack(fill="x")
+        if is_info:
+            note_txt = pk.note_ru if self.lang == "ru" else pk.note_en
+        else:
+            note = PACK_NOTES.get(pid)
+            note_txt = (note[0] if self.lang == "ru" else note[1]) if note else getattr(pk, "note", "")
+        if note_txt:
+            tk.Label(name_box, text=note_txt, bg=row_bg, fg=TEXT_SECONDARY, font=("Segoe UI", 8), anchor="w",
+                     justify="left", wraplength=520).pack(fill="x")
+
+        n_anims = getattr(pk, "anims", 0)
+        tk.Label(row, text=f"{n_anims:,}" if n_anims else "—", bg=row_bg, fg=TEXT_SECONDARY, font=("Segoe UI", 9),
+                 width=9, anchor="e").pack(side="left", padx=(4, 0))
+        meta = f"{pk.scenes:,}" if pk.scenes else "—"
+        lbl_meta = tk.Label(row, text=meta, bg=row_bg, fg=TEXT_SECONDARY, font=("Segoe UI", 9), width=8, anchor="e")
+        lbl_meta.pack(side="left", padx=(4, 8))
+
+        lbl_status = tk.Label(row, text="", bg=row_bg, fg=TEXT_SECONDARY, font=("Segoe UI", 8, "bold"),
+                              width=14, anchor="center")
+        # no status column: the list only shows what is there
+
+        btn_zip = None  # local archives go through the importer at the top
+
+        install_link = tier == 1 or (tier == 0 and getattr(pk, "tier", 2) == 1)
+        if not url:  # imported from a local archive: nothing to copy, keep the column width
+            spacer = self._make_btn(row, "", lambda: None, small=True)
+            spacer.configure(width=20, state="disabled", bg=row_bg, relief="flat", cursor="arrow")
+            spacer.pack(side="left")
+            self.pack_row_widgets[pid] = {"cb": cb, "name": lbl_name, "meta": lbl_meta, "status": lbl_status,
+                                          "btn_zip": None, "btn_git": None}
+            return
+        def git_button(owner: tk.Widget, link: str, open_lic: bool = install_link) -> tk.Button:
+            b = self._make_btn(
+                owner, "⎇ git" if tier == 0 else self.tr("btn_git_install" if open_lic else "btn_git_read"),
+                lambda u=link: self._copy_link(u), small=True, fg=COLOR_GREEN if open_lic else COLOR_CYAN,
+            )
+            b.configure(width=20)
+            b.pack(side="left")
+            ToolTip(b, lambda: self.tr("tip_git_read"))
+            return b
+
+        if len(repos) > 1:
+            tk.Label(row, text="", bg=row_bg, width=22).pack(side="left")  # git column of the header row
+            btn_git = None
+            for r in repos:
+                sub = tk.Frame(parent, bg=row_bg, padx=8, pady=2)
+                sub.pack(fill="x")
+                tk.Label(sub, text="", bg=row_bg, width=2).pack(side="left")
+                tk.Label(sub, text="↳  " + r, bg=row_bg, fg=TEXT_SECONDARY, font=("Segoe UI", 8),
+                         anchor="w").pack(side="left", fill="x", expand=True)
+                # the open licence is the main repository's; other parts (patches, sources) are read-only links
+                b = git_button(sub, f"https://github.com/{r}", install_link and r.lower() == repo.lower())
+                btn_git = btn_git or b
+            tk.Frame(parent, bg=row_bg, height=3).pack(fill="x")
+        else:
+            btn_git = git_button(row, url)
+
+        if not is_info:
+            self.pack_row_widgets[pid] = {"cb": cb, "name": lbl_name, "meta": lbl_meta, "status": lbl_status,
+                                          "btn_zip": btn_zip, "btn_git": btn_git}
+
+    # -----------------------------------------------------------------------
+    # Universal importer
+    # -----------------------------------------------------------------------
+
+    def _import_set_busy(self, busy: bool) -> None:
+        self.import_busy = busy
+        st = "disabled" if busy else "normal"
+        self.btn_imp_do.configure(state=st)
+        self.btn_imp_arch.configure(state=st)
+
+    def _importer_link(self) -> None:
+        if self.is_running or self.import_busy:
+            return
+        repo = parse_github_repo(self.import_var.get())
+        if not repo:
+            messagebox.showerror(APP_TITLE, self.tr("imp_bad_url"))
+            return
+        if repo.lower() == "versuchdrei/ostimng":
+            self.import_var.set("")
+            messagebox.showinfo(APP_TITLE, self.tr("imp_base_already"))
+            return
+        self._import_set_busy(True)
+        self.cancel_event.clear()
+        threading.Thread(target=self._bg_import_repo, args=(repo,), daemon=True).start()
+
+    def _importer_archive(self) -> None:
+        if self.is_running or self.import_busy:
+            return
+        chosen = filedialog.askopenfilename(
+            title=self.tr("imp_archive"),
+            filetypes=[("Archives (*.zip, *.7z)", "*.zip *.7z"), ("All files", "*.*")],
+        )
+        if not chosen:
+            return
+        self._import_set_busy(True)
+        self.cancel_event.clear()
+        threading.Thread(target=self._bg_import_archive, args=(os.path.abspath(chosen),), daemon=True).start()
+
+    @staticmethod
+    def _short_name(name: str) -> str:
+        short = re.sub(r"(?i)[-_]*(port[-_]*to|for)[-_]*ostim([-_]*(sa|se|standalone|ng))?$", "", name)
+        return re.sub(r"[^A-Za-z0-9_-]+", "_", short or name).strip("_-") or "Pack"
+
+    def _new_record(self, key_field: str, key_value: str, stem: str, folder: str) -> Dict[str, object]:
+        for r in load_imported_packs():  # same source imported before: keep its id and folder
+            if r.get(key_field) == key_value:
+                return dict(r)
+        pack_id, n = stem, 2
+        taken = set(PACK_BY_ID) | set(convert_ostim.PACK_ORDER)
+        while pack_id in taken:
+            pack_id, n = f"{stem}{n}", n + 1
+        return {"pack_id": pack_id, "folder": folder, "key": folder, "repo": "", "url": "", "tier": 0}
+
+    def _bg_import_repo(self, repo: str) -> None:
+        try:
+            meta: Dict[str, object] = {}
+            try:
+                meta = json.loads(_http_get_bytes(f"https://api.github.com/repos/{repo}", 8.0))
+            except Exception as exc:
+                code = getattr(exc, "code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+                if code == 404:
+                    self._emit("import_done", {"error": self.tr("imp_not_found", repo=repo)})
+                    return
+                # 403/429 = the anonymous API limit (60 requests an hour) is used up; offline -> try plain GitHub
+            if meta:
+                repo = str(meta.get("full_name") or repo)
+                dl_url = f"https://github.com/{repo}/archive/refs/heads/{meta.get('default_branch') or 'main'}.zip"
+                try:
+                    rel = json.loads(_http_get_bytes(f"https://api.github.com/repos/{repo}/releases/latest", 8.0))
+                    assets = [a for a in rel.get("assets", []) if str(a.get("name", "")).lower().endswith(".zip")]
+                    if assets:
+                        dl_url = str(max(assets, key=lambda a: int(a.get("size", 0)))["browser_download_url"])
+                except Exception:
+                    pass
+            else:
+                dl_url = self._release_zip_without_api(repo) or f"https://github.com/{repo}/archive/HEAD.zip"
+            folder = "gen_" + re.sub(r"[^a-z0-9_-]+", "_", repo.lower())
+            rec = self._new_record("repo", repo, self._short_name(repo.split("/")[1]), folder)
+            rec.update(repo=repo, url=dl_url, title=str(meta.get("name") or repo.split("/")[1]),
+                       description=str(meta.get("description") or ""))
+            dest = os.path.join(self.cache_root, "packs", str(rec["folder"]))
+            zips_dir = os.path.join(self.cache_root, "zips")
+            os.makedirs(zips_dir, exist_ok=True)
+            self._ensure_download_and_extract(DownloadItem(key=str(rec["key"]), url=dl_url), dest, repo, zips_dir,
+                                              0.0, 100.0)
+            self._bg_finish_import(rec, dest, repo)
+        except convert_ostim.ConversionCancelled:
+            self._emit("import_done", {"error": self.tr("status_cancelled")})
+        except Exception as exc:
+            self._emit("import_done", {"error": f"{repo}: {exc}"})
+
+    @staticmethod
+    def _release_zip_without_api(repo: str) -> str:
+        """Largest .zip of the latest release, read from github.com pages (no API quota)."""
+        try:
+            req = urllib.request.Request(f"https://github.com/{repo}/releases/latest", method="HEAD",
+                                         headers={"User-Agent": "OStimGTA-Installer"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                tag = resp.geturl().rstrip("/").split("/releases/tag/")[-1] if "/releases/tag/" in resp.geturl() else ""
+            if not tag:
+                return ""
+            page = _http_get_bytes(f"https://github.com/{repo}/releases/expanded_assets/{tag}", 10.0).decode("utf-8", "replace")
+            links = re.findall(r'href="(/[^"]+/releases/download/[^"]+\.zip)"', page)
+            return f"https://github.com{links[0]}" if links else ""
+        except Exception:
+            return ""
+
+    def _bg_import_archive(self, archive: str) -> None:
+        name = os.path.basename(archive)
+        try:
+            stem = self._short_name(os.path.splitext(name)[0])
+            rec = self._new_record("archive", archive, stem, "gen_local_" + stem.lower())
+            rec.update(archive=archive, title=os.path.splitext(name)[0])
+            dest = os.path.join(self.cache_root, "packs", str(rec["folder"]))
+            if os.path.isdir(dest):
+                shutil.rmtree(dest, ignore_errors=True)
+            zips_dir = os.path.join(self.cache_root, "zips")
+            os.makedirs(zips_dir, exist_ok=True)
+            self._ensure_download_and_extract(DownloadItem(key=str(rec["key"]), url=""), dest, name, zips_dir,
+                                              0.0, 100.0, override_archive=archive)
+            self._bg_finish_import(rec, dest, name)
+        except convert_ostim.ConversionCancelled:
+            self._emit("import_done", {"error": self.tr("status_cancelled")})
+        except Exception as exc:
+            self._emit("import_done", {"error": f"{name}: {exc}"})
+
+    def _bg_finish_import(self, rec: Dict[str, object], dest: str, name: str) -> None:
+        hkx, scenes = convert_ostim.count_generic_pack(dest)
+        if hkx == 0 and scenes == 0:   # scenes-only or animations-only repos are parts of a bigger pack
+            self._emit("import_done", {"error": self.tr("imp_not_ostim", repo=name, hkx=hkx, scenes=scenes)})
+            return
+        rec.update(hkx=hkx, scenes=scenes, mb=max(1, compute_dir_size(dest) // (1024 * 1024)))
+        self._emit("import_done", {"rec": rec})
+
+    def _on_import_done(self, payload: Dict[str, object]) -> None:
+        self._import_set_busy(False)
+        self.progress_var.set(0.0)
+        if "error" in payload:
+            self.status_var.set(str(payload["error"]))
+            messagebox.showerror(APP_TITLE, str(payload["error"]))
+            return
+        rec = dict(payload["rec"])  # type: ignore
+        key = "archive" if rec.get("archive") else "repo"
+        records = [r for r in load_imported_packs() if r.get(key) != rec[key]]
+        records.append(rec)
+        save_imported_packs(records)
+        pk = register_generic(rec)
+        PACK_CATALOG[:] = [p if p.pack_id != pk.pack_id else pk for p in PACK_CATALOG]
+        PACK_BY_ID[pk.pack_id] = pk
+        self.imported.add(pk.pack_id)
+        if rec.get("archive"):
+            self.local_archives[pk.pack_id] = str(rec["archive"])
+        self._build_pack_rows()
+        self.pack_vars[pk.pack_id].set(True)
+        self.import_var.set("")
+        self._refresh_pack_statuses()
+        self._update_summary()
+        self._start_install()
+
     # -----------------------------------------------------------------------
     # UI State & Localization
     # -----------------------------------------------------------------------
@@ -1405,11 +1947,14 @@ class OStimLauncherApp:
         self.btn_cancel.configure(text=self.tr("btn_cancel"))
         self.btn_toggle_log.configure(text=self.tr("log_hide") if self.log_visible else self.tr("log_show"))
 
-        for pk in PACK_CATALOG:
-            w = self.pack_row_widgets[pk.pack_id]
-            w["name"].configure(text=pk.display_ru if self.lang == "ru" else pk.display_en)
-            w["btn_zip"].configure(text=self.tr("btn_pick_zip"))
-            w["btn_page"].configure(text=self.tr("btn_page"))
+        self.lbl_imp.configure(text=self.tr("imp_label"))
+        self.lbl_col_pack.configure(text=self.tr("col_pack"))
+        self.lbl_col_scenes.configure(text=self.tr("col_scenes"))
+        self.lbl_col_anims.configure(text=self.tr("col_anims"))
+        self.btn_imp_do.configure(text=self.tr("imp_do"))
+        self.btn_imp_arch.configure(text=self.tr("imp_archive"))
+        self._build_pack_rows()
+        self._refresh_pack_statuses()
 
         if not self.is_running and not self.status_var.get():
             self.status_var.set(self.tr("status_ready"))
@@ -1422,8 +1967,11 @@ class OStimLauncherApp:
     def _sync_packs_from_mods_dir(self, fallback_preset: Optional[str] = None) -> None:
         mods_dir = self.mods_dir_var.get().strip()
         installed = get_installed_packs(mods_dir)
+        self.imported |= installed
         if installed:
             selected = installed | {"OStim"}
+            if self.pack_row_widgets:
+                self._build_pack_rows()
             for pk in PACK_CATALOG:
                 self.pack_vars[pk.pack_id].set(pk.required or pk.pack_id in selected)
             self._update_summary()
@@ -1480,19 +2028,11 @@ class OStimLauncherApp:
     def _refresh_pack_statuses(self) -> None:
         mods_dir = self.mods_dir_var.get().strip()
         for pk in PACK_CATALOG:
-            w = self.pack_row_widgets[pk.pack_id]
+            w = self.pack_row_widgets.get(pk.pack_id)
+            if not w:
+                continue
             installed = bool(mods_dir) and is_pack_installed(mods_dir, pk.pack_id)
-            if installed:
-                w["status"].configure(text=self.tr("status_installed"), fg=COLOR_GREEN)
-            else:
-                w["status"].configure(text=self.tr("status_not_installed"), fg=TEXT_SECONDARY)
-
-            if pk.pack_id in self.local_archives:
-                w["src"].configure(text=self.tr("badge_local"), bg="#261B38", fg=COLOR_PURPLE)
-            elif pk.manual_only:
-                w["src"].configure(text=self.tr("badge_manual"), bg="#332614", fg=COLOR_AMBER)
-            else:
-                w["src"].configure(text=self.tr("badge_gh"), bg="#162836", fg=COLOR_CYAN)
+            w["status"].configure(text=self.tr("status_installed") if installed else "", fg=COLOR_GREEN)
 
     def _refresh_cache_button(self) -> None:
         sz = compute_dir_size(self.cache_root)
@@ -1504,7 +2044,7 @@ class OStimLauncherApp:
         if preset == "base":
             selected = {"OStim"}
         elif preset == "recommended":
-            selected = {"OStim", "OARE", "Lovemaking"}
+            selected = {"OStim"}
         else:
             selected = {p.pack_id for p in PACK_CATALOG if not p.manual_only}
         for pk in PACK_CATALOG:
@@ -1512,11 +2052,10 @@ class OStimLauncherApp:
         self._update_summary()
 
     def _update_summary(self) -> None:
-        sel = [p for p in PACK_CATALOG if self.pack_vars[p.pack_id].get()]
+        sel = [p for p in PACK_CATALOG if self.pack_vars[p.pack_id].get() and (p.required or p.pack_id in self.imported)]
         total_scenes = sum(p.scenes for p in sel)
         total_mb = sum(0 if p.pack_id in self.local_archives else p.approx_mb for p in sel)
-        if any(p.needs_assorted_patches for p in sel):
-            total_mb += 7
+
         self.lbl_summary.configure(
             text=self.tr("summary_fmt", n=len(sel), scenes=total_scenes, mb=total_mb)
         )
@@ -1603,10 +2142,15 @@ class OStimLauncherApp:
         self.btn_preset_all.configure(state=state)
         self.ent_mods.configure(state=state)
         self.chk_asi.configure(state=state)
+        self.btn_imp_do.configure(state=state)
+        self.btn_imp_arch.configure(state=state)
+        self.ent_import.configure(state=state)
         for pk in PACK_CATALOG:
-            w = self.pack_row_widgets[pk.pack_id]
-            w["cb"].configure(state="disabled" if (busy or pk.required) else "normal")
-            w["btn_zip"].configure(state=state)
+            w = self.pack_row_widgets.get(pk.pack_id)
+            if not w:
+                continue
+            if w.get("btn_git") is not None:
+                w["btn_git"].configure(state="normal")
 
     # -----------------------------------------------------------------------
     # Installation Worker Pipeline
@@ -1620,9 +2164,28 @@ class OStimLauncherApp:
             messagebox.showwarning(APP_TITLE, self.tr("err_no_mods_dir"))
             return
 
-        selected_ids = [p.pack_id for p in PACK_CATALOG if self.pack_vars[p.pack_id].get()]
+        selected_ids = [p.pack_id for p in PACK_CATALOG
+                        if self.pack_vars[p.pack_id].get() and (p.required or p.pack_id in self.imported)]
         if "OStim" not in selected_ids:
             selected_ids.insert(0, "OStim")
+
+        # If legacy packs from a previous version exist in mods/OStimGTA/data/scenes/, warn before
+        # running a full conversion that would rebuild data/scenes/ from scratch.
+        reconvert = bool(self.reconvert_var.get())
+        installed_known = get_installed_packs(mods_dir)
+        legacy_packs = stale_packs_present(mods_dir)
+        will_skip_packs = (
+            not reconvert
+            and not self.local_archives
+            and len(installed_known) > 0
+            and set(selected_ids).issubset(installed_known)
+        )
+        if legacy_packs and not will_skip_packs:
+            if not messagebox.askyesno(
+                self.tr("confirm_legacy_title"),
+                self.tr("confirm_legacy_body", packs=", ".join(sorted(legacy_packs))),
+            ):
+                return
 
         self.cancel_event.clear()
         self._set_controls_busy(True)
@@ -1834,21 +2397,32 @@ class OStimLauncherApp:
             if install_asi:
                 asi_updated = self._install_or_update_asi(mods_dir)
 
-            # 2. Smart pack skip: if exact same pack set is already installed and reconvert is off
+            # 2. Smart pack skip: preserve existing installed packs when updating ASI (including
+            #    legacy v1.5.x installs!), and auto-bake contact_tracks.bin if missing.
             installed_packs = get_installed_packs(mods_dir)
-            selected_set = set(selected_ids)
+            selected_set = {pid for pid in selected_ids if pid in PACK_BY_ID}
+            legacy_packs = stale_packs_present(mods_dir)
             if (
                 not reconvert
                 and not local_archives
                 and len(installed_packs) > 0
-                and selected_set == installed_packs
+                and selected_set.issubset(installed_packs)
             ):
+                all_kept = sorted(installed_packs | legacy_packs)
                 self._emit(
                     "log",
-                    f"[Packs] Паки уже установлены ({', '.join(sorted(installed_packs))}) — скачивание и конвертация пропущены.",
+                    f"[Packs] Существующие паки сохранены ({', '.join(all_kept)}) — пересборка не требуется.",
                 )
+                if not os.path.isfile(os.path.join(out_dir, "data", "contact_tracks.bin")):
+                    self._bake_contacts(out_dir)  # installs made before v2.0.0 baked contact tracks
                 self._emit("done_asi_only", (asi_updated, out_dir))
                 return
+
+            if legacy_packs:
+                self._emit(
+                    "log",
+                    f"[Packs] Пересборка заменит паки предыдущей установки: {', '.join(sorted(legacy_packs))}",
+                )
 
             zips_dir = os.path.join(self.cache_root, "zips")
             base_cache = os.path.join(self.cache_root, "OStimNG")
@@ -1858,25 +2432,14 @@ class OStimLauncherApp:
 
             # Build download/extract queue (5% -> 45% of progress bar)
             jobs: List[Tuple[DownloadItem, str, str, Optional[str]]] = []
-            need_ap = False
             for pid in selected_ids:
                 pk = PACK_BY_ID[pid]
-                if pk.needs_assorted_patches:
-                    need_ap = True
                 dest = base_cache if pk.cache_folder == "__base__" else os.path.join(packs_cache, pk.cache_folder)
                 if pid in local_archives:
                     jobs.append((pk.downloads[0], dest, pk.pack_id, local_archives[pid]))
                 else:
                     for dl_item in pk.downloads:
                         jobs.append((dl_item, dest, pk.pack_id, None))
-
-            if need_ap:
-                jobs.append((
-                    ASSORTED_PATCHES_ITEM,
-                    os.path.join(packs_cache, "assorted_patches"),
-                    "assorted_patches",
-                    None,
-                ))
 
             total_jobs = max(1, len(jobs))
             for idx, (dl_item, dest_dir, label, local_arc) in enumerate(jobs):
@@ -1919,6 +2482,7 @@ class OStimLauncherApp:
                 force=reconvert,
                 cancel_event=self.cancel_event,
             )
+            self._bake_contacts(out_dir)
             self._emit("done", (out_dir, result))
 
         except convert_ostim.ConversionCancelled:
@@ -1932,6 +2496,8 @@ class OStimLauncherApp:
                 kind, payload = self.ui_queue.get_nowait()
                 if kind == "log":
                     self._append_log(str(payload))
+                elif kind == "import_done":
+                    self._on_import_done(payload)  # type: ignore
                 elif kind == "gh_release":
                     self.gh_release = payload  # type: ignore
                     self.gh_check_done = True

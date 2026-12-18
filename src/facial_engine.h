@@ -2,6 +2,7 @@
 // + 4-layer OStim facial expression resolver (override > event > gaze > underlying),
 // smooth per-ped interpolation, procedural blinking, lip-bite wave, vocal pulses & fallback GTA VI mood.
 #pragma once
+#include "diag_switch.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -23,11 +24,11 @@ namespace ostim {
 // ============================================================================
 //  Native Rockstar FaceEngine Lock-Free DOF Driver (crExpressions::ProcessAll)
 //  - Zero heap allocations, zero thread_local (.tls), pure-C SEH hot path
-//  - Supports up to 4 simultaneous actors (1P / 2P / 3P / 4P)
+//  - Supports up to 8 simultaneous actors (same limit as skel::kMaxActors)
 // ============================================================================
 namespace face_driver {
 
-static constexpr int      kMaxActors              = 4;
+static constexpr int      kMaxActors              = 8;  // must equal skel::kMaxActors (asserted in OStimGTA.cpp)
 static constexpr uint32_t kTrackFacialTranslation = 0x364D3BDBu;  // joaat("facialtranslation")
 static constexpr uint32_t kTrackGenericControl    = 0x2DEEFADDu;  // joaat("genericcontrol")
 static constexpr uint32_t kDofJawVec2             = 0xFFA72C3Eu;  // Vec2 [x, y], negative Y opens jaw
@@ -164,6 +165,41 @@ struct FacePose {
     }
 };
 
+// Facial layer resolved from data\facial expressions\*.json (see facial_expressions.h).
+// Weights are 0..1 per OStim slot; 0 = no JSON expression owns that slot, so the procedural mood is untouched.
+struct ExprLayer {
+    FacePose pose{};
+    float    wEmotion       = 0.0f;
+    float    wMouth         = 0.0f;
+    float    wLid           = 0.0f;
+    float    wBrow          = 0.0f;
+    float    wBall          = 0.0f;
+    float    eyePitch       = 0.0f;  // -1..1 (+up), same convention as lookPitch
+    float    eyeYaw         = 0.0f;  // -1..1 (+left), same convention as lookYaw
+    float    tongueOut      = 0.0f;
+    float    ballBeatsGaze  = 0.0f;  // 1 = eyes owned by an event/override expression (higher layer than scene gaze)
+
+    static ExprLayer lerp(const ExprLayer& a, const ExprLayer& b, float t) {
+        const float u = std::clamp(t, 0.0f, 1.0f);
+        auto m = [u](float x, float y) { return x + (y - x) * u; };
+        ExprLayer r{};
+        r.pose          = FacePose::lerp(a.pose, b.pose, u);
+        r.wEmotion      = m(a.wEmotion,      b.wEmotion);
+        r.wMouth        = m(a.wMouth,        b.wMouth);
+        r.wLid          = m(a.wLid,          b.wLid);
+        r.wBrow         = m(a.wBrow,         b.wBrow);
+        r.wBall         = m(a.wBall,         b.wBall);
+        r.eyePitch      = m(a.eyePitch,      b.eyePitch);
+        r.eyeYaw        = m(a.eyeYaw,        b.eyeYaw);
+        r.tongueOut     = m(a.tongueOut,     b.tongueOut);
+        r.ballBeatsGaze = m(a.ballBeatsGaze, b.ballBeatsGaze);
+        return r;
+    }
+};
+static constexpr float kExprBlend     = 0.60f;  // share of a JSON-owned slot; the rest keeps the procedural beat/breathing
+static constexpr float kExprKissMouth = 0.35f;  // kissing lips stay mostly sealed so mouths do not clip
+static constexpr float kExprUpdateMs  = 50.0f;  // script thread pushes expressions at 20 Hz
+
 struct ActorFaceParams {
     bool      isFemale       = true;
     FaceMood  curMood        = FaceMood::Idle;
@@ -176,6 +212,9 @@ struct ActorFaceParams {
     float     phaseOffset    = 0.0f;
     uint64_t  transitionMs   = 0;
     uint64_t  sceneStartMs   = 0;
+    ExprLayer exprPrev{};
+    ExprLayer exprCur{};
+    uint64_t  exprMs         = 0;
 };
 
 // Slot state: 0 = Inactive, 1 = Active, 2 = ResetPending (writes zeroed DOFs once on scene end)
@@ -247,12 +286,60 @@ inline void evalVocalPulse(const ActorFaceSlot& slot, uint64_t nowMs, float& out
     }
 }
 
+// Blends the JSON expression layer over a procedural mood pose.
+//  - oral givers keep the mood's mouth geometry untouched (jaw opening accuracy)
+//  - moan/climax/laugh pulses can be strengthened but never weakened by JSON; kiss pulses restore the mood's lips
+//  - lip-bite waves keep their closed mouth, blinks always win
+inline void applyExprLayer(FacePose& pose, const ExprLayer& e, FaceMood mood, float vocalEnv, VocalKind vocalKind, float blink) {
+    if (e.wEmotion + e.wMouth + e.wLid + e.wBrow <= 0.0f) return;
+    const bool  isOral = (mood == FaceMood::OralFemaleGiver || mood == FaceMood::OralMaleGiver);
+    const float kissK  = (vocalKind == VocalKind::Kiss) ? vocalEnv : 0.0f;
+    const float pulseK = (vocalKind == VocalKind::Kiss) ? 0.0f : vocalEnv;
+
+    const float biteK = std::clamp(1.0f - pose.lip_bite / 0.30f, 0.0f, 1.0f);
+    const float wMouth = isOral ? 0.0f
+                       : std::max(e.wMouth, 0.5f * e.wEmotion) * biteK *
+                             ((mood == FaceMood::Kiss) ? kExprKissMouth : kExprBlend);
+    const float wSmile = std::max(e.wEmotion, 0.5f * e.wMouth) * kExprBlend;
+    const float wLid   = e.wLid * kExprBlend;
+    const float wSqnt  = std::max(e.wLid, 0.5f * e.wEmotion) * kExprBlend;
+    const float wBrow  = std::max(e.wBrow, 0.5f * e.wEmotion) * kExprBlend;
+
+    auto mix = [](float m, float j, float w) { return m + (j - m) * std::clamp(w, 0.0f, 1.0f); };
+    auto mixPulse = [&](float m, float j, float w) {
+        const float r = mix(m, j, w);
+        const float strong = (std::fabs(r) >= std::fabs(m)) ? r : m;
+        return mix(mix(r, strong, pulseK), m, kissK);
+    };
+
+    pose.jaw_y           = mixPulse(pose.jaw_y,           e.pose.jaw_y,           wMouth);
+    pose.lip_funnel      = mixPulse(pose.lip_funnel,      e.pose.lip_funnel,      wMouth);
+    pose.lip_push        = mixPulse(pose.lip_push,        e.pose.lip_push,        wMouth);
+    pose.lip_pucker      = mixPulse(pose.lip_pucker,      e.pose.lip_pucker,      wMouth);
+    pose.mouth_stretch_l = mixPulse(pose.mouth_stretch_l, e.pose.mouth_stretch_l, wMouth);
+    pose.mouth_stretch_r = mixPulse(pose.mouth_stretch_r, e.pose.mouth_stretch_r, wMouth);
+    pose.upper_lip_part  = mixPulse(pose.upper_lip_part,  e.pose.upper_lip_part,  wMouth);
+    pose.lower_lip_part  = mixPulse(pose.lower_lip_part,  e.pose.lower_lip_part,  wMouth);
+    pose.mouth_shape_a   = mixPulse(pose.mouth_shape_a,   e.pose.mouth_shape_a,   wMouth);
+    pose.mouth_shape_b   = mixPulse(pose.mouth_shape_b,   e.pose.mouth_shape_b,   wMouth);
+    pose.lip_bite        = mix(pose.lip_bite, e.pose.lip_bite, wMouth);
+    pose.lip_seal        = mix(mix(pose.lip_seal, e.pose.lip_seal, wMouth), pose.lip_seal, kissK);
+    if (!isOral) pose.lip_smile = mixPulse(pose.lip_smile, e.pose.lip_smile, wSmile);
+    pose.cheek_lift      = mixPulse(pose.cheek_lift,      e.pose.cheek_lift,      wSmile);
+    pose.nose_tension    = mix(pose.nose_tension, e.pose.nose_tension, wSmile);
+    pose.eye_squint      = mix(pose.eye_squint,   e.pose.eye_squint,   wSqnt);
+    pose.brow_inner      = mix(pose.brow_inner,   e.pose.brow_inner,   wBrow);
+    pose.brow_furrow     = mix(pose.brow_furrow,  e.pose.brow_furrow,  wBrow);
+    pose.eye_lid         = std::clamp(std::min(mix(pose.eye_lid, e.pose.eye_lid, wLid), -blink), -1.0f, 0.0f);
+}
+
 inline FacePose evalMoodPose(const ActorFaceParams& p,
                              FaceMood mood,
                              float oralOpen,
                              float animT,
                              float vocalEnv,
-                             VocalKind vocalKind) {
+                             VocalKind vocalKind,
+                             const ExprLayer& expr = ExprLayer{}) {
     const bool  isFemale = p.isFemale;
     const float exc01    = std::clamp(p.excitement01, 0.0f, 1.0f);
     const float spdNorm  = std::clamp((p.speed - 0.6f) / 1.4f, 0.0f, 1.0f);
@@ -479,6 +566,8 @@ inline FacePose evalMoodPose(const ActorFaceParams& p,
     }
     }
 
+    applyExprLayer(pose, expr, mood, vocalEnv, vocalKind, blink);
+
     // Apply user facialIntensity scaling (preserve oral mouth geometry accuracy & full blinks)
     const float fi = std::clamp(p.intensity, 0.2f, 1.5f);
     if (std::fabs(fi - 1.0f) > 0.01f) {
@@ -515,7 +604,10 @@ inline FacePose evaluateActorPose(const ActorFaceSlot& slot, const ActorFacePara
     VocalKind vocalKind = VocalKind::None;
     evalVocalPulse(slot, nowMs, vocalEnv, vocalKind);
 
-    const FacePose target = evalMoodPose(p, p.curMood, p.curOralOpen, animT, vocalEnv, vocalKind);
+    const float exprT = (nowMs >= p.exprMs) ? static_cast<float>(nowMs - p.exprMs) / kExprUpdateMs : 1.0f;
+    const ExprLayer expr = ExprLayer::lerp(p.exprPrev, p.exprCur, exprT);
+
+    const FacePose target = evalMoodPose(p, p.curMood, p.curOralOpen, animT, vocalEnv, vocalKind, expr);
     if (p.prevMood == p.curMood && std::fabs(p.prevOralOpen - p.curOralOpen) < 0.005f) {
         return target;
     }
@@ -524,7 +616,7 @@ inline FacePose evaluateActorPose(const ActorFaceSlot& slot, const ActorFacePara
         return target;
     }
     const float alpha = smoothstep01(elapsedMs / kStageBlendMs);
-    const FacePose prev = evalMoodPose(p, p.prevMood, p.prevOralOpen, animT, vocalEnv, vocalKind);
+    const FacePose prev = evalMoodPose(p, p.prevMood, p.prevOralOpen, animT, vocalEnv, vocalKind, expr);
     return FacePose::lerp(prev, target, alpha);
 }
 
@@ -663,7 +755,7 @@ inline void dispatchExprProcessAll(uintptr_t frameProxy) {
 
 // Entry point invoked from hook_stub::expr_hook before crExpressions::ProcessAll (0x0011B580).
 inline void onExprProcessAll(uintptr_t frameProxy) {
-    if (g_liveSlots.load(std::memory_order_relaxed) <= 0) return;
+    if (g_liveSlots.load(std::memory_order_relaxed) <= 0 || diag::off(diag::kFace)) return;
     if (g_faults.load(std::memory_order_relaxed) >= 8u) return;
     __try {
         dispatchExprProcessAll(frameProxy);
@@ -692,7 +784,8 @@ inline void updateActor(int actorIdx,
                         float oralOpen,
                         float excitement01,
                         float speed,
-                        float intensity) {
+                        float intensity,
+                        const ExprLayer* expr = nullptr) {
     if (actorIdx < 0 || actorIdx >= kMaxActors) return;
     ActorFaceSlot& slot = g_slots[actorIdx];
 
@@ -715,6 +808,12 @@ inline void updateActor(int actorIdx,
     p.speed        = std::clamp(speed, 0.4f, 2.5f);
     p.intensity    = std::clamp(intensity, 0.2f, 1.5f);
     p.phaseOffset  = static_cast<float>(actorIdx) * 1.37f;
+
+    const ExprLayer newExpr = expr ? *expr : ExprLayer{};
+    const float exprT = (nowMs >= p.exprMs) ? static_cast<float>(nowMs - p.exprMs) / kExprUpdateMs : 1.0f;
+    p.exprPrev = wasActive ? ExprLayer::lerp(p.exprPrev, p.exprCur, exprT) : newExpr;
+    p.exprCur  = newExpr;
+    p.exprMs   = nowMs;
 
     const float clampedOral = std::clamp(oralOpen, 0.0f, 1.25f);
     if (!wasActive) {
@@ -842,7 +941,8 @@ public:
                               float lookYaw,
                               bool useNativeMood,
                               bool nativeFaceDriverActive = false,
-                              float targetOralJawExtra = 0.0f) {
+                              float targetOralJawExtra = 0.0f,
+                              const face_driver::ExprLayer* expr = nullptr) {
         FacialPoseOut out{};
         if (!ped.valid()) return out;
 
@@ -911,6 +1011,12 @@ public:
             const float evWeight = std::clamp(st.eventRemaining / 0.25f, 0.0f, 1.0f);
             chosen = blendPreset(base, ev, evWeight);
             exprIntensity = 0.80f + 0.30f * exc01 + 0.15f * spd01;
+        }
+
+        if (expr) {
+            const bool sceneGaze   = std::fabs(clampedLookPitch) > 0.02f || std::fabs(clampedLookYaw) > 0.02f;
+            const bool eventActive = !st.activeEventExpr.empty() && st.eventRemaining > 0.0f;
+            applyExprToPreset(chosen, *expr, isOralBias, eventActive, sceneGaze);
         }
 
         // Dynamic scaling by excitement, speed, and user facialIntensity multiplier
@@ -1134,6 +1240,22 @@ private:
         p.gazeWeight = a.gazeWeight * u + b.gazeWeight * t;
         p.moodHash   = (t >= 0.5f) ? b.moodHash : a.moodHash;
         return p;
+    }
+
+    // JSON expression layer -> coarse bone preset (eyes/tongue always; jaw/lids/brow only matter without the DOF hook).
+    static void applyExprToPreset(Preset& c, const face_driver::ExprLayer& e, bool isOral, bool eventActive, bool sceneGaze) {
+        auto mix = [](float a, float b, float w) { return a + (b - a) * std::clamp(w, 0.0f, 1.0f); };
+        const float wBall = e.wBall * (sceneGaze ? e.ballBeatsGaze : 1.0f);  // scene gaze outranks the underlying layer
+        c.eyePitch   = mix(c.eyePitch,   e.eyePitch, wBall);
+        c.eyeYaw     = mix(c.eyeYaw,     e.eyeYaw,   wBall);
+        c.gazeWeight = mix(c.gazeWeight, 0.15f,      wBall);
+        c.tongueOut  = std::max(c.tongueOut, e.tongueOut);
+        if (!isOral) {
+            const float jaw = mix(c.jawOpen, -e.pose.jaw_y, e.wMouth * face_driver::kExprBlend);
+            c.jawOpen = eventActive ? std::max(c.jawOpen, jaw) : jaw;
+        }
+        c.blink = mix(c.blink, -e.pose.eye_lid,   e.wLid  * face_driver::kExprBlend);
+        c.brow  = mix(c.brow,  e.pose.brow_inner, e.wBrow * face_driver::kExprBlend);
     }
 
     static std::string normalizeExprName(const std::string& raw) {

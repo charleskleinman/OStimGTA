@@ -51,9 +51,14 @@ struct OStimConfig {
     bool  resetPositionOnEnd    = true;
     bool  autoScaleActors       = true;
     bool  enableContactIK       = true;
+    bool  useContactTracks      = true;   // baked hand contacts (data\\contact_tracks.bin), incl. solo self-touch
+    bool  enableHeadIK          = true;   // neck/head IK: lips meet their kiss/oral target
+    bool  enableLegIK           = true;   // leg IK: planted feet stay planted
     float npcSearchRadius       = 12.0f;  // meters (4.0 .. 40.0)
     float furnitureSearchRadius = 6.0f;   // meters (2.0 .. 20.0)
     bool  autoUseFurniture      = false;
+    bool  enablePenetrationAim  = true;   // vaginal/anal scenes: aim at the partner on top of the scene's bend
+    float maxPartnerScaleChange = 0.08f;  // auto-scale: max partner resize relative to original size (0.0 .. 0.25)
 
     // ---- Undressing ----
     bool  autoUndress           = true;
@@ -61,6 +66,7 @@ struct OStimConfig {
     bool  partialUndressing     = true;
     bool  applyAnatomy          = true;
     bool  redressOnEnd          = true;
+    bool  noDirt                = true;   // keep scene actors clean: wash env dirt + blood (start, each stage, every 1 s, end)
 
     // ---- Appearance ----
     bool             rememberAppearance = false;
@@ -98,6 +104,7 @@ struct OStimConfig {
     bool  enableFacial    = true;
     bool  useNativeMood   = true;
     float facialIntensity = 1.0f;   // 0.2 .. 1.5
+    bool  useJsonExpressions = true;  // data\facial expressions\*.json; false = built-in presets only
 
     // ---- Camera ----
     bool  freeCamAutoOnStart = false;
@@ -110,6 +117,12 @@ struct OStimConfig {
     bool  matchBarColorToGender = false;
     bool  showKeyHints          = true;
 
+    // ---- Compatibility (debug / unknown game builds; not touched by resetGameplayDefaults) ----
+    bool  allowSignatureResolve = false;  // run on an unknown game build if all core addresses are found
+    bool  dumpSignatureBytes    = false;  // known build only: write OStimGTA_signature_bytes.txt once
+    int   hairClothFix          = 0;      // 0 = off, 1 = log only, 2 = feed the scene pose to hair/cloth colliders (see cloth_pose_hook.h)
+    bool  poseRecord            = false;  // debug: record the player's helper bones outside scenes to OStimGTA_pose_rec.csv
+
     // Resets all gameplay/UI settings to defaults without wiping custom keybindings or paths.
     void resetGameplayDefaults() {
         const OStimConfig def{};
@@ -117,15 +130,21 @@ struct OStimConfig {
         resetPositionOnEnd          = def.resetPositionOnEnd;
         autoScaleActors             = def.autoScaleActors;
         enableContactIK             = def.enableContactIK;
+        useContactTracks            = def.useContactTracks;
+        enableHeadIK                = def.enableHeadIK;
+        enableLegIK                 = def.enableLegIK;
         npcSearchRadius             = def.npcSearchRadius;
         furnitureSearchRadius       = def.furnitureSearchRadius;
         autoUseFurniture            = def.autoUseFurniture;
+        enablePenetrationAim        = def.enablePenetrationAim;
+        maxPartnerScaleChange       = def.maxPartnerScaleChange;
 
         autoUndress                 = def.autoUndress;
         undressAtStart              = def.undressAtStart;
         partialUndressing           = def.partialUndressing;
         applyAnatomy                = def.applyAnatomy;
         redressOnEnd                = def.redressOnEnd;
+        noDirt                      = def.noDirt;
 
         rememberAppearance          = def.rememberAppearance;
         defaultFemale               = def.defaultFemale;
@@ -158,6 +177,7 @@ struct OStimConfig {
         enableFacial                = def.enableFacial;
         useNativeMood               = def.useNativeMood;
         facialIntensity             = def.facialIntensity;
+        useJsonExpressions          = def.useJsonExpressions;
 
         freeCamAutoOnStart          = def.freeCamAutoOnStart;
         freeCamStartOrbit           = def.freeCamStartOrbit;
@@ -483,9 +503,14 @@ struct OStimConfig {
                 else if (key == "RESETPOSITIONONEND")    resetPositionOnEnd    = parseBool(val, resetPositionOnEnd);
                 else if (key == "AUTOSCALEACTORS")       autoScaleActors       = parseBool(val, autoScaleActors);
                 else if (key == "ENABLECONTACTIK")       enableContactIK       = parseBool(val, enableContactIK);
+                else if (key == "USECONTACTTRACKS")      useContactTracks      = parseBool(val, useContactTracks);
+                else if (key == "ENABLEHEADIK")          enableHeadIK          = parseBool(val, enableHeadIK);
+                else if (key == "ENABLELEGIK")           enableLegIK           = parseBool(val, enableLegIK);
                 else if (key == "NPCSEARCHRADIUS")       npcSearchRadius       = parseFloat(val, npcSearchRadius, 4.0f, 40.0f);
                 else if (key == "FURNITURESEARCHRADIUS") furnitureSearchRadius = parseFloat(val, furnitureSearchRadius, 2.0f, 20.0f);
                 else if (key == "AUTOUSEFURNITURE")      autoUseFurniture      = parseBool(val, autoUseFurniture);
+                else if (key == "ENABLEPENETRATIONAIM")  enablePenetrationAim  = parseBool(val, enablePenetrationAim);
+                else if (key == "MAXPARTNERSCALECHANGE") maxPartnerScaleChange = parseFloat(val, maxPartnerScaleChange, 0.0f, 0.25f);
                 // Backward-compatible legacy keys from older OStimGTA.ini
                 else if (key == "AUTOUNDRESS")           autoUndress           = parseBool(val, autoUndress);
                 else if (key == "APPLYANATOMY")          applyAnatomy          = parseBool(val, applyAnatomy);
@@ -497,6 +522,7 @@ struct OStimConfig {
                 else if (key == "PARTIALUNDRESSING") partialUndressing = parseBool(val, partialUndressing);
                 else if (key == "APPLYANATOMY")      applyAnatomy      = parseBool(val, applyAnatomy);
                 else if (key == "REDRESSONEND")      redressOnEnd      = parseBool(val, redressOnEnd);
+                else if (key == "NODIRT")            noDirt            = parseBool(val, noDirt);
             } else if (section == "APPEARANCE") {
                 if      (key == "REMEMBERAPPEARANCE") rememberAppearance         = parseBool(val, rememberAppearance);
                 else if (key == "FEMALENIPPLES")      defaultFemale.nipples      = parseBool(val, defaultFemale.nipples);
@@ -534,6 +560,7 @@ struct OStimConfig {
                 if      (key == "ENABLEFACIAL")    enableFacial    = parseBool(val, enableFacial);
                 else if (key == "USENATIVEMOOD")   useNativeMood   = parseBool(val, useNativeMood);
                 else if (key == "FACIALINTENSITY") facialIntensity = parseFloat(val, facialIntensity, 0.2f, 1.5f);
+                else if (key == "USEJSONEXPRESSIONS") useJsonExpressions = parseBool(val, useJsonExpressions);
             } else if (section == "CAMERA") {
                 if      (key == "FREECAMAUTOONSTART") freeCamAutoOnStart = parseBool(val, freeCamAutoOnStart);
                 else if (key == "FREECAMSTARTORBIT")  freeCamStartOrbit  = parseBool(val, freeCamStartOrbit);
@@ -543,6 +570,11 @@ struct OStimConfig {
                 if      (key == "SHOWEXCITEMENTBARS")    showExcitementBars    = parseBool(val, showExcitementBars);
                 else if (key == "MATCHBARCOLORTOGENDER") matchBarColorToGender = parseBool(val, matchBarColorToGender);
                 else if (key == "SHOWKEYHINTS")          showKeyHints          = parseBool(val, showKeyHints);
+            } else if (section == "COMPATIBILITY") {
+                if      (key == "ALLOWSIGNATURERESOLVE") allowSignatureResolve = parseBool(val, allowSignatureResolve);
+                else if (key == "DUMPSIGNATUREBYTES")    dumpSignatureBytes    = parseBool(val, dumpSignatureBytes);
+                else if (key == "HAIRCLOTHFIX")          hairClothFix          = parseInt(val, hairClothFix, 0, 2);
+                else if (key == "POSERECORD")            poseRecord            = parseBool(val, poseRecord);
             } else if (section == "PATHS") {
                 if (key == "DATADIR") configuredDataDir = val;
             }
@@ -584,8 +616,14 @@ struct OStimConfig {
         f << "[Gameplay]\n";
         f << "language="              << (language[0] ? language : "auto") << "\n";
         f << "resetPositionOnEnd="    << bstr(resetPositionOnEnd) << "\n";
+        f << "enablePenetrationAim="  << bstr(enablePenetrationAim) << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(maxPartnerScaleChange, 0.0f, 0.25f));
+        f << "maxPartnerScaleChange=" << fbuf << "\n";
         f << "autoScaleActors="       << bstr(autoScaleActors)    << "\n";
         f << "enableContactIK="       << bstr(enableContactIK)    << "\n";
+        f << "useContactTracks="      << bstr(useContactTracks)   << "\n";
+        f << "enableHeadIK="          << bstr(enableHeadIK)       << "\n";
+        f << "enableLegIK="           << bstr(enableLegIK)        << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(npcSearchRadius, 4.0f, 40.0f));
         f << "npcSearchRadius="       << fbuf << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(furnitureSearchRadius, 2.0f, 20.0f));
@@ -597,7 +635,8 @@ struct OStimConfig {
         f << "undressAtStart="    << bstr(undressAtStart)    << "\n";
         f << "partialUndressing=" << bstr(partialUndressing) << "\n";
         f << "applyAnatomy="      << bstr(applyAnatomy)      << "\n";
-        f << "redressOnEnd="      << bstr(redressOnEnd)      << "\n\n";
+        f << "redressOnEnd="      << bstr(redressOnEnd)      << "\n";
+        f << "noDirt="            << bstr(noDirt)            << " ; keep scene actors clean (wash ground dirt + blood; tattoos/makeup/wetness untouched)\n\n";
 
         {
             FemaleAppearance fem = defaultFemale;
@@ -659,7 +698,8 @@ struct OStimConfig {
         f << "enableFacial="  << bstr(enableFacial)  << "\n";
         f << "useNativeMood=" << bstr(useNativeMood) << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(facialIntensity, 0.2f, 1.5f));
-        f << "facialIntensity=" << fbuf << "\n\n";
+        f << "facialIntensity=" << fbuf << "\n";
+        f << "useJsonExpressions=" << bstr(useJsonExpressions) << "\n\n";
 
         f << "[Camera]\n";
         f << "freeCamAutoOnStart=" << bstr(freeCamAutoOnStart) << "\n";
@@ -673,6 +713,12 @@ struct OStimConfig {
         f << "showExcitementBars="    << bstr(showExcitementBars)    << "\n";
         f << "matchBarColorToGender=" << bstr(matchBarColorToGender) << "\n";
         f << "showKeyHints="          << bstr(showKeyHints)          << "\n\n";
+
+        f << "[Compatibility]\n";
+        f << "allowSignatureResolve=" << bstr(allowSignatureResolve) << " ; RISKY: run on an unknown game build if all core addresses are found\n";
+        f << "dumpSignatureBytes="    << bstr(dumpSignatureBytes)    << " ; debug: write OStimGTA_signature_bytes.txt once (known build only)\n";
+        f << "hairClothFix="          << hairClothFix                << " ; EXPERIMENTAL: hair sinking through the head: 0 = off, 1 = log only (changes nothing), 2 = fix\n";
+        f << "poseRecord="            << bstr(poseRecord)            << " ; debug: record helper bones outside scenes to OStimGTA_pose_rec.csv\n\n";
 
         f << "[Paths]\n";
         f << "; Leave empty to auto-detect (<dllDir>\\OStimGTA, then dev fallback)\n";

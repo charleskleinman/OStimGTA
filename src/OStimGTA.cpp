@@ -1,4 +1,4 @@
-// src/OStimGTA.cpp — OStimGTA.asi (Release 1.0) for Grand Theft Auto VI (1.0.2.1 / VODKA / ViceHook)
+// src/OStimGTA.cpp — OStimGTA.asi (v2.0.0) for Grand Theft Auto VI (1.0.2.1 / VODKA / ViceHook)
 //
 // Architecture:
 //   - Fiber 1 (scriptMain): Config/Graph/Audio/Alignment loading, OStimThread simulation,
@@ -46,6 +46,9 @@
 #include "i18n.h"
 #include "oanim.h"
 #include "skeleton_engine.h"
+#include "cloth_pose_hook.h"
+#include "smh_hooks.h"
+#include <unordered_map>
 #include "json_mini.h"
 #include "ostim_graph.h"
 #include "ostim_alignment.h"
@@ -55,6 +58,7 @@
 #include "saved_characters.h"
 #include "undress_metaped.h"
 #include "facial_engine.h"
+#include "facial_expressions.h"
 #include "audio_engine.h"
 #include "ui_overlay.h"
 
@@ -131,6 +135,9 @@ static OStimThread                  g_thread;
 static FreeCam                      g_freeCam;
 static SceneZoomCam                 g_sceneZoomCam;
 static FacialEngine                 g_facial;
+static face_expr::Library           g_exprLib;
+static face_expr::Director          g_exprDirector;
+static_assert(face_driver::kMaxActors == skel::kMaxActors, "face and skeleton actor limits must match");
 static AudioEngine                  g_audio;
 static ui::UiOverlay                g_ui;
 
@@ -249,7 +256,7 @@ static bool kbFilterCustomPred(int vk) {
         if (g_searchMenuOpen.load(std::memory_order_relaxed)) {
             if (vk == 'Q' || vk == 'E' || vk == 'F' || vk == VK_OEM_2 || vk == VK_TAB ||
                 vk == VK_DELETE || vk == VK_PRIOR || vk == VK_NEXT ||
-                vk == VK_HOME || vk == VK_END) {
+                vk == VK_HOME || vk == VK_END || vk == 'R' || vk == 'X') {
                 return true;
             }
         }
@@ -433,6 +440,13 @@ static void buildSceneCatalog() {
         ev.actorCount    = n->actorCount();
         ev.furnitureType = n->furnitureType;
         ev.categoryMask  = classifySceneCategories(*n);
+        ev.searchKey     = scene_search::buildKey(ev.name, n->fileStem.empty() ? n->id : n->fileStem, ev.modpack);
+        if (n->seqPos > 0 && n->seqLen >= 2) {
+            ev.seqPos = n->seqPos;
+            ev.seqLen = n->seqLen;
+            ev.stage  = (n->seqPos == 1) ? ui::SceneStage::FIRST
+                      : (n->seqPos >= n->seqLen) ? ui::SceneStage::LAST : ui::SceneStage::MIDDLE;
+        }
         ++packCounts[ev.modpack];
         catalog->push_back(std::move(ev));
     }
@@ -473,11 +487,57 @@ static void buildSceneCatalog() {
         ev.packIndex = (it != packIdxMap.end()) ? it->second : 0;
     }
 
+    // Ordered "Next" sequences (GraphTable::linkSequences): scenes of one sequence share a name; keep them together
+    // and in order (X-1, X-2, ...). seqHeadIdx temporarily holds the pre-sort index of the first scene as group key.
+    std::unordered_map<std::string, int> idxOf;
+    idxOf.reserve(catalog->size() * 2 + 4);
+    for (size_t i = 0; i < catalog->size(); ++i) idxOf[(*catalog)[i].sceneId] = static_cast<int>(i);
+    for (ui::SceneEntryView& ev : *catalog) {
+        const SceneNode* n = (ev.seqPos > 0) ? g_graph.findNode(ev.sceneId) : nullptr;
+        auto it = n ? idxOf.find(n->seqHead) : idxOf.end();
+        ev.seqHeadIdx = (it != idxOf.end()) ? it->second : -1;
+    }
     std::sort(catalog->begin(), catalog->end(),
               [](const ui::SceneEntryView& a, const ui::SceneEntryView& b) {
                   if (a.actorCount != b.actorCount) return a.actorCount < b.actorCount;
-                  return a.name < b.name;
+                  if (a.name != b.name) return a.name < b.name;
+                  if (a.seqHeadIdx != b.seqHeadIdx) return a.seqHeadIdx < b.seqHeadIdx;
+                  if (a.seqPos != b.seqPos) return a.seqPos < b.seqPos;
+                  return a.sceneId < b.sceneId;
               });
+    idxOf.clear();
+    for (size_t i = 0; i < catalog->size(); ++i) idxOf[(*catalog)[i].sceneId] = static_cast<int>(i);
+    int stageCounts[4] = {};
+    std::map<std::string, std::pair<int, int>> orderedPerPack;  // pack -> (ordered, total)
+    for (ui::SceneEntryView& ev : *catalog) {
+        ev.seqHeadIdx = -1;
+        ev.seqNextIdx = -1;
+        const SceneNode* n = (ev.seqPos > 0) ? g_graph.findNode(ev.sceneId) : nullptr;
+        if (n != nullptr) {
+            auto h = idxOf.find(n->seqHead);
+            auto x = n->seqNext.empty() ? idxOf.end() : idxOf.find(n->seqNext);
+            ev.seqHeadIdx = (h != idxOf.end()) ? h->second : -1;
+            ev.seqNextIdx = (x != idxOf.end()) ? x->second : -1;
+        }
+        if (ev.seqHeadIdx < 0) {  // sequence head missing from the catalog: treat the scene as unordered
+            ev.stage  = ui::SceneStage::ALL;
+            ev.seqPos = 0;
+            ev.seqLen = 0;
+        }
+        ++stageCounts[static_cast<int>(ev.stage) & 3];
+        auto& pp = orderedPerPack[ev.modpack];
+        ++pp.second;
+        if (ev.stage != ui::SceneStage::ALL) ++pp.first;
+    }
+    std::string perPack;
+    for (const auto& kv : orderedPerPack) {
+        if (!perPack.empty()) perPack += ", ";
+        perPack += kv.first + "=" + std::to_string(kv.second.first) + "/" + std::to_string(kv.second.second);
+    }
+    logf("Scene order: %zu Next-sequences, first=%d middle=%d last=%d, unordered=%d; ordered per pack: %s",
+         g_graph.loadStats().sequences, stageCounts[1], stageCounts[2], stageCounts[3], stageCounts[0],
+         perPack.c_str());
+
     g_sceneCatalog   = std::move(catalog);
     g_availablePacks = std::move(packs);
 }
@@ -639,6 +699,13 @@ static bool ensurePoseHookReady() {
     face_driver::setEnabled(g_cfg.enableFacial && g_cfg.useNativeMood && g_exprHookOk);
     logf("SkeletonPose hook installed lazily (chained=%d hairCol=%d expr=%d exprChained=%d)",
          chained ? 1 : 0, hairColOk ? 1 : 0, exprOk ? 1 : 0, exprChained ? 1 : 0);
+    if (g_cfg.hairClothFix > 0) {
+        logf("HairCloth: hairClothFix=%d, active mode=%d (0 = hook refused)", g_cfg.hairClothFix,
+             cloth::installForEngine(g_cfg.hairClothFix));
+    }
+    // Strand-hair bbox/sim hooks (smh_hooks.h): no effect on the pubic hair (a game limitation); being tested on the
+    // head-hair bald patch. Ctrl+Shift+F10 switches them.
+    // Not installed: the head-hair bald patch is visible outside scenes too (vanilla game, 2026-12-18).
     return true;
 }
 
@@ -671,6 +738,285 @@ static void dumpPlayerSkeleton() {
     }
 }
 
+// Ctrl+Shift+F8: records the game's own local transforms of pelvis/thigh/arm helper bones on the player, outside
+// scenes, 10 times a second for up to 180 s, to OStimGTA_pose_rec.csv. Used to learn how RAGE expressions drive the
+// RB_/BM_/MH_ helpers that lockSoftTissueBones pins to bind during scenes.
+// Bone probe: Ctrl+Shift+F9 steps through bone groups; the current group is lifted 6 cm in scenes.
+static void tickBoneProbe() {
+    struct Group { const char* label; const char* pat[6]; };
+    static const Group kGroups[] = {
+        {"OFF", {}},
+        {"BM_pelvis* (front/rear/L/R)", {"bm_pelvis", "bm_l_pelvis", "bm_r_pelvis"}},
+        {"MH_*Hip*", {"mh_l_hip", "mh_r_hip"}},
+        {"GM_L01_C_Pelvis*", {"gm_l01_c_pelvis"}},
+        {"GM_U01_C_Pelvis*", {"gm_u01_c_pelvis"}},
+        {"GM_L01 thighs", {"gm_l01_l_thigh", "gm_l01_r_thigh"}},
+        {"RB_*Thigh*/RB_*Hip", {"rb_l_thigh", "rb_r_thigh", "rb_l_hip", "rb_r_hip"}},
+        {"BM/MH butt", {"bm_l_butt", "bm_r_butt", "mh_l_butt", "mh_r_butt"}},
+        {"SKEL_Pelvis only", {"=skel_pelvis"}},
+        {"SEC_* (all)", {"sec_"}},
+        {"GM_* (all others)", {"gm_"}},
+        {"head helpers (PH/FACIAL/MH head)", {"ph_head", "mh_head", "facial_", "fb_"}},
+    };
+    constexpr int kN = static_cast<int>(sizeof(kGroups) / sizeof(kGroups[0]));
+    static int  cur = 0;
+    static bool wasDown = false;
+    const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
+                      (GetAsyncKeyState(VK_F9) & 0x8000);
+    const bool pressed = down && !wasDown;
+    wasDown = down;
+    if (!pressed) return;
+    cur = (cur + 1) % kN;
+    skel::g_boneProbe.skelObj.store(0, std::memory_order_release);
+    if (cur == 0) { showNotification("Щуп костей: выкл"); logf("BoneProbe: off"); return; }
+    skel::SkelView sv{};
+    std::vector<skel::BoneInfo> all;
+    if (!skel::openSkeleton(nat::playerPedId(), sv) || !skel::readFullBindPose(sv, all)) {
+        showNotification("Щуп: скелет игрока не найден");
+        return;
+    }
+    int c = 0, slotless = 0;
+    std::string names, missing;
+    for (const skel::BoneInfo& bi : all) {
+        std::string lo = bi.name;
+        for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        bool hit = false;
+        for (const char* p : kGroups[cur].pat) {
+            if (!p) break;
+            if (p[0] == '=') hit = hit || lo == (p + 1);
+            else hit = hit || lo.rfind(p, 0) == 0;
+        }
+        if (!hit) continue;
+        if (bi.slotIndex < 0 || bi.slotIndex >= sv.n) { ++slotless; missing += " " + bi.name; continue; }
+        if (c >= 96) break;
+        skel::g_boneProbe.slot[c++] = static_cast<int16_t>(bi.slotIndex);
+        names += " " + bi.name;
+    }
+    skel::g_boneProbe.count.store(c, std::memory_order_release);
+    skel::g_boneProbe.skelObj.store(sv.obj, std::memory_order_release);
+    char msg[256];
+    std::snprintf(msg, sizeof(msg), "Щуп %d/%d: %s (%d костей, %d без слота)", cur, kN - 1, kGroups[cur].label, c, slotless);
+    showNotification(msg);
+    logf("BoneProbe %d: %s | moved:%s | no slot:%s", cur, kGroups[cur].label, names.c_str(), missing.c_str());
+}
+
+// Anatomy equipped on one actor is still streaming for a while; equipping another actor in that window (adding or
+// swapping a scene member) can leave the first one's nipples/areolas never loaded. Re-apply those recent actors.
+static std::unordered_map<uint64_t, ULONGLONG> g_anatomyAtMs;
+static void noteAnatomy(Ped ped) { g_anatomyAtMs[ped.a] = GetTickCount64(); }
+static void refreshRecentAnatomy(Ped newPed) {
+    if (!g_cfg.applyAnatomy) return;
+    const ULONGLONG now = GetTickCount64();
+    const auto actors = g_thread.actors();  // copy: re-applying waits
+    for (const auto& a : actors) {
+        if (a.ped == newPed || !a.undressed || !nat::doesEntityExist(a.ped)) continue;
+        const auto it = g_anatomyAtMs.find(a.ped.a);
+        if (it == g_anatomyAtMs.end() || now - it->second > 20000ULL) continue;
+        logf("Anatomy: re-applying ped %016llX (equipped %llu ms before a scene member change)",
+             static_cast<unsigned long long>(a.ped.a), static_cast<unsigned long long>(now - it->second));
+        applyPedAppearanceLive(a.ped, a.isFemale, a.isPlayer, a.femaleApp, a.maleApp);
+        noteAnatomy(a.ped);
+    }
+}
+
+static void tickPoseRecorder(ULONGLONG nowMs) {
+    // Every SKEL_/RB_/BM_/MH_/GM_/SEC_ bone of the player (facial FB_/FACIAL_ and props left out).
+    static bool      wasDown = false, on = false;
+    static ULONGLONG startMs = 0, nextMs = 0;
+    static FILE*     f       = nullptr;
+    static std::vector<int> slots;
+    static int       rows    = 0;
+    static FILE*     fc      = nullptr;  // collider recording
+    static uint32_t  lastColFrame = 0;
+    static std::vector<std::string> colBoneNames;
+
+    const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
+                      (GetAsyncKeyState(VK_F8) & 0x8000);
+    // With poseRecord=true in the ini the recording also starts by itself, once, 10 s after a female player is readable.
+    static bool      autoDone  = false;
+    static ULONGLONG autoReady = 0;
+    bool autoStart = false;
+    if (g_cfg.poseRecord && !autoDone && !on && !g_thread.isActive()) {
+        skel::SkelView probe{};
+        const Ped pp = nat::playerPedId();
+        if (g_engineReady && nat::doesEntityExist(pp) && !nat::isPedMale(pp) && skel::openSkeleton(pp, probe)) {
+            if (autoReady == 0) autoReady = nowMs;
+            if (nowMs - autoReady >= 10000ULL) { autoStart = true; autoDone = true; }
+        } else {
+            autoReady = 0;
+        }
+    }
+    const bool pressed = (down && !wasDown) || autoStart;
+    wasDown = down;
+    if (down && !on) logf("PoseRec: key seen");
+
+    auto stop = [&](const char* why) {
+        hair::g_colRec.cped.store(0, std::memory_order_release);
+        if (fc) std::fclose(fc);
+        fc = nullptr;
+        if (f) std::fclose(f);
+        f  = nullptr;
+        on = false;
+        logf("PoseRec: stopped (%s), rows=%d", why, rows);
+        showNotification(("Запись поз остановлена: " + std::to_string(rows) + " строк").c_str());
+    };
+
+    if (pressed && on) { stop("key"); return; }
+    if (pressed && !on) {
+        if (!g_engineReady || g_thread.isActive() || g_dllDir.empty()) {
+            showNotification("Запись поз: только вне сцены");
+            return;
+        }
+        const Ped player = nat::playerPedId();
+        skel::SkelView sv{};
+        if (!nat::doesEntityExist(player) || !skel::openSkeleton(player, sv)) {
+            showNotification("Запись поз: скелет игрока не найден");
+            return;
+        }
+        const std::string path = g_dllDir + "\\OStimGTA_pose_rec.csv";
+        if (fopen_s(&f, path.c_str(), "w") != 0) f = nullptr;
+        if (!f) { showNotification("Запись поз: не удалось открыть файл"); return; }
+        std::fprintf(f, "ms");
+        std::vector<skel::BoneInfo> all;
+        slots.clear();
+        if (skel::readFullBindPose(sv, all)) {
+            for (const skel::BoneInfo& bi : all) {
+                std::string lo = bi.name;
+                for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                const bool want = lo.rfind("skel_", 0) == 0 || lo.rfind("rb_", 0) == 0 || lo.rfind("bm_", 0) == 0 ||
+                                  lo.rfind("mh_", 0) == 0 || lo.rfind("gm_", 0) == 0 || lo.rfind("sec_", 0) == 0;
+                if (!want || bi.slotIndex < 0 || bi.slotIndex >= sv.n) continue;
+                slots.push_back(bi.slotIndex);
+                const char* nm = lo.c_str();
+                std::fprintf(f, ",%s.qx,%s.qy,%s.qz,%s.qw,%s.tx,%s.ty,%s.tz", nm, nm, nm, nm, nm, nm, nm);
+            }
+        }
+        const int found = static_cast<int>(slots.size());
+
+        // Hair colliders + skeleton object-space bones, both read inside the hair hook (same instant).
+        {
+            hair::ColRec& cr = hair::g_colRec;
+            cr.cped.store(0, std::memory_order_release);
+            cr.boneCount = 0;
+            colBoneNames.clear();
+            for (const skel::BoneInfo& bi : all) {
+                std::string lo = bi.name;
+                for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (lo.rfind("skel_", 0) != 0 || lo.find("finger") != std::string::npos || lo.find("toe") != std::string::npos) continue;
+                if (bi.slotIndex < 0 || bi.slotIndex >= sv.n || cr.boneCount >= hair::ColRec::kMaxBones) continue;
+                cr.boneSlot[cr.boneCount++] = static_cast<int16_t>(bi.slotIndex);
+                colBoneNames.push_back(lo);
+            }
+            cr.skelBuf = sv.buf;
+            cr.nSlots  = sv.n;
+            cr.comps   = 0;
+            const std::string cpath = g_dllDir + "\\OStimGTA_collider_rec.csv";
+            if (fopen_s(&fc, cpath.c_str(), "w") != 0) fc = nullptr;
+            if (fc) {
+                std::fprintf(fc, "ms,comp,count");
+                for (int c = 0; c < hair::ColRec::kMaxCols; ++c)
+                    std::fprintf(fc, ",c%d.type,c%d.s0,c%d.s1,c%d.s2,c%d.px,c%d.py,c%d.pz,c%d.qx,c%d.qy,c%d.qz,c%d.qw", c, c, c, c, c, c, c, c, c, c, c);
+                for (const std::string& nm : colBoneNames)
+                    std::fprintf(fc, ",%s.qx,%s.qy,%s.qz,%s.qw,%s.px,%s.py,%s.pz", nm.c_str(), nm.c_str(), nm.c_str(), nm.c_str(), nm.c_str(), nm.c_str(), nm.c_str());
+                std::fprintf(fc, "\n");
+                lastColFrame = cr.frame;
+                cr.cped.store(skel::resolvePed(player), std::memory_order_release);
+            }
+        }
+        const int kN    = static_cast<int>(all.size());
+        std::fprintf(f, "\n");
+        on = true; rows = 0; startMs = nowMs; nextMs = nowMs;
+        logf("PoseRec: started, %d/%d bones -> %s", found, kN, path.c_str());
+        showNotification(("Запись поз началась (" + std::to_string(found) + " костей). Ctrl+Shift+F8 — стоп").c_str());
+        return;
+    }
+    if (!on) return;
+    if (g_thread.isActive()) { stop("scene started"); return; }
+    if (nowMs - startMs > 180000ULL) { stop("180 s"); return; }
+    if (nowMs < nextMs) return;
+    nextMs = nowMs + 150ULL;
+
+    if (fc) {
+        hair::ColRec& cr = hair::g_colRec;
+        const uint32_t s0 = cr.seq.load(std::memory_order_acquire);
+        if ((s0 & 1u) == 0 && cr.frame != lastColFrame) {
+            static hair::Collider cols[hair::ColRec::kMaxComps][hair::ColRec::kMaxCols];
+            static float bones[hair::ColRec::kMaxBones][8];
+            int counts[hair::ColRec::kMaxComps] = {};
+            const int comps = std::min(cr.comps, hair::ColRec::kMaxComps);
+            std::memcpy(cols, cr.cols, sizeof(cols));
+            std::memcpy(bones, cr.bones, sizeof(bones));
+            std::memcpy(counts, cr.colCount, sizeof(counts));
+            const uint32_t fr = cr.frame;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (cr.seq.load(std::memory_order_relaxed) == s0) {
+                lastColFrame = fr;
+                for (int ci = 0; ci < comps; ++ci) {
+                    std::fprintf(fc, "%llu,%d,%d", static_cast<unsigned long long>(nowMs - startMs), ci, counts[ci]);
+                    for (int c = 0; c < hair::ColRec::kMaxCols; ++c) {
+                        if (c >= counts[ci]) { std::fprintf(fc, ",,,,,,,,,,,"); continue; }
+                        const hair::Collider& k = cols[ci][c];
+                        std::fprintf(fc, ",%u,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f", k.typeBits & 0x3Fu, k.shape[0], k.shape[1],
+                                     k.shape[2], k.pos[0], k.pos[1], k.pos[2], k.rot[0], k.rot[1], k.rot[2], k.rot[3]);
+                    }
+                    for (size_t b = 0; b < colBoneNames.size(); ++b)
+                        std::fprintf(fc, ",%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f", bones[b][0], bones[b][1], bones[b][2], bones[b][3],
+                                     bones[b][4], bones[b][5], bones[b][6]);
+                    std::fprintf(fc, "\n");
+                }
+            }
+        }
+    }
+
+    skel::SkelView sv{};
+    if (!skel::openSkeleton(nat::playerPedId(), sv)) return;
+    std::fprintf(f, "%llu", static_cast<unsigned long long>(nowMs - startMs));
+    for (size_t i = 0; i < slots.size(); ++i) {
+        float v[8] = {};
+        if (slots[i] >= sv.n || !hooks::guardedPeek(sv.buf + static_cast<size_t>(slots[i]) * 48, v, sizeof(v))) {
+            std::fprintf(f, ",,,,,,,");
+            continue;
+        }
+        std::fprintf(f, ",%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f", v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+    }
+    std::fprintf(f, "\n");
+    ++rows;
+}
+
+// Writes the skeleton dump once when the file is missing (the offline animation audit reads it).
+// At most one attempt per load: waits for a player skeleton that stayed readable for 5 s, outside scenes.
+static void tickAutoSkeletonDump(ULONGLONG nowMs) {
+    static bool        s_done       = false;
+    static ULONGLONG   s_nextMs     = 0;
+    static ULONGLONG   s_readySince = 0;
+    if (s_done || !g_engineReady || nowMs < s_nextMs) return;
+    s_nextMs = nowMs + 1000ULL;
+
+    const std::string outPath = g_dllDir + "\\OStimGTA_skeleton_dump.json";
+    if (g_dllDir.empty() || GetFileAttributesA(outPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        s_done = true;
+        return;
+    }
+    const Ped player = nat::playerPedId();
+    skel::SkelView sv{};
+    if (g_thread.isActive() || !nat::doesEntityExist(player) || !skel::openSkeleton(player, sv)) {
+        s_readySince = 0;
+        return;
+    }
+    if (s_readySince == 0) s_readySince = nowMs;
+    if (nowMs - s_readySince < 5000ULL) return;
+
+    s_done = true;
+    const std::string tmpPath = outPath + ".tmp";
+    int boneCount = 0;
+    if (skel::dumpSkeletonToJson(player, tmpPath, &boneCount) && MoveFileExA(tmpPath.c_str(), outPath.c_str(), 0)) {
+        logf("Skeleton dump (automatic) OK: %d bones -> %s", boneCount, outPath.c_str());
+    } else {
+        DeleteFileA(tmpPath.c_str());
+        logf("Skeleton dump (automatic) FAILED -> %s (no retry until the next load)", outPath.c_str());
+    }
+}
+
 // ============================================================================
 //  OStimThread Integration Callbacks
 // ============================================================================
@@ -686,7 +1032,9 @@ static ThreadCallbacks makeThreadCallbacks() {
             static std::shared_ptr<const OAnimClip> s_fallback = OAnimClip::makeBuiltinTestPose();
             clip = s_fallback;
         }
-        if (!g_skelMgr.setActorAnim(actorSlot, ped, clip, phaseSec, speed, looping, crossfade)) {
+        const SceneNode* node = g_thread.currentNode();
+        const contacts::Track* track = node ? contacts::find(node->id, g_thread.speedIndex()) : nullptr;
+        if (!g_skelMgr.setActorAnim(actorSlot, ped, clip, phaseSec, speed, looping, crossfade, track)) {
             logf("WARN: setActorAnim failed for slot=%d clip=%s", actorSlot, animStem.c_str());
         }
     };
@@ -701,12 +1049,14 @@ static ThreadCallbacks makeThreadCallbacks() {
         }
         g_skelMgr.clearActor(ped);
         g_facial.clearActor(ped);
+        g_exprDirector.clearActor(ped);
     };
 
     cb.onUndress = [](Ped ped, uint32_t stripMask, bool fullStrip,
                       const FemaleAppearance& femApp, const MaleAppearance& maleApp) {
         if (!g_cfg.autoUndress && !g_cfg.undressAtStart && !g_manualUndressOverride) return;
         undressPed(ped, stripMask, fullStrip, g_cfg.applyAnatomy, &femApp, &maleApp);
+        noteAnatomy(ped);
     };
 
     cb.onRedress = [](Ped ped) {
@@ -715,6 +1065,7 @@ static ThreadCallbacks makeThreadCallbacks() {
 
     cb.onApplyAppearance = [](Ped ped, bool isFemale, bool isPlayer,
                               const FemaleAppearance& femApp, const MaleAppearance& maleApp) {
+        noteAnatomy(ped);
         return applyPedAppearanceLive(ped, isFemale, isPlayer, femApp, maleApp);
     };
 
@@ -723,6 +1074,7 @@ static ThreadCallbacks makeThreadCallbacks() {
         if (!g_cfg.enableFacial) {
             face_driver::setEnabled(false);
             g_facial.clearActor(ped);
+            g_exprDirector.clearActor(ped);
             g_skelMgr.setActorFacial(ped, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false);
             return;
         }
@@ -748,6 +1100,20 @@ static ThreadCallbacks makeThreadCallbacks() {
                 act      = &actors[static_cast<size_t>(i)];
                 break;
             }
+        }
+
+        // OStim JSON expressions (nullptr = nothing loaded or switched off -> built-in presets only)
+        const face_driver::ExprLayer* exprLayer = nullptr;
+        if (g_cfg.useJsonExpressions && act && !g_exprLib.empty()) {
+            face_expr::Request rq{};
+            rq.isFemale   = act->isFemale;
+            rq.isClimaxing = act->isClimaxing;
+            rq.excitement = excitement;
+            rq.speed01    = normSpeed;
+            rq.underlying = g_exprLib.underlyingFor(g_thread.currentNode(), actorIdx, act->actionExpr,
+                                                    [](const std::string& t) { return g_graph.findAction(t); });
+            rq.overrideExpr = g_exprLib.forSet(act->roleExpr);
+            exprLayer = &g_exprDirector.update(ped, rq, g_exprLib, GetTickCount64());
         }
 
         const bool wantFaceEngine = g_cfg.useNativeMood && g_exprHookOk &&
@@ -787,7 +1153,7 @@ static ThreadCallbacks makeThreadCallbacks() {
 
             const uintptr_t skelObj = g_skelMgr.getActorSkelObj(ped);
             face_driver::updateActor(actorIdx, skelObj, act->isFemale, mood, oralOpen,
-                                     excitement * 0.01f, speed, g_cfg.facialIntensity);
+                                     excitement * 0.01f, speed, g_cfg.facialIntensity, exprLayer);
         } else {
             if (!g_cfg.useNativeMood) {
                 face_driver::setEnabled(false);
@@ -799,12 +1165,16 @@ static ThreadCallbacks makeThreadCallbacks() {
 
         const auto ptMode = act ? static_cast<skel::PenisTargetMode>(act->penisTargetMode)
                                 : skel::PenisTargetMode::None;
+        const Ped ptPed = (act && act->penisTargetSlot >= 0 && act->penisTargetSlot < static_cast<int>(actors.size()))
+                              ? actors[static_cast<size_t>(act->penisTargetSlot)].ped
+                              : Ped{};
+        g_skelMgr.setActorPenisTarget(ped, ptPed);
         const FacialPoseOut fp = g_facial.updateActor(
             ped, 0.05f, overrideExpr, "", 0.0f,
-            excitement, normSpeed, lookPitch, lookYaw, g_cfg.useNativeMood, wantFaceEngine, targetOralJawExtra);
+            excitement, normSpeed, lookPitch, lookYaw, g_cfg.useNativeMood, wantFaceEngine, targetOralJawExtra, exprLayer);
         g_skelMgr.setActorFacial(ped, fp.jawOpen, fp.eyePitch, fp.eyeYaw, fp.blink, fp.brow,
                                  fp.tongueOut, fp.moodDrivesJaw, fp.oralJawExtra,
-                                 isOralGiverExpr, isOralReceiver, ptMode);
+                                 isOralGiverExpr, isOralReceiver, ptMode, act && act->isKissing);
     };
 
     cb.onPlaySound = [](const std::string& category, Vector3 pos, bool isFemale) {
@@ -831,6 +1201,9 @@ static ThreadCallbacks makeThreadCallbacks() {
                 if (category == "moan" || category == "moan_muffled" || category == "spank" || category == "climax") {
                     const float dur = (category == "climax") ? 2.5f : ((category == "spank") ? 0.55f : 0.85f);
                     g_facial.triggerEvent(targetPed, (category == "moan_muffled") ? "moan" : category, dur);
+                }
+                if (g_cfg.useJsonExpressions) {
+                    g_exprDirector.triggerEvent(targetPed, (category == "moan_muffled") ? "moan" : category, g_exprLib);
                 }
                 if (bestIdx < face_driver::kMaxActors) {
                     face_driver::VocalKind vk = face_driver::VocalKind::None;
@@ -1149,6 +1522,7 @@ static void stopActiveScene(bool redress) {
     }
     g_skelMgr.clearAll();
     g_facial.clearAll();
+    g_exprDirector.clearAll();
     g_audio.stopAll();
     g_ui.setHeadMarker({});
     g_sceneActive.store(false, std::memory_order_relaxed);
@@ -1412,7 +1786,11 @@ static void applyAllConfigToEngines() {
     face_driver::setEnabled(g_cfg.enableFacial && g_cfg.useNativeMood && g_exprHookOk);
     g_freeCam.setSpeed(g_cfg.freeCamSpeed);
     g_freeCam.setFov(g_cfg.freeCamFov);
+    skel::g_enablePenetrationAim.store(g_cfg.enablePenetrationAim, std::memory_order_relaxed);
     skel::g_enableContactIK.store(g_cfg.enableContactIK, std::memory_order_relaxed);
+    skel::g_useContactTracks.store(g_cfg.useContactTracks, std::memory_order_relaxed);
+    skel::g_enableHeadIK.store(g_cfg.enableHeadIK, std::memory_order_relaxed);
+    skel::g_enableLegIK.store(g_cfg.enableLegIK, std::memory_order_relaxed);
 }
 
 // ============================================================================
@@ -1665,9 +2043,14 @@ static void processUiCommands() {
                 g_cfg.resetPositionOnEnd          = p.resetPositionOnEnd;
                 g_cfg.autoScaleActors             = p.autoScaleActors;
                 g_cfg.enableContactIK             = p.enableContactIK;
+                g_cfg.useContactTracks            = p.useContactTracks;
+                g_cfg.enableHeadIK                = p.enableHeadIK;
+                g_cfg.enableLegIK                 = p.enableLegIK;
                 g_cfg.npcSearchRadius             = std::clamp(p.npcSearchRadius, 4.0f, 40.0f);
                 g_cfg.furnitureSearchRadius       = std::clamp(p.furnitureSearchRadius, 2.0f, 20.0f);
                 g_cfg.autoUseFurniture            = p.autoUseFurniture;
+                g_cfg.enablePenetrationAim        = p.enablePenetrationAim;
+                g_cfg.maxPartnerScaleChange       = std::clamp(p.maxPartnerScaleChange, 0.0f, 0.25f);
 
                 // Undressing
                 g_cfg.autoUndress                 = p.autoUndress;
@@ -1675,6 +2058,7 @@ static void processUiCommands() {
                 g_cfg.partialUndressing           = p.partialUndressing;
                 g_cfg.applyAnatomy                = p.applyAnatomy;
                 g_cfg.redressOnEnd                = p.redressOnEnd;
+                g_cfg.noDirt                      = p.noDirt;
 
                 // Excitement
                 g_cfg.maleExcitementMult          = std::clamp(p.maleExcitementMult, 0.1f, 5.0f);
@@ -1982,6 +2366,7 @@ static void processUiCommands() {
                     }
                     setBanner(i18n::tr(i18n::Str::MsgCharSpawnErr), 3200ULL, true);
                 } else {
+                    refreshRecentAnatomy(newPed);
                     if (oldWasPlayer) {
                         hidePlayerAtSceneCenter(oldPed, oldPos, oldHead);
                         setBanner(i18n::tr(i18n::Str::MsgPlayerHiddenCenter), 3200ULL, true);
@@ -2035,6 +2420,7 @@ static void processUiCommands() {
                     }
                     setBanner(i18n::tr(i18n::Str::MsgCharSpawnErr), 3200ULL, true);
                 } else {
+                    refreshRecentAnatomy(newPed);
                     char msg[160];
                     std::snprintf(msg, sizeof(msg), i18n::tr(i18n::Str::MsgCharAddedFmt), sc->name.c_str());
                     setBanner(msg, 3000ULL, true);
@@ -2108,6 +2494,7 @@ static void processUiCommands() {
                 nat::setEntityVisible(player, true);
                 g_playerHiddenForScene = false;
                 if (g_thread.addActor(player, false, "", nullptr, nullptr, nullptr, nextNode)) {
+                    refreshRecentAnatomy(player);
                     setBanner(i18n::tr(i18n::Str::MsgPlayerReturned), 3000ULL, true);
                 } else {
                     hidePlayerAtSceneCenter(player, g_hiddenPlayerSavedPos, g_hiddenPlayerSavedHeading);
@@ -2314,6 +2701,57 @@ static void pollNavAutoRepeat() {
     g_navRepeatNextMs.store(now + iv, std::memory_order_relaxed);
 }
 
+#ifdef OSTIM_DIAG
+// Ctrl+Shift+F7: step through the parts of the mod, live, while the 3D picture is black.
+static void tickDiag(uint64_t nowMs) {
+    static const struct { uint32_t off; const char* text; } kSteps[] = {
+        {0,             "ТЕСТ 0: всё включено"},
+        {diag::kAll,    "ТЕСТ 1: всё выключено"},
+        {diag::kBones,  "ТЕСТ 2: выключены кости"},
+        {diag::kFrame,  "ТЕСТ 3: выключены копии для волос и одежды"},
+        {diag::kHair,   "ТЕСТ 4: выключен пол для волос"},
+        {diag::kFace,   "ТЕСТ 5: выключено лицо"},
+        {diag::kIk,     "ТЕСТ 6: выключены руки, ноги, прицел"},
+        {diag::kCam,    "ТЕСТ 7: выключен режим камеры сцены"},
+    };
+    static int      step = 0;
+    static bool     wasDown = false;
+    static uint64_t lastLog = 0;
+    const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
+                      (GetAsyncKeyState(VK_F7) & 0x8000);
+    const bool pressed = down && !wasDown;
+    wasDown = down;
+    if (pressed) {
+        step = (step + 1) % static_cast<int>(std::size(kSteps));
+        const uint32_t m = kSteps[step].off;
+        diag::g_off.store(m, std::memory_order_relaxed);
+        const bool ik = (m & diag::kIk) == 0;
+        skel::g_enablePenetrationAim.store(ik && g_cfg.enablePenetrationAim, std::memory_order_relaxed);
+        skel::g_enableContactIK.store(ik && g_cfg.enableContactIK, std::memory_order_relaxed);
+        if (g_scriptedSceneCamMode) nat::setScriptedSceneMode((m & diag::kCam) == 0);
+        showNotification(kSteps[step].text);
+    }
+    if (pressed || (g_thread.isActive() && nowMs - lastLog >= 1000)) {
+        lastLog = nowMs;
+        const Vector3 c = nat::getFinalRenderedCamCoord();
+        const Vector3 r = nat::getFinalRenderedCamRot();
+        const Vector3 g = nat::getGameplayCamCoord();
+        const Vector3 p = nat::getEntityCoords(nat::playerPedId());
+        logf("DIAG%s step=%d off=%02X cam=(%.2f,%.2f,%.2f) rot=(%.3f,%.3f,%.3f) fov=%.2f gcam=(%.2f,%.2f,%.2f) player=(%.2f,%.2f,%.2f) scans=%u bad=%u/%u",
+             pressed ? " KEY" : "", step, diag::g_off.load(), c.x, c.y, c.z, r.x, r.y, r.z, nat::getFinalRenderedCamFov(),
+             g.x, g.y, g.z, p.x, p.y, p.z, diag::g_scans.load(), diag::g_bad[0].count.load(), diag::g_bad[1].count.load());
+        for (int w = 0; w < 2; ++w) {
+            diag::BadBone& b = diag::g_bad[w];
+            if (b.state.load(std::memory_order_acquire) != 2) continue;
+            logf("DIAG BADBONE %s actor=%d slot=%d/%d %s q=(%g,%g,%g,%g) t=(%g,%g,%g) s=(%g,%g,%g)", w ? "after" : "before",
+                 b.actor, b.slot, b.n, b.space ? "object" : "local", b.v[0], b.v[1], b.v[2], b.v[3], b.v[4], b.v[5], b.v[6],
+                 b.v[7], b.v[8], b.v[9]);
+            b.state.store(0, std::memory_order_release);
+        }
+    }
+}
+#endif
+
 static void onKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExtended*/,
                   BOOL isWithAlt, BOOL wasDownBefore, BOOL isUpNow) {
     if (g_stopping.load(std::memory_order_relaxed)) return;
@@ -2512,7 +2950,13 @@ static void scriptMain() {
 
     // 2. Initialize skeleton engine (validates 1.0.2.1 fingerprint & signatures; pose hook stays lazy!)
     const uintptr_t gameBase = reinterpret_cast<uintptr_t>(getGameBase());
-    g_engineReady            = skel::init(gameBase);
+    g_engineReady            = skel::init(gameBase, g_cfg.allowSignatureResolve);
+    if (!g_engineReady && addr::g_resolution.decision == addr::Decision::SignatureResolved) {
+        addr::g_resolution.decision = addr::Decision::Refused;  // validation failed: trust none of the addresses
+    }
+    if (g_cfg.dumpSignatureBytes && !g_dllDir.empty()) {
+        addr::dumpKnownBytes(gameBase, g_dllDir + "\\OStimGTA_signature_bytes.txt", &skel::skelLog);
+    }
 
     // 3. Install persistent reload-safe IAT keyboard filter
     const int kbHooked = hooks::kb_filter::install(g_cfg.keyMenuStart);
@@ -2529,6 +2973,20 @@ static void scriptMain() {
     // 5. Load OStim scene graph, actions, translations & animation manifest
     const bool graphOk = g_graph.load(g_cfg.dataDir);
     buildSceneCatalog();
+
+    // 5b. Load OStim facial expressions (needs the graph's action aliases)
+    if (!g_cfg.dataDir.empty()) {
+        g_exprLib.load(
+            g_cfg.dataDir + "\\data\\facial expressions",
+            [](const std::string& t) { const ActionDef* ad = g_graph.findAction(t); return ad ? ad->id : t; },
+            [](const std::string& msg) { logf("%s", msg.c_str()); });
+    }
+
+    // 5c. Baked hand contacts (optional)
+    if (!g_cfg.dataDir.empty()) {
+        const bool ok = contacts::load(g_cfg.dataDir + "\\data\\contact_tracks.bin");
+        logf("Contact tracks: %s", ok ? "loaded" : "not available, hands use per-frame detection only");
+    }
 
     // 6. Load persistent per-(combo, scene, actor) alignment database & appearance presets
     g_alignPath = (!g_cfg.dataDir.empty() ? (g_cfg.dataDir + "\\alignment.json")
@@ -2548,7 +3006,7 @@ static void scriptMain() {
     applyAllConfigToEngines();
 
     const auto& ls = g_graph.loadStats();
-    logf("OStimGTA v1.0 initialized: ver=%u base=0x%llX engineOk=%d kbFilter=%d dataDir='%s' "
+    logf("OStimGTA v2.0.0 initialized: ver=%u base=0x%llX engineOk=%d kbFilter=%d dataDir='%s' "
          "scenes=%zu(playable=%zu) actions=%zu anims=%zu(manifest=%zu disk=%zu missing=%zu) trans=%zu audio=%d(%zu wavs)",
          getGameVersion(),
          static_cast<unsigned long long>(gameBase),
@@ -2702,6 +3160,10 @@ static void scriptMain() {
             }
         }
 
+#ifdef OSTIM_DIAG
+        tickDiag(nowMs);
+#endif
+
         // ---- 4b. Lightweight CopyJob/FrameSync telemetry (every 5s while scene active) ----
         if (g_thread.isActive() && (nowMs - lastDiagLogMs) >= 5000ULL) {
             lastDiagLogMs = nowMs;
@@ -2719,7 +3181,8 @@ static void scriptMain() {
                  skel::g_poseFaults.load(std::memory_order_relaxed),
                  skel::g_jobFaults.load(std::memory_order_relaxed));
             const bool hasTmpl = (hair::g_diag.tmplCaptured.load(std::memory_order_acquire) == 2);
-            logf("HairFloor: calls=%u match=%u add=%u res=%d sp=%d cnt=%d faults=%u tmpl=(%.2f,%.2f,%.2f)",
+            logf("HairFloor: bodyDropped=%u calls=%u match=%u add=%u res=%d sp=%d cnt=%d faults=%u tmpl=(%.2f,%.2f,%.2f)",
+                 hair::g_diag.bodyDropped.load(std::memory_order_relaxed),
                  hair::g_diag.calls.load(std::memory_order_relaxed),
                  hair::g_diag.matched.load(std::memory_order_relaxed),
                  hair::g_diag.added.load(std::memory_order_relaxed),
@@ -2730,16 +3193,30 @@ static void scriptMain() {
                  hasTmpl ? hair::g_diag.firstTmplPos[0] : 0.0f,
                  hasTmpl ? hair::g_diag.firstTmplPos[1] : 0.0f,
                  hasTmpl ? hair::g_diag.firstTmplPos[2] : 0.0f);
-            logf("FaceEngine: hook=%d hits=(%llu,%llu,%llu,%llu) dofs=(%u,%u,%u,%u) faults=%u",
+            cloth::logDiagnostics([](const char* line) { logf("%s", line); });
+            smh::logDiagnostics([](const char* line) { logf("%s", line); });
+            logf("LegAvoid: calls=%u pen=%u hits=%u maxPenMm=%d maxExcessMm=%d maxPushMm=%d | contactWin=%u maxGainPct=%d",
+                 skel::bodyik::g_legAvoidCalls.load(), skel::bodyik::g_legAvoidPen.load(), skel::bodyik::g_legAvoidHits.load(),
+                 skel::bodyik::g_legAvoidMaxPenMm.exchange(0), skel::bodyik::g_legAvoidMaxExcessMm.exchange(0),
+                 skel::bodyik::g_legAvoidMaxPushMm.exchange(0), skel::bodyik::g_legContactWin.load(),
+                 skel::bodyik::g_legContactMaxGainPct.exchange(0));
+            logf("ForearmTwist: applied=%u maxDeg=%d | HelperRules: applied=%u clampedInputs=%u frameWrites=%u copyHits=%u",
+                 skel::g_forearmTwistApplied.load(std::memory_order_relaxed),
+                 skel::g_forearmTwistMaxDeg.exchange(0, std::memory_order_relaxed),
+                 skel::g_helperRuleApplied.load(std::memory_order_relaxed),
+                 skel::g_helperRuleClamped.load(std::memory_order_relaxed),
+                 skel::g_helperFrameWrites.load(std::memory_order_relaxed),
+                 skel::g_copyJobMappedHits.load(std::memory_order_relaxed));
+            std::string faceHits, faceDofs;
+            for (int i = 0; i < face_driver::kMaxActors; ++i) {
+                const char* sep = (i > 0) ? "," : "";
+                faceHits += sep + std::to_string(face_driver::g_slots[i].hits.load(std::memory_order_relaxed));
+                faceDofs += sep + std::to_string(face_driver::g_slots[i].lastDofs.load(std::memory_order_relaxed));
+            }
+            logf("FaceEngine: hook=%d hits=(%s) dofs=(%s) faults=%u",
                  g_exprHookOk ? 1 : 0,
-                 static_cast<unsigned long long>(face_driver::g_slots[0].hits.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(face_driver::g_slots[1].hits.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(face_driver::g_slots[2].hits.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(face_driver::g_slots[3].hits.load(std::memory_order_relaxed)),
-                 face_driver::g_slots[0].lastDofs.load(std::memory_order_relaxed),
-                 face_driver::g_slots[1].lastDofs.load(std::memory_order_relaxed),
-                 face_driver::g_slots[2].lastDofs.load(std::memory_order_relaxed),
-                 face_driver::g_slots[3].lastDofs.load(std::memory_order_relaxed),
+                 faceHits.c_str(),
+                 faceDofs.c_str(),
                  face_driver::g_faults.load(std::memory_order_relaxed));
             int expReady = 2;
             if (skel::g_authDiag.ready.compare_exchange_strong(expReady, 3, std::memory_order_acq_rel)) {
@@ -2780,6 +3257,23 @@ static void scriptMain() {
                      static_cast<unsigned>(skel::g_authDiag.m1584.pSrc[2]),
                      static_cast<unsigned>(skel::g_authDiag.m1584.pDst[2]));
             }
+        }
+
+        // ---- 4c. One-time automatic skeleton dump (only while the file is missing) ----
+        tickAutoSkeletonDump(nowMs);
+        tickPoseRecorder(nowMs);
+        tickBoneProbe();
+        {   // Ctrl+Shift+F10: A/B switch for the stale body hair colliders in scenes
+            static bool was = false;
+            const bool d = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
+                           (GetAsyncKeyState(VK_F10) & 0x8000);
+            if (d && !was) {
+                const bool on = !smh::g_enabled.load(std::memory_order_relaxed);
+                smh::g_enabled.store(on, std::memory_order_relaxed);
+                showNotification(on ? "Фикс волос-прядей: ВКЛ" : "Фикс волос-прядей: ВЫКЛ (как в игре)");
+                logf("SmhFix: enabled=%d", on ? 1 : 0);
+            }
+            was = d;
         }
 
         // ---- 5. Tick FreeCam / Normal-Mode Scene Zoom Camera ----
@@ -2834,6 +3328,7 @@ static void scriptMain() {
 
         // ---- 7. Maintain MetaPed donor pins if anatomy assets were streamed ----
         tickDonorPins();
+        tickUndressDiag();  // TEMPORARY DIAGNOSTICS
 
         // ---- 8. Refresh nearby NPC distance & count while START_MENU is open ----
         if (!g_thread.isActive() && g_ui.currentPanel() == ui::UiPanel::START_MENU &&
@@ -2895,6 +3390,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
         // Atomically detach persistent trampoline callbacks & wait for inFlight == 0
         SetEnvironmentVariableA("__OSTIMGTA_MENU_OPEN", "0");
         SetEnvironmentVariableA("__OSTIMGTA_SCENE_ACTIVE", "0");
+        ostim::cloth::shutdown(ostim::skel::g_base, processTerminating);
+        ostim::smh::shutdown(ostim::skel::g_base, processTerminating);
         ostim::skel::shutdown(processTerminating);
         ostim::face_driver::resetHardForUnload();
         ostim::hooks::kb_filter::uninstall(!processTerminating);

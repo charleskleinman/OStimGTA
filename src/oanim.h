@@ -1,9 +1,9 @@
-// src/oanim.h — Binary .oanim v1 animation format loader, SLERP sampler, annotation collector & cache.
+// src/oanim.h — Binary .oanim v1/v2 animation format loader, SLERP sampler, annotation collector & cache.
 //
-// Binary .oanim v1 Layout (little-endian):
+// Binary .oanim v1/v2 Layout (little-endian; v2 only adds spine0Off to every frame record):
 //   [0..47]   OAnimHeader (48 bytes, Python struct: "<4sIIffIHHf4I")
 //               magic[4]         = "OANM"
-//               version          = 1 (uint32_t)
+//               version          = 1 or 2 (uint32_t)
 //               flags            = bit0: hasRootTranslation (OANIM_FLAG_ROOT_MOTION),
 //                                  bit1: looping (OANIM_FLAG_LOOPING) (uint32_t)
 //               duration         = clip duration in seconds (float)
@@ -17,6 +17,8 @@
 //   [...]     OAnimFrame[numFrames]:
 //               float   rootPos[3]            (character-space pelvis offset in meters: +X right, +Y fwd, +Z up)
 //               float   rootRotDelta[4]       (xyzw unit quat delta in character space)
+//               float   spine0Off[3]          (v2 ONLY: Spine0 minus Pelvis world position, char space, meters;
+//                                              v1 clips lack it and the runtime estimates it from rotations)
 //               int16_t qDelta[numBones][4]   (xyzw unit quat delta quantized by * 32767.0f)
 //   [...]     Annotations[numAnnotations]:
 //               float    time                 (seconds)
@@ -121,10 +123,13 @@ constexpr uint32_t OANIM_FLAG_LOOPING      = 1u << 1;  // bit 1: looping
 constexpr uint32_t kOAnimFlagHasRootMotion = OANIM_FLAG_ROOT_MOTION;
 constexpr uint32_t kOAnimFlagLooping       = OANIM_FLAG_LOOPING;
 
+constexpr uint32_t kOAnimVersionSpine0Off = 2u;  // frame records carry spine0Off[3]
+constexpr bool isSupportedOAnimVersion(uint32_t v) { return v == 1u || v == kOAnimVersionSpine0Off; }
+
 #pragma pack(push, 1)
 struct OAnimHeader {
     char     magic[4];         // "OANM"
-    uint32_t version;          // 1
+    uint32_t version;          // 1 or 2 (kOAnimVersionSpine0Off)
     uint32_t flags;            // bit 0 = hasRootTranslation, bit 1 = looping
     float    duration;         // seconds
     float    fps;              // 30.0f
@@ -148,6 +153,8 @@ struct SampledPose {
     float   rootRotDelta[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     float   qDelta[SLOT_COUNT][4];
     uint8_t hasSlot[SLOT_COUNT];
+    float   spine0Off[3]    = {0.0f, 0.0f, 0.0f};  // valid only when hasSpine0Off (v2 clips)
+    bool    hasSpine0Off    = false;
 
     SampledPose() {
         for (uint32_t i = 0; i < SLOT_COUNT; ++i) {
@@ -168,6 +175,8 @@ struct ContactPose {
     float   rootRotDelta[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     float   qDelta[kSlotCount][4];
     uint8_t hasSlot[kSlotCount];
+    float   spine0Off[3]    = {0.0f, 0.0f, 0.0f};  // valid only when hasSpine0Off (v2 clips)
+    bool    hasSpine0Off    = false;
 
     ContactPose() {
         for (uint32_t i = 0; i < kSlotCount; ++i) {
@@ -259,6 +268,7 @@ struct OAnimClip {
     std::vector<uint32_t>        boneSlots;      // size = header.numBones
     std::vector<float>           rootPos;        // size = numFrames * 3
     std::vector<float>           rootRotDelta;   // size = numFrames * 4
+    std::vector<float>           spine0Off;      // size = numFrames * 3 (v2), empty = not stored (v1)
     std::vector<int16_t>         qDelta;         // size = numFrames * numBones * 4
     std::vector<OAnimAnnotation> annotations;
 
@@ -267,11 +277,13 @@ struct OAnimClip {
                boneSlots.size() == header.numBones &&
                rootPos.size() == static_cast<size_t>(header.numFrames) * 3 &&
                rootRotDelta.size() == static_cast<size_t>(header.numFrames) * 4 &&
+               (spine0Off.empty() || spine0Off.size() == static_cast<size_t>(header.numFrames) * 3) &&
                qDelta.size() == static_cast<size_t>(header.numFrames) * header.numBones * 4;
     }
 
     float duration() const { return (header.duration > 1e-4f) ? header.duration : 1.0f; }
     bool  hasRootMotion() const { return (header.flags & OANIM_FLAG_ROOT_MOTION) != 0u; }
+    bool  hasSpine0Off() const { return !spine0Off.empty(); }
     bool  isLooping() const { return (header.flags & OANIM_FLAG_LOOPING) != 0u; }
     float skyPelvisHeight() const {
         return (header.skyPelvisHeight > 0.2f && header.skyPelvisHeight < 2.5f)
@@ -362,6 +374,13 @@ struct OAnimClip {
         const float* r1 = &rootRotDelta[static_cast<size_t>(f1) * 4];
         qmath::slerp(r0, r1, alpha, out.rootRotDelta);
 
+        out.hasSpine0Off = hasSpine0Off();
+        if (out.hasSpine0Off) {
+            const float* s0 = &spine0Off[static_cast<size_t>(f0) * 3];
+            const float* s1 = &spine0Off[static_cast<size_t>(f1) * 3];
+            for (int k = 0; k < 3; ++k) out.spine0Off[k] = s0[k] + alpha * (s1[k] - s0[k]);
+        }
+
         std::memset(out.hasSlot, 0, sizeof(out.hasSlot));
         const size_t base0 = static_cast<size_t>(f0) * nBones * 4;
         const size_t base1 = static_cast<size_t>(f1) * nBones * 4;
@@ -392,7 +411,7 @@ struct OAnimClip {
         }
     }
 
-    // Loads a binary .oanim v1 file from disk with full bounds validation.
+    // Loads a binary .oanim v1 or v2 file from disk with full bounds validation.
     static std::shared_ptr<OAnimClip> loadFromFile(const std::string& path, const std::string& clipName = {}) {
         std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f.is_open()) return nullptr;
@@ -406,7 +425,7 @@ struct OAnimClip {
         if (!f.read(reinterpret_cast<char*>(&clip->header), sizeof(OAnimHeader))) return nullptr;
         const OAnimHeader& h = clip->header;
         if (std::memcmp(h.magic, "OANM", 4) != 0) return nullptr;
-        if (h.version != 1u) return nullptr;
+        if (!isSupportedOAnimVersion(h.version)) return nullptr;
         if (h.numFrames == 0u || h.numFrames > 36000u) return nullptr;
         if (h.numBones > SLOT_COUNT) return nullptr;
         if (h.numAnnotations > 8192u) return nullptr;
@@ -429,6 +448,8 @@ struct OAnimClip {
         clip->rootPos.resize(static_cast<size_t>(h.numFrames) * 3);
         clip->rootRotDelta.resize(static_cast<size_t>(h.numFrames) * 4);
         clip->qDelta.resize(static_cast<size_t>(h.numFrames) * h.numBones * 4);
+        const bool hasSpineOff = (h.version >= kOAnimVersionSpine0Off);
+        if (hasSpineOff) clip->spine0Off.resize(static_cast<size_t>(h.numFrames) * 3);
 
         for (uint32_t fi = 0; fi < h.numFrames; ++fi) {
             if (!f.read(reinterpret_cast<char*>(&clip->rootPos[static_cast<size_t>(fi) * 3]), 12)) {
@@ -438,6 +459,11 @@ struct OAnimClip {
                 return nullptr;
             }
             qmath::normalize(&clip->rootRotDelta[static_cast<size_t>(fi) * 4]);
+            if (hasSpineOff) {
+                float* so = &clip->spine0Off[static_cast<size_t>(fi) * 3];
+                if (!f.read(reinterpret_cast<char*>(so), 12)) return nullptr;
+                if (!std::isfinite(so[0]) || !std::isfinite(so[1]) || !std::isfinite(so[2])) return nullptr;
+            }
             if (h.numBones > 0) {
                 const std::streamsize qBytes = static_cast<std::streamsize>(h.numBones) * 4 * sizeof(int16_t);
                 if (!f.read(reinterpret_cast<char*>(&clip->qDelta[static_cast<size_t>(fi) * h.numBones * 4]), qBytes)) {
@@ -474,7 +500,7 @@ struct OAnimClip {
 
         OAnimHeader& h = clip->header;
         std::memcpy(h.magic, "OANM", 4);
-        h.version         = 1u;
+        h.version         = 1u;  // no spine0Off: Spine0 is estimated from rotations (exact for this clip)
         h.flags           = OANIM_FLAG_ROOT_MOTION | OANIM_FLAG_LOOPING;
         h.duration        = kDur;
         h.fps             = static_cast<float>(kFps);

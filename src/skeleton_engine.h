@@ -19,8 +19,11 @@
 #include <type_traits>
 #include <vector>
 
+#include "addr_resolver.h"
+#include "contact_tracks.h"
 #include "hair_floor_collider.h"
 #include "hook_stub.h"
+#include "diag_switch.h"
 #include "natives.h"
 #include "oanim.h"
 
@@ -32,12 +35,13 @@ namespace ostim::skel {
 static constexpr uint32_t kBuildStamp       = 1794606036u;
 static constexpr uint32_t kImageSize        = 0x0B06D000u;
 
-static constexpr uint32_t kResolvePedRva    = 0x0526E340u;
-static constexpr uint32_t kBoneIndexRva     = 0x000746E0u;
+// Known-build values; replaced only by applyResolvedAddresses() on an opted-in unknown build.
+inline uint32_t           kResolvePedRva    = 0x0526E340u;
+inline uint32_t           kBoneIndexRva     = 0x000746E0u;
 static constexpr uint32_t kSkelPoseRva      = 0x04DA5740u;
-static constexpr uint32_t kSkelUpdateRva    = 0x04DA4DB0u;
-static constexpr uint32_t kWorldPosRva      = 0x04FB4F10u;
-static constexpr uint32_t kWorldRotRva      = 0x05129280u;
+inline uint32_t           kSkelUpdateRva    = 0x04DA4DB0u;
+inline uint32_t           kWorldPosRva      = 0x04FB4F10u;
+inline uint32_t           kWorldRotRva      = 0x05129280u;
 
 static constexpr int      kMaxActors        = 8;
 static constexpr int      kMaxMappedBones   = 96;
@@ -50,22 +54,22 @@ struct SigSpec {
     uint8_t  bytes[20];
 };
 
-static constexpr SigSpec kResolvePedSig = {
+inline SigSpec kResolvePedSig = {
     kResolvePedRva, 6, {0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8}
 };
-static constexpr SigSpec kBoneIndexSig = {
+inline SigSpec kBoneIndexSig = {
     kBoneIndexRva, 16, {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
                         0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38}
 };
-static constexpr SigSpec kSkelUpdateSig = {
+inline SigSpec kSkelUpdateSig = {
     kSkelUpdateRva, 16, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x81,
                          0xD4, 0x01, 0x00, 0x00, 0x85, 0xC0, 0x7E, 0x4A}
 };
-static constexpr SigSpec kWorldPosSig = {
+inline SigSpec kWorldPosSig = {
     kWorldPosRva, 16, {0x56, 0x57, 0x48, 0x83, 0xEC, 0x68, 0xC5, 0xF8,
                        0x29, 0x74, 0x24, 0x50, 0x41, 0x83, 0xF8, 0xFF}
 };
-static constexpr SigSpec kWorldRotSig = {
+inline SigSpec kWorldRotSig = {
     kWorldRotRva, 16, {0x56, 0x57, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00,
                        0x00, 0xC5, 0x78, 0x29, 0x8C, 0x24, 0x80, 0x00}
 };
@@ -76,10 +80,14 @@ static constexpr SigSpec kWorldRotSig = {
 inline uintptr_t         g_base          = 0;
 inline int               g_initState     = 0;  // 0=uninitialized, 1=ok, -1=failed
 inline std::atomic<int>  g_poseFaults{0};
+inline std::atomic<bool> g_enablePenetrationAim{true};
 inline std::atomic<bool> g_enableContactIK{true};
+inline std::atomic<bool> g_useContactTracks{true};
+
+inline uint32_t          g_imageSize     = kImageSize;
 
 inline bool inImage(uintptr_t a) {
-    return g_base != 0 && a >= g_base && a < g_base + kImageSize;
+    return g_base != 0 && a >= g_base && a < g_base + g_imageSize;
 }
 
 template <class T>
@@ -324,6 +332,8 @@ inline int guardedPatchMappedCopyFrame(uintptr_t toFrame,
                                        uintptr_t pairMapPtr,
                                        const FrameOverrideEntry* ov,
                                        int ovCount,
+                                       const uint16_t* ovLookup,
+                                       int lookupWords,
                                        MappedCopyDiag* outDiag = nullptr) {
     if (toFrame < 0x10000 || pairMapPtr < 0x10000 || (toFrame & 15u) != 0 || toLimBytes < 16) return 0;
     if (!ov || ovCount <= 0) return 0;
@@ -344,14 +354,13 @@ inline int guardedPatchMappedCopyFrame(uintptr_t toFrame,
             }
             const size_t dstOff = static_cast<size_t>(dstIdx) * 4;
             if (dstOff + 16 > toLimBytes) continue;
-            for (int k = 0; k < ovCount; ++k) {
-                if (ov[k].srcWordIdx == srcIdx) {
-                    uint32_t* dst = reinterpret_cast<uint32_t*>(toFrame + dstOff);
-                    if (dst[0] != 0xFFFFFFFFu) {
-                        std::memcpy(dst, ov[k].val, ov[k].isQuat ? 16 : 12);
-                        ++hits;
-                    }
-                    break;
+            if (srcIdx >= lookupWords) continue;
+            const int k = static_cast<int>(ovLookup[srcIdx]) - 1;
+            if (k >= 0 && k < ovCount && ov[k].srcWordIdx == srcIdx) {
+                uint32_t* dst = reinterpret_cast<uint32_t*>(toFrame + dstOff);
+                if (dst[0] != 0xFFFFFFFFu) {
+                    std::memcpy(dst, ov[k].val, ov[k].isQuat ? 16 : 12);
+                    ++hits;
                 }
             }
         }
@@ -616,6 +625,12 @@ inline double qpcSeconds() {
 
 }  // namespace math
 
+}  // namespace ostim::skel
+
+#include "self_touch.h"  // fingertips of the own hand on the own skin
+
+namespace ostim::skel {
+
 // ============================================================================
 //  crSkeleton & crSkeletonData Inspector
 // ============================================================================
@@ -679,7 +694,22 @@ struct CalibratedBasis {
     bool  calibrated       = false;
 };
 
-inline bool init(uintptr_t gameBase) {
+// Points every engine address at its signature-resolved value (0 = feature off). Unknown builds only.
+inline void applyResolvedAddresses(const addr::Resolution& r) {
+    g_imageSize    = r.imageSize;
+    kResolvePedRva = kResolvePedSig.rva = r.rva[addr::ResolvePed];
+    kBoneIndexRva  = kBoneIndexSig.rva  = r.rva[addr::BoneIndex];
+    kSkelUpdateRva = kSkelUpdateSig.rva = r.rva[addr::SkelUpdate];
+    kWorldPosRva   = kWorldPosSig.rva   = r.rva[addr::WorldPos];
+    kWorldRotRva   = kWorldRotSig.rva   = r.rva[addr::WorldRot];
+    hooks::pose_hook::kSkelPoseRva       = r.rva[addr::SkelPose];
+    hooks::job_hook::g_poseJob.rva       = r.forFeature(addr::kFrameSync, addr::PoseJob);
+    hooks::job_hook::g_copyJob.rva       = r.forFeature(addr::kFrameSync, addr::CopyJob);
+    hooks::job_hook::g_hairCollectJob.rva = r.rva[addr::HairCollect];
+    hooks::expr_hook::kExprProcessAllRva = r.rva[addr::ExprProcessAll];
+}
+
+inline bool init(uintptr_t gameBase, bool allowSignatureResolve = false) {
     if (g_initState != 0) return g_initState > 0;
     g_initState = -1;
     g_base      = gameBase;
@@ -695,7 +725,17 @@ inline bool init(uintptr_t gameBase) {
                       "[OStimGTA] skel::init FAILED: build mismatch (stamp=%u imgSize=0x%08X, expected %u / 0x%08X)",
                       stamp, imgSize, kBuildStamp, kImageSize);
         skelLog(buf);
-        return false;
+        if (addr::resolve(g_base, allowSignatureResolve, &skelLog) != addr::Decision::SignatureResolved) return false;
+        applyResolvedAddresses(addr::g_resolution);
+        if (!sigMatchesOrDetoured(reinterpret_cast<const uint8_t*>(g_base + hooks::pose_hook::kSkelPoseRva),
+                                  hooks::pose_hook::kOrigProlog, hooks::pose_hook::kPatchSize)) {
+            skelLog("[OStimGTA] skel::init FAILED: SkelPose prologue mismatch at the resolved address");
+            return false;
+        }
+    }
+
+    if (addr::g_resolution.decision == addr::Decision::Undecided) {
+        addr::resolve(g_base, allowSignatureResolve, &skelLog);  // known build: fills the address table (cloth hook needs it)
     }
 
     struct NamedSig {
@@ -1309,7 +1349,9 @@ enum class PenisTargetMode : uint8_t {
     None    = 0,  // no explicit sexual action (strict close-range <0.16m oral fallback only)
     Oral    = 1,  // blowjob / deepthroat / facefuck / 69 -> aim at closest oral giver mouth
     Handjob = 2,  // handjob / masturbation -> aim at closest gripping palm (NEVER mouth!)
-    Other   = 3,  // vaginal / anal / boobjob / footjob / etc. -> pure sosBend (NEVER mouth!)
+    Other   = 3,  // boobjob / footjob / thighjob / etc. -> pure sosBend (NEVER mouth!)
+    Vaginal = 4,  // vaginalsex -> aim at the target actor's pelvis opening, on top of sosBend (NEVER mouth!)
+    Anal    = 5,  // analsex    -> same, second opening
 };
 
 struct FacialControlState {
@@ -1320,11 +1362,43 @@ struct FacialControlState {
     float           blink           = 0.0f;  // 0..1
     float           brow            = 0.0f;  // -1..1
     float           tongueOut       = 0.0f;  // 0..1 (protruded only when moodDrivesJaw == true)
+    float           mouthActionFrom = 0.0f;  // timed 0..1 fade of "scene action uses this mouth" (kiss/oral), see body_ik.h
+    float           mouthActionTo   = 0.0f;
+    double          mouthActionSec  = 0.0;
     bool            moodDrivesJaw   = false;
     bool            isGivingOral    = false;
     bool            isReceivingOral = false;
     PenisTargetMode penisTargetMode = PenisTargetMode::None;
+    int8_t          penisTargetIdx  = -1;   // Vaginal/Anal: receiver's index in ActivePoseState::actors (set by publishAll)
 };
+
+// Erect shaft shape shared by the apply pass and the penetration aim solver
+static constexpr float kErectShaftLenMult = 1.50f;                  // child translations k=1..5 (Skyrim SOS scale, constant length)
+static constexpr float kErectGirthScale[3] = {1.12f, 1.15f, 1.15f}; // bone scale on k=1 (cascades to k=2..5)
+static constexpr float kErectBendFrac[4]  = {0.85f, 0.07f, 0.05f, 0.03f};
+
+// ============================================================================
+//  Penetration aim tuning (Vaginal / Anal): the only place with these numbers
+// ============================================================================
+struct PenetrationSite {
+    float point[3];  // opening, meters from the hip-joint midpoint: right, forward, up
+    float dir[3];    // unit direction into the body
+};
+// Positions are given for a body whose hip joints are kRefHipSpan apart and scale with the receiver's own hip span.
+static constexpr float kRefHipSpan = 0.18586f;
+// GTA female: crotch bottom GM_L01_C_Pelvis_CM = (0, +0.016, -0.070) from the hip midpoint, the opening ~1 cm in front
+// of it. The old point (0, -0.012, -0.060) was Skyrim anatomy (3BA Pussy02) and lands on the GTA perineum, 3.8 cm too far
+// back: the shaft went in next to the anus in missionary / reverse cowgirl scenes.
+static constexpr PenetrationSite kVaginalSite = {{0.0f, 0.022f, -0.066f}, {0.0f, 0.0697565f, 0.9975641f}};
+static constexpr PenetrationSite kAnalSite    = {{0.0f, -0.085f, -0.020f}, {0.0f, 0.5299193f, 0.8480481f}};
+static constexpr float kPenInnerFrac      = 0.50f;  // part of the inserted length used as the lever along dir
+static constexpr float kPenRangeFull      = 0.05f;  // opening beyond the tip: full aim up to here (m) ...
+static constexpr float kPenRangeZero      = 0.15f;  // ... none from here on
+static constexpr float kPenFacingZero     = 0.0f;   // cos(angle between shaft target line and dir): none below ...
+static constexpr float kPenFacingFull     = 0.35f;  // ... full above
+static constexpr float kPenMaxPitchDeg    = 70.0f;  // correction limits on top of sosBend (reverse cowgirl needs -30..-60)
+static constexpr float kPenMaxYawDeg      = 20.0f;
+static constexpr float kPenFadeDeg        = 35.0f;  // wanted correction this far past a limit = target not plausible
 
 struct PenisRig {
     static constexpr int kBoneCount = 6;
@@ -1345,6 +1419,9 @@ struct PenisRig {
     int16_t scrotumSlot     = -1;
     float   scrotumDefQ[4]  = {0.0f, 0.0f, 0.0f, 1.0f};
     float   scrotumDefT[3]  = {0.0f, 0.0f, 0.0f};
+    float   shaftLen        = 0.0f;  // erect base -> tip chord, meters at entityScale 1
+    float   chordOffsetDeg  = 0.0f;  // erect chord pitch = chordOffsetDeg + chordSlope * commanded pitch
+    float   chordSlope      = 1.0f;
     bool    hasPenis = false;
     int     sosBend  = 0;      // -10 = flaccid, -9..+9 = erect (pitch = sosBend * 8 + 5 deg)
     bool    isMale   = false;
@@ -1390,6 +1467,8 @@ struct ContactRigCache {
     float       armLenL[2]      = {0.0f, 0.0f};
     float       armLenR[2]      = {0.0f, 0.0f};
     float       headCrownOffset = 0.14f;
+    selftouch::Rig touch;
+    float       mouthRelHead[3] = {0.0f, 0.115f, -0.015f};  // lips from SKEL_Head at bind, char space (unscaled)
     bool        valid           = false;
 };
 
@@ -1535,6 +1614,11 @@ inline void buildContactSpineMap(const int8_t* chainNodes,
     }
 }
 
+// Helper-bone expressions learned from the game's own poses (see _pose_rec/gen_rules.py).
+namespace helper_rules {
+#include "helper_rules.inc"
+}
+
 struct ActorPoseSlot {
     bool      active           = false;
     uintptr_t skelObj          = 0;
@@ -1576,6 +1660,24 @@ struct ActorPoseSlot {
     int16_t   watchRootBoneIdx   = -1;
     int16_t   watchRootSlot      = -1;
     int16_t   lWristSlot         = -1;
+
+    // Forearm twist rig per side (0 = L, 1 = R): the pronation the retarget puts into SKEL_*_Forearm is moved to the
+    // hand and spread over RB_*_Wrist01..03 / MH_*_Wrist, so the elbow (a hinge in GTA) no longer wrings like a sweet
+    // wrapper. Positions of hand and fingers are unchanged: the twist axis runs through the hand joint.
+    static constexpr int kMaxTwistRolls = 4;
+    struct TwistRig {
+        int16_t fArmSlot  = -1;
+        int16_t handSlot  = -1;
+        float   fArmDefQ[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        float   handDefQ[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        float   axis[3]     = {1.0f, 0.0f, 0.0f};  // forearm -> hand, forearm local
+        int     rollCount   = 0;
+        int16_t rollSlot[kMaxTwistRolls] = {};
+        float   rollFrac[kMaxTwistRolls] = {};
+        float   rollDefQ[kMaxTwistRolls][4] = {};
+        float   rollDefT[kMaxTwistRolls][3] = {};
+    };
+    TwistRig  twist[2];
 
     // Mapped bone chain (sorted topologically parent-before-child)
     int             boneCount  = 0;
@@ -1660,9 +1762,19 @@ struct ActorPoseSlot {
     float     sceneLocalOff[3]   = {0.0f, 0.0f, 0.0f};
     float     sceneLocalYawRad   = 0.0f;
 
+    // Baked contacts of the active scene/speed (immortal data, see contact_tracks.h) and this actor's slot in it;
+    // prev* belong to prevClip and fade out with it
+    const contacts::Track* contactTrack     = nullptr;
+    const contacts::Track* prevContactTrack = nullptr;
+    int8_t                 sceneSlot        = -1;
+    int8_t                 prevSceneSlot    = -1;
+
     FacialControlState facial{};
     PenisRig           penis{};
     ContactRigCache    contactRig{};
+    // Hip frame used as the receiver side of the penetration aim
+    int16_t   aimHipBoneIdx[2]    = {-1, -1};                  // SKEL_L_Thigh, SKEL_R_Thigh
+    float     aimPelvBindToChar[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // SKEL_Pelvis world rot * this = character axes in world
 
     // Soft-tissue & garment-morph bones (SEC_*, BM_*, MH_*, RB_*, GM_* — excluding penis/scrotum):
     //   - SEC_*/BM_*/MH_*/RB_* (isGarment=0): lock rot+trans to bind pose + EMA damp scale (tau=0.40s)
@@ -1670,6 +1782,10 @@ struct ActorPoseSlot {
     static constexpr int kMaxSoftBones = 600;
     int16_t   softBoneCount                    = 0;
     int16_t   softBoneSlot[kMaxSoftBones]      = {};
+    int16_t   softBoneRule[kMaxSoftBones]      = {};
+    int16_t   softBoneIdx[kMaxSoftBones]       = {};  // global bone index (frame map)  // index into helper_rules::kHelperRules, -1 = pin to bind
+    int16_t   helperDrvSlot[helper_rules::kHelperDriverCount] = {};
+    float     helperDrvDefQ[helper_rules::kHelperDriverCount][4] = {};
     uint8_t   softBoneIsGarment[kMaxSoftBones] = {};
     float     softBoneDefQ[kMaxSoftBones][4]   = {};
     float     softBoneDefT[kMaxSoftBones][3]   = {};
@@ -1820,6 +1936,35 @@ static constexpr DirectSlotMap kDirectBoneMap[] = {
     {SLOT_R_PINKY1,   "skel_r_finger42", "skel_r_pinky1"},
     {SLOT_R_PINKY2,   "skel_r_finger43", "skel_r_pinky2"},
 };
+
+// Tip chord of the erect shaft for this rig: the bones sit slightly off-axis, so the chord is not the commanded pitch.
+inline void measureErectShaft(PenisRig& p) {
+    if (!p.hasPenis) return;
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    auto chord = [&](float pitchDeg, float& outDeg, float& outLen) {
+        float x = 0.0f, y = 0.0f, sx = 1.0f, sy = 1.0f;
+        float ang = (90.0f + kErectBendFrac[0] * pitchDeg) * kDegToRad;
+        for (int k = 1; k < PenisRig::kBoneCount; ++k) {
+            if (p.slotIdx[k] < 0) continue;
+            const float tx = p.defTrans[k][0] * kErectShaftLenMult * sx;
+            const float ty = p.defTrans[k][1] * kErectShaftLenMult * sy;
+            x += std::cos(ang) * tx - std::sin(ang) * ty;
+            y += std::sin(ang) * tx + std::cos(ang) * ty;
+            if (k < 4) ang += kErectBendFrac[k] * pitchDeg * kDegToRad;
+            if (k == 1) { sx = kErectGirthScale[0]; sy = kErectGirthScale[1]; }
+        }
+        outDeg = std::atan2(y, x) / kDegToRad - 90.0f;
+        outLen = std::sqrt(x * x + y * y);
+    };
+    float d0 = 0.0f, d1 = 0.0f, len = 0.0f;
+    chord(-45.0f, d0, len);
+    chord(+45.0f, d1, len);
+    const float slope = (d1 - d0) / 90.0f;
+    if (!std::isfinite(d0 + d1 + len) || len < 0.05f || slope < 0.5f || slope > 1.5f) return;  // shaftLen 0 = no aim
+    p.shaftLen       = len;
+    p.chordSlope     = slope;
+    p.chordOffsetDeg = 0.5f * (d0 + d1);
+}
 
 inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* outBasis = nullptr) {
     new (&outSlot) ActorPoseSlot();  // In-place reset avoids 8.5 KB temporary on script fiber stack
@@ -2373,6 +2518,21 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
         computePalmDefT(nodeBoneIdx[17], kLFingers, rig.lPalmDefT);
         computePalmDefT(nodeBoneIdx[21], kRFingers, rig.rPalmDefT);
 
+        selftouch::buildRig(
+            [&](const char* name, float out[3]) {
+                const int bi = findBone(name);
+                if (bi < 0 || bi >= static_cast<int>(allBones.size())) return false;
+                math::qrot(basis.qBasisInv, allBones[bi].bindObjPos, out);
+                return true;
+            },
+            [&](int side, const float v[3], float out[3]) {  // char -> object, hand rest alignment, back to char
+                float o[3], al[3];
+                math::qrot(basis.qBasis, v, o);
+                math::qrot(side == 0 ? qAlignLHand : qAlignRHand, o, al);
+                math::qrot(basis.qBasisInv, al, out);
+            },
+            rig.touch);
+
         auto boneDist = [&](int biA, int biB) -> float {
             if (biA < 0 || biB < 0 ||
                 biA >= static_cast<int>(allBones.size()) || biB >= static_cast<int>(allBones.size())) {
@@ -2462,6 +2622,16 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
     bindFacial("fb_c_lipupper", "fb_retargeting_c_lipupper", outSlot.lipUpperBoneIdx, dummySlot);
     bindFacial("fb_c_liplower", "fb_retargeting_c_liplower", outSlot.lipLowerBoneIdx, dummySlot);
     bindFacial("skel_head", nullptr, outSlot.headBoneIdx, dummySlot);
+    if (outSlot.headBoneIdx >= 0 && outSlot.lipUpperBoneIdx >= 0 && outSlot.lipLowerBoneIdx >= 0) {
+        float mObj[3], mChar[3];
+        for (int k = 0; k < 3; ++k) {
+            mObj[k] = 0.5f * (allBones[outSlot.lipUpperBoneIdx].bindObjPos[k] + allBones[outSlot.lipLowerBoneIdx].bindObjPos[k]) -
+                      allBones[outSlot.headBoneIdx].bindObjPos[k];
+        }
+        math::qrot(basis.qBasisInv, mObj, mChar);
+        const float len = math::vlen(mChar);
+        if (len > 0.04f && len < 0.25f) std::memcpy(outSlot.contactRig.mouthRelHead, mChar, 12);
+    }
     bindFacial("skel_l_hand", nullptr, outSlot.lHandBoneIdx, dummySlot);
     bindFacial("skel_r_hand", nullptr, outSlot.rHandBoneIdx, dummySlot);
     bindFacial("skel_l_finger02", "skel_l_finger01", outSlot.lThumbBoneIdx, dummySlot);
@@ -2606,6 +2776,43 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
         outSlot.lWristSlot = static_cast<int16_t>(allBones[iWrist].slotIndex);
     }
 
+    // 5b. Forearm twist rig (see ActorPoseSlot::TwistRig)
+    for (int side = 0; side < 2; ++side) {
+        ActorPoseSlot::TwistRig& tr = outSlot.twist[side];
+        tr = ActorPoseSlot::TwistRig{};
+        const char* s = side == 0 ? "l" : "r";
+        const int iF = findBone((std::string("skel_") + s + "_forearm").c_str());
+        const int iH = findBone((std::string("skel_") + s + "_hand").c_str());
+        if (iF < 0 || iH < 0 || allBones[iH].parentIndex != iF) continue;
+        const BoneInfo& bF = allBones[iF];
+        const BoneInfo& bH = allBones[iH];
+        if (bF.slotIndex < 0 || bF.slotIndex >= sv.n || bH.slotIndex < 0 || bH.slotIndex >= sv.n) continue;
+        const float len = std::sqrt(bH.defTrans[0] * bH.defTrans[0] + bH.defTrans[1] * bH.defTrans[1] +
+                                    bH.defTrans[2] * bH.defTrans[2]);
+        if (!(len > 0.05f)) continue;
+        tr.fArmSlot = static_cast<int16_t>(bF.slotIndex);
+        tr.handSlot = static_cast<int16_t>(bH.slotIndex);
+        std::memcpy(tr.fArmDefQ, bF.defRot, 16);
+        std::memcpy(tr.handDefQ, bH.defRot, 16);
+        for (int k = 0; k < 3; ++k) tr.axis[k] = bH.defTrans[k] / len;
+        const std::string names[ActorPoseSlot::kMaxTwistRolls] = {
+            std::string("rb_") + s + "_wrist03", std::string("rb_") + s + "_wrist02",
+            std::string("rb_") + s + "_wrist01", std::string("mh_") + s + "_wrist"};
+        for (const std::string& nm : names) {
+            const int iR = findBone(nm.c_str());
+            if (iR < 0 || allBones[iR].parentIndex != iF) continue;
+            const BoneInfo& bR = allBones[iR];
+            if (bR.slotIndex < 0 || bR.slotIndex >= sv.n) continue;
+            const float along = (bR.defTrans[0] * tr.axis[0] + bR.defTrans[1] * tr.axis[1] +
+                                 bR.defTrans[2] * tr.axis[2]) / len;
+            const int k = tr.rollCount++;
+            tr.rollSlot[k] = static_cast<int16_t>(bR.slotIndex);
+            tr.rollFrac[k] = std::clamp(along, 0.0f, 1.0f);
+            std::memcpy(tr.rollDefQ[k], bR.defRot, 16);
+            std::memcpy(tr.rollDefT[k], bR.defTrans, 12);
+        }
+    }
+
     // 6. Male genital bone chain (MH_C_PenisBase .. MH_C_PenisTip + MH_C_Scrotum)
     static const char* const kPenisBoneNames[PenisRig::kBoneCount] = {
         "mh_c_penisbase", "mh_c_penis01", "mh_c_penis02",
@@ -2632,6 +2839,26 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
     }
     outSlot.penis.hasPenis = (outSlot.penis.slotIdx[0] >= 0 && outSlot.penis.slotIdx[1] >= 0);
     outSlot.penis.isMale   = nat::isPedMale(ped);
+    measureErectShaft(outSlot.penis);
+
+    // 6b. Hip frame for the penetration aim (receiver side)
+    if (const int iPelv = findBone("skel_pelvis"); iPelv >= 0) {
+        outSlot.aimHipBoneIdx[0] = static_cast<int16_t>(findBone("skel_l_thigh"));
+        outSlot.aimHipBoneIdx[1] = static_cast<int16_t>(findBone("skel_r_thigh"));
+        float qBindInv[4];
+        math::qconj(allBones[iPelv].bindObjRot, qBindInv);
+        math::qmul(qBindInv, basis.qBasis, outSlot.aimPelvBindToChar);
+        qmath::normalize(outSlot.aimPelvBindToChar);
+    }
+
+    // 6b. Driver bones of the learned helper rules
+    for (int d = 0; d < helper_rules::kHelperDriverCount; ++d) {
+        outSlot.helperDrvSlot[d] = -1;
+        const int bi = findBone(helper_rules::kHelperDrivers[d]);
+        if (bi < 0 || allBones[bi].slotIndex < 0 || allBones[bi].slotIndex >= sv.n) continue;
+        outSlot.helperDrvSlot[d] = static_cast<int16_t>(allBones[bi].slotIndex);
+        std::memcpy(outSlot.helperDrvDefQ[d], allBones[bi].defRot, 16);
+    }
 
     // 7. Soft-tissue & garment-morph bones: ONLY SEC_*, BM_*, MH_*, RB_*, GM_* (excluding penis/scrotum).
     //    NEVER touch PH_*, OH_*, XH_*, CAPSULE, IK_*, TGT_*, SKEL_*, FB_*, FACIAL_*!
@@ -2669,6 +2896,11 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
 
         const int k = outSlot.softBoneCount++;
         outSlot.softBoneSlot[k]      = static_cast<int16_t>(b.slotIndex);
+        outSlot.softBoneIdx[k]       = static_cast<int16_t>(b.globalIndex);
+        outSlot.softBoneRule[k]      = -1;
+        for (int r = 0; r < helper_rules::kHelperRuleCount; ++r) {
+            if (lo == helper_rules::kHelperRules[r].bone) { outSlot.softBoneRule[k] = static_cast<int16_t>(r); break; }
+        }
         outSlot.softBoneIsGarment[k] = isGm ? 1 : 0;
         std::memcpy(outSlot.softBoneDefQ[k], b.defRot, 16);
         std::memcpy(outSlot.softBoneDefT[k], b.defTrans, 12);
@@ -2705,12 +2937,32 @@ struct ActorFrameSync {
     int16_t boneIdx[kMaxMappedBones];
     float   boneQ[kMaxMappedBones][4];
 
-    static constexpr int kMaxOverrides = kMaxMappedBones + 8;
+    // Authored bones plus the soft-tissue helpers (rotation + translation each), so strand hair, lashes
+    // and cloth read the same helper pose as the skin.
+    static constexpr int kMaxOverrides = kMaxMappedBones + 8 + 1280;
+    static constexpr int kLookupWords  = 16384;  // frame word index < 0x10000 bytes / 4
     int                ovCount = 0;
     FrameOverrideEntry ov[kMaxOverrides];
+    uint16_t           ovLookup[kLookupWords] = {};  // srcWordIdx -> ov index + 1
+
+    void clearOverrides() {
+        for (int k = 0; k < ovCount; ++k) {
+            if (ov[k].srcWordIdx < kLookupWords) ovLookup[ov[k].srcWordIdx] = 0;
+        }
+        ovCount = 0;
+    }
 
     void pushOverride(uint16_t srcWordIdx, bool isQuat, const float* val) {
-        if (ovCount >= kMaxOverrides || !val) return;
+        if (!val || srcWordIdx >= kLookupWords) return;
+        const uint16_t have = ovLookup[srcWordIdx];
+        if (have != 0) {  // same word written again this frame: keep the latest value
+            FrameOverrideEntry& e = ov[have - 1];
+            e.isQuat = isQuat ? 1 : 0;
+            e.val[0] = val[0]; e.val[1] = val[1]; e.val[2] = val[2]; e.val[3] = isQuat ? val[3] : 0.0f;
+            return;
+        }
+        if (ovCount >= kMaxOverrides) return;
+        ovLookup[srcWordIdx] = static_cast<uint16_t>(ovCount + 1);
         FrameOverrideEntry& e = ov[ovCount++];
         e.srcWordIdx = srcWordIdx;
         e.isQuat     = isQuat ? 1 : 0;
@@ -2757,15 +3009,171 @@ inline void resetSoftDamperAll() {
     }
 }
 
+inline std::atomic<int> g_forearmTwistMaxDeg{0};   // largest twist moved off a forearm since the last log line
+inline std::atomic<uint32_t> g_forearmTwistApplied{0};
+
+// Twist part of a bone's rotation away from its bind, about `axis` (parent-of-bone frame if parentFrame, else the
+// bone's own frame). Shortest arc (w >= 0). false = undefined (pure 180 deg swing) or negligible.
+inline bool twistAbout(const float defQ[4], const float q[4], const float axis[3], bool parentFrame, float out[4]) {
+    float inv[4], rel[4];
+    math::qconj(defQ, inv);
+    if (parentFrame) math::qmul(q, inv, rel); else math::qmul(inv, q, rel);
+    const float p = rel[0] * axis[0] + rel[1] * axis[1] + rel[2] * axis[2];
+    out[0] = p * axis[0]; out[1] = p * axis[1]; out[2] = p * axis[2]; out[3] = rel[3];
+    const float l = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
+    if (!(l > 1e-4f)) return false;
+    for (int k = 0; k < 4; ++k) out[k] /= (out[3] < 0.0f ? -l : l);
+    return out[3] < 0.99999f;
+}
+
+// Moves the twist about the forearm axis out of SKEL_*_Forearm into SKEL_*_Hand and spreads it over the wrist roll
+// bones. Runs on the local pose buffer after lockSoftTissueBones (which parks the roll bones at bind) and before the
+// skeleton update. forearm = defQ * swing * twist  ->  forearm' = defQ * swing, hand' = twist * hand.
+inline void distributeForearmTwist(const ActorPoseSlot& actor, uintptr_t buf, int n) {
+    for (int side = 0; side < 2; ++side) {
+        const ActorPoseSlot::TwistRig& tr = actor.twist[side];
+        if (tr.fArmSlot < 0 || tr.handSlot < 0 || tr.fArmSlot >= n || tr.handSlot >= n) continue;
+        float* f = reinterpret_cast<float*>(buf + static_cast<size_t>(tr.fArmSlot) * 48);
+        float* h = reinterpret_cast<float*>(buf + static_cast<size_t>(tr.handSlot) * 48);
+        if (!std::isfinite(f[0] + f[1] + f[2] + f[3] + h[0] + h[1] + h[2] + h[3])) continue;
+
+        // 1. Take the twist out of the forearm and hand it to the hand (hand world rotation unchanged).
+        float tw[4];
+        if (twistAbout(tr.fArmDefQ, f, tr.axis, false, tw)) {
+            float twInv[4], fNew[4], hNew[4];
+            math::qconj(tw, twInv);
+            math::qmul(f, twInv, fNew);
+            math::qmul(tw, h, hNew);
+            qmath::normalize(fNew);
+            qmath::normalize(hNew);
+            std::memcpy(f, fNew, 16);
+            std::memcpy(h, hNew, 16);
+        }
+        const float* hNew = h;
+
+        // 2. Whole twist of the hand against the forearm (its own plus what came from the forearm), measured in the
+        //    forearm frame, spread along the wrist roll bones.
+        float hTw[4];
+        if (!twistAbout(tr.handDefQ, hNew, tr.axis, true, hTw)) continue;
+        const float deg = 2.0f * std::acos(std::clamp(hTw[3], -1.0f, 1.0f)) * 57.29578f;
+        const float id[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        for (int k = 0; k < tr.rollCount; ++k) {
+            const int16_t slot = tr.rollSlot[k];
+            if (slot < 0 || slot >= n) continue;
+            float part[4], q[4], t[3];
+            qmath::slerp(id, hTw, tr.rollFrac[k], part);
+            math::qmul(part, tr.rollDefQ[k], q);
+            qmath::normalize(q);
+            math::qrot(part, tr.rollDefT[k], t);
+            float* r = reinterpret_cast<float*>(buf + static_cast<size_t>(slot) * 48);
+            std::memcpy(r, q, 16);
+            std::memcpy(r + 4, t, 12);
+        }
+
+        g_forearmTwistApplied.fetch_add(1u, std::memory_order_relaxed);
+        const int di = static_cast<int>(deg);
+        int cur = g_forearmTwistMaxDeg.load(std::memory_order_relaxed);
+        while (di > cur && !g_forearmTwistMaxDeg.compare_exchange_weak(cur, di)) {}
+    }
+}
+
+inline std::atomic<uint32_t> g_helperRuleApplied{0}, g_helperRuleClamped{0}, g_helperFrameWrites{0};
+
+// Rotation-from-bind log vector of a local rotation (own frame), as _pose_rec/fit_rules.py computes it.
+inline bool relLog(const float defQ[4], const float q[4], float out[3]) {
+    if (!std::isfinite(q[0] + q[1] + q[2] + q[3])) return false;
+    float inv[4], r[4];
+    math::qconj(defQ, inv);
+    math::qmul(inv, q, r);
+    if (r[3] < 0.0f) { r[0] = -r[0]; r[1] = -r[1]; r[2] = -r[2]; r[3] = -r[3]; }
+    const float sn = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    const float k  = sn > 1e-8f ? 2.0f * std::atan2(sn, r[3]) / sn : 2.0f;
+    out[0] = r[0] * k; out[1] = r[1] * k; out[2] = r[2] * k;
+    return true;
+}
+
+// Evaluates learned rule `ri` on the drivers' log vectors and writes the helper's local rotation + translation.
+inline bool applyHelperRule(int ri, const float drvLog[][3], const bool drvOk[], const float defQ[4],
+                            const float defT[3], float* dst) {
+    const helper_rules::HelperRule& R = helper_rules::kHelperRules[ri];
+    float x[6];
+    int   m = 0;
+    for (int j = 0; j < 2; ++j) {
+        const int d = R.drv[j];
+        if (d < 0) continue;
+        if (d >= helper_rules::kHelperDriverCount || !drvOk[d]) return false;
+        for (int c = 0; c < 3; ++c, ++m) {
+            const float v = drvLog[d][c];
+            const float cl = std::clamp(v, R.lo[m], R.hi[m]);
+            if (cl != v) g_helperRuleClamped.fetch_add(1u, std::memory_order_relaxed);
+            x[m] = cl;
+        }
+    }
+    float f[28];
+    int   nf = 0;
+    f[nf++] = 1.0f;
+    for (int i = 0; i < m; ++i) f[nf++] = x[i];
+    for (int i = 0; i < m; ++i)
+        for (int j = i; j < m; ++j) f[nf++] = x[i] * x[j];
+    const float* W = helper_rules::kHelperCoefs + R.coefOff;
+    float o[6];
+    for (int j = 0; j < 6; ++j) {
+        float acc = 0.0f;
+        for (int i = 0; i < nf; ++i) acc += f[i] * W[j * nf + i];
+        o[j] = acc;
+    }
+    // Bounded by what the game itself was seen doing (+20%).
+    float ang = std::sqrt(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]);
+    if (ang > R.maxRot && ang > 0.0f) { const float k = R.maxRot / ang; o[0] *= k; o[1] *= k; o[2] *= k; ang = R.maxRot; }
+    const float tl = std::sqrt(o[3] * o[3] + o[4] * o[4] + o[5] * o[5]);
+    if (tl > R.maxT && tl > 0.0f) { const float k = R.maxT / tl; o[3] *= k; o[4] *= k; o[5] *= k; }
+    if (!std::isfinite(ang + o[3] + o[4] + o[5])) return false;
+    float e[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (ang > 1e-7f) {
+        const float sn = std::sin(0.5f * ang) / ang;
+        e[0] = o[0] * sn; e[1] = o[1] * sn; e[2] = o[2] * sn; e[3] = std::cos(0.5f * ang);
+    }
+    float q[4];
+    math::qmul(defQ, e, q);
+    qmath::normalize(q);
+    dst[0] = q[0]; dst[1] = q[1]; dst[2] = q[2]; dst[3] = q[3];
+    dst[4] = defT[0] + o[3]; dst[5] = defT[1] + o[4]; dst[6] = defT[2] + o[5];
+    return true;
+}
+
 // Stabilize soft-tissue & garment-morph bones without breaking Kerosene morphs or clothing fit:
 //   - SEC_*/BM_*/MH_*/RB_*: lock rot+trans to bind pose + EMA damp scale (tau=0.40s)
 //   - GM_* (garment fit): EMA damp runtime rot+trans+scale (tau=0.40s) preserving mean sleeve/fit offsets!
+// Bone probe (debug): moves a chosen set of the player's bones 6 cm along their local Z after our pose,
+// so the user can see which bones a mesh (pubic hair, head hair) is skinned to.
+struct BoneProbe {
+    std::atomic<uintptr_t> skelObj{0};
+    std::atomic<int>       count{0};
+    int16_t                slot[96] = {};
+};
+inline BoneProbe g_boneProbe;
+
+inline void applyBoneProbe(uintptr_t skelObj, uintptr_t buf, int n) {
+    if (g_boneProbe.skelObj.load(std::memory_order_acquire) != skelObj || skelObj == 0) return;
+    const int c = std::min(g_boneProbe.count.load(std::memory_order_acquire), 96);
+    for (int i = 0; i < c; ++i) {
+        const int sl = g_boneProbe.slot[i];
+        if (sl < 0 || sl >= n) continue;
+        float* t = reinterpret_cast<float*>(buf + static_cast<size_t>(sl) * 48);
+        t[6] += 0.06f;
+    }
+}
+
 inline void lockSoftTissueBones(const ActorPoseSlot& actor,
                                 int actorIdx,
                                 uintptr_t skelObj,
                                 uintptr_t buf,
                                 int n,
-                                double nowSec) {
+                                double nowSec,
+                                uintptr_t frame = 0,
+                                uintptr_t map = 0,
+                                bool syncFrame = false,
+                                ActorFrameSync* fs = nullptr) {
     const int count = std::min<int>(actor.softBoneCount, ActorPoseSlot::kMaxSoftBones);
     if (count <= 0) return;
 
@@ -2782,12 +3190,47 @@ inline void lockSoftTissueBones(const ActorPoseSlot& actor,
         alpha     = sameFrame ? 0.0f : (1.0f - std::exp(-dt / 0.40f));
     }
 
+    // Driver log vectors for the learned helper rules, from the final scene pose in the buffer.
+    float drvLog[helper_rules::kHelperDriverCount][3];
+    bool  drvOk[helper_rules::kHelperDriverCount];
+    for (int d = 0; d < helper_rules::kHelperDriverCount; ++d) {
+        const int16_t ds = actor.helperDrvSlot[d];
+        drvOk[d] = ds >= 0 && ds < n &&
+                   relLog(actor.helperDrvDefQ[d], reinterpret_cast<const float*>(buf + static_cast<size_t>(ds) * 48), drvLog[d]);
+    }
+
+    // Strand hair (pubic, head), lashes and cloth read a copied pose frame, not this buffer: write the
+    // helper pose there too, or the hair keeps the game's helper pose while the skin takes ours.
+    const bool toFrame = syncFrame && fs;
+    uint32_t fsSeq = 0;
+    if (toFrame) {
+        fsSeq = fs->seq.load(std::memory_order_relaxed);
+        fs->seq.store((fsSeq + 1u) | 1u, std::memory_order_release);
+    }
+
     for (int k = 0; k < count; ++k) {
         const int16_t slot = actor.softBoneSlot[k];
         if (slot < 0 || slot >= n) continue;
         float* dst = reinterpret_cast<float*>(buf + static_cast<size_t>(slot) * 48);
+        struct FrameOut {
+            bool on; uintptr_t frame, map; int idx, total; ActorFrameSync* fs; const float* d;
+            ~FrameOut() {
+                if (!on || idx < 0 || !std::isfinite(d[0] + d[1] + d[2] + d[3] + d[4] + d[5] + d[6])) return;
+                int wq = 0, wt = 0;
+                uint16_t sq = 0, st = 0;
+                guardedWriteFrameBone(frame, map, idx, total, 0, d, d + 4, &wq, &wt, &sq, &st);
+                if (wq) fs->pushOverride(sq, true, d);
+                if (wt) fs->pushOverride(st, false, d + 4);
+                if (wq || wt) g_helperFrameWrites.fetch_add(1u, std::memory_order_relaxed);
+            }
+        } frameOut{toFrame, frame, map, actor.softBoneIdx[k], actor.totalBones, fs, dst};
 
-        if (actor.softBoneIsGarment[k]) {
+        // Rules were learned on a female body (Lucia): on men the belly/pelvis offsets bulge (2026-12-18).
+        const int rule = actor.penis.isMale ? -1 : actor.softBoneRule[k];
+        if (rule >= 0 && rule < helper_rules::kHelperRuleCount &&
+            applyHelperRule(rule, drvLog, drvOk, actor.softBoneDefQ[k], actor.softBoneDefT[k], dst)) {
+            g_helperRuleApplied.fetch_add(1u, std::memory_order_relaxed);
+        } else if (actor.softBoneIsGarment[k]) {
             if (dm && std::isfinite(dst[0] + dst[1] + dst[2] + dst[3] + dst[4] + dst[5] + dst[6])) {
                 if (fresh) {
                     dm->qFilt[k][0] = dst[0]; dm->qFilt[k][1] = dst[1];
@@ -2843,6 +3286,8 @@ inline void lockSoftTissueBones(const ActorPoseSlot& actor,
         }
     }
 
+    if (toFrame) fs->seq.store((fsSeq + 2u) & ~1u, std::memory_order_release);
+
     if (dm) {
         if (fresh) {
             dm->skelObj.store(skelObj, std::memory_order_release);
@@ -2896,7 +3341,7 @@ inline void clearFrameSyncAll() {
         g_frameSync[i].storedState.store(0, std::memory_order_release);
         g_frameSync[i].workFrameNext.store(0, std::memory_order_release);
         g_frameSync[i].boneCount = 0;
-        g_frameSync[i].ovCount   = 0;
+        g_frameSync[i].clearOverrides();
         g_frameSync[i].seq.store(oddSeq + 1u, std::memory_order_release);
     }
     g_authDiag.ready.store(0, std::memory_order_release);
@@ -2908,10 +3353,47 @@ inline void clearFrameSyncAll() {
 // ============================================================================
 //  Deterministic 2-Pass Softmax 2-Actor Contact IK (Zero-Heap, S_ent-Aware)
 // ============================================================================
+// Rotation-only Spine0-minus-Pelvis estimate in character space (Skyrim meters, unscaled): all a v1 clip has.
+template <typename PoseT>
+inline void guessSpine0Off(const PoseT& pose, float out[3]);
+
+// Authored pelvis<->spine slide: stored (v2) Spine0 offset minus the rotation-only estimate (zero for v1 clips).
+template <typename PoseT>
+inline void calcSpine0Slide(const PoseT& pose, float out[3]) {
+    out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f;
+    if (!pose.hasSpine0Off) return;
+    float guess[3];
+    guessSpine0Off(pose, guess);
+    for (int k = 0; k < 3; ++k) out[k] = pose.spine0Off[k] - guess[k];
+}
+
+// Visible-body slide limit (Skyrim meters). 8 cm is ~p99 of all source clips (mean 2 cm): real motion passes
+// untouched while the ~1% of clips with 8..17 cm outliers cannot overstretch the GTA waist skin.
+static constexpr float kMaxSpine0Slide = 0.08f;
+
+// Translation of SKEL_Spine_Root for the GTA body: character space, world-scale meters (same scale as rootPos).
+template <typename PoseT>
+inline bool calcGtaSpineShift(const ActorPoseSlot& a, const PoseT& pose, float out[3]) {
+    calcSpine0Slide(pose, out);
+    const float len = math::vlen(out);
+    if (!std::isfinite(len) || len < 1e-6f) return false;
+    const float k = a.sceneScale * a.actorScale * a.alignScale * std::min(1.0f, kMaxSpine0Slide / len);
+    out[0] *= k; out[1] *= k; out[2] *= k;
+    return true;
+}
+
 template <typename PoseT>
 __declspec(noinline) inline void blendPrevClipPose(const ActorPoseSlot& actor, float alpha, PoseT& pose) {
     PoseT prevPose{};
     actor.prevClip->sampleInto(actor.prevClipTime, prevPose, actor.prevClip->isLooping());
+
+    // Blend the slide, not the raw offset: a lerp of offsets collapses the waist when the pelvis turns ~180 deg
+    const bool blendSpine0 = pose.hasSpine0Off || prevPose.hasSpine0Off;
+    float slideCur[3], slidePrev[3];
+    if (blendSpine0) {
+        calcSpine0Slide(pose, slideCur);
+        calcSpine0Slide(prevPose, slidePrev);
+    }
 
     for (int k = 0; k < 3; ++k) {
         pose.rootPos[k] = prevPose.rootPos[k] + alpha * (pose.rootPos[k] - prevPose.rootPos[k]);
@@ -2925,6 +3407,11 @@ __declspec(noinline) inline void blendPrevClipPose(const ActorPoseSlot& actor, f
             qmath::slerp(prevPose.qDelta[s], idQ, alpha, pose.qDelta[s]);
             pose.hasSlot[s] = 1;
         }
+    }
+    if (blendSpine0) {
+        guessSpine0Off(pose, pose.spine0Off);
+        for (int k = 0; k < 3; ++k) pose.spine0Off[k] += slidePrev[k] + alpha * (slideCur[k] - slidePrev[k]);
+        pose.hasSpine0Off = true;
     }
 }
 
@@ -2991,6 +3478,15 @@ static constexpr int8_t kSkyParent[kContactJointCount] = {
 };
 
 template <typename PoseT>
+inline void guessSpine0Off(const PoseT& pose, float out[3]) {
+    const float* qPelv = (pose.hasSlot[SLOT_PELVIS] != 0) ? pose.qDelta[SLOT_PELVIS] : pose.rootRotDelta;
+    const float* qSp0  = (pose.hasSlot[SLOT_SPINE0] != 0) ? pose.qDelta[SLOT_SPINE0] : qPelv;
+    float qCom[4];
+    qmath::slerp(qPelv, qSp0, 0.5f, qCom);
+    math::qrot(qCom, kSkyRestOff[1], out);
+}
+
+template <typename PoseT>
 inline void reconstructSkyrimPose(const PoseT& pose,
                                   float actorScale,
                                   const float sceneOff[3],
@@ -3006,7 +3502,9 @@ inline void reconstructSkyrimPose(const PoseT& pose,
     float qCom[4];
     qmath::slerp(qPelv, qSp0, 0.5f, qCom);
 
-    {
+    if (pose.hasSpine0Off) {
+        for (int k = 0; k < 3; ++k) outSky[1][k] = outSky[0][k] + pose.spine0Off[k] * sc;
+    } else {
         const float off[3] = {kSkyRestOff[1][0] * sc, kSkyRestOff[1][1] * sc, kSkyRestOff[1][2] * sc};
         float rotOff[3];
         math::qrot(qCom, off, rotOff);
@@ -3114,6 +3612,12 @@ inline void evalGtaContactFK(const ActorPoseSlot& a,
 
     const float* qPelvChar = (pose.hasSlot[SLOT_PELVIS] != 0) ? pose.qDelta[SLOT_PELVIS] : pose.rootRotDelta;
 
+    // Same SKEL_Spine_Root translation as applyPoseToActor (pelvis & legs are siblings, so they stay put)
+    float spShiftChar[3], spShiftObj[3] = {0.0f, 0.0f, 0.0f};
+    if (a.spineRootSlot >= 0 && calcGtaSpineShift(a, pose, spShiftChar)) {
+        math::qrot(a.qBasis, spShiftChar, spShiftObj);
+    }
+
     for (int k = 1; k < kContactNodeCount; ++k) {
         const ContactNode& cn = rig.nodes[k];
         const int par = (cn.parNode >= 0 && cn.parNode < k) ? cn.parNode : 0;
@@ -3130,6 +3634,9 @@ inline void evalGtaContactFK(const ActorPoseSlot& a,
         nodeP[k][0] = nodeP[par][0] + rotT[0];
         nodeP[k][1] = nodeP[par][1] + rotT[1];
         nodeP[k][2] = nodeP[par][2] + rotT[2];
+        if (cn.isSpineRoot) {
+            for (int c = 0; c < 3; ++c) nodeP[k][c] += spShiftObj[c];
+        }
 
         float qDeltaChar[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         bool  applyRot      = false;
@@ -3538,6 +4045,19 @@ inline void solveTwoBoneArmIK(const float pSh[3],
     qmath::normalize(outQDf);
 }
 
+// A lone actor gets contact IK (own body only) when a baked track of a solo scene is attached to it
+inline bool soloContactIk(const ActorPoseSlot& a) {
+    return a.contactTrack && a.contactTrack->actorCount == 1 && g_useContactTracks.load(std::memory_order_relaxed);
+}
+static_assert(contacts::kHandSegs == kPartnerSegCount && contacts::kMaxSlots == kMaxActors);
+
+inline void clearFingerTurns(float q[2][5][4]) {
+    for (int s = 0; s < 2; ++s) for (int f = 0; f < 5; ++f) {
+        q[s][f][0] = q[s][f][1] = q[s][f][2] = 0.0f;
+        q[s][f][3] = 1.0f;
+    }
+}
+
 // Compact worker-thread Contact IK solver (< 2.6 KB stack frame, down from 11.4 KB):
 //   - Tracks up to kMaxIkActors=3 active actors (actorIdx at local slot 0 + up to 2 closest partners)
 //   - Reuses a single posBuf[3][25][3] for skyPos then gtaPos (preserving only skyPalm[3][2][3])
@@ -3548,7 +4068,9 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                                                      const SampledPose& myPose,
                                                      float qIkClav[2][4],
                                                      float qIkUArm[2][4],
-                                                     float qIkFArm[2][4]) {
+                                                     float qIkFArm[2][4],
+                                                     float qIkFinger[2][5][4]) {
+    clearFingerTurns(qIkFinger);
     for (int s = 0; s < 2; ++s) {
         qIkClav[s][0] = 0.0f; qIkClav[s][1] = 0.0f; qIkClav[s][2] = 0.0f; qIkClav[s][3] = 1.0f;
         qIkUArm[s][0] = 0.0f; qIkUArm[s][1] = 0.0f; qIkUArm[s][2] = 0.0f; qIkUArm[s][3] = 1.0f;
@@ -3556,10 +4078,13 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
     }
 
     if (!g_enableContactIK.load(std::memory_order_relaxed)) return;
-    if (!st || st->actorCount < 2 || actorIdx < 0 || actorIdx >= st->actorCount || actorIdx >= kMaxActors) return;
+    if (!st || actorIdx < 0 || actorIdx >= st->actorCount || actorIdx >= kMaxActors) return;
 
     const int nActors = std::min(st->actorCount, kMaxActors);
     const ActorPoseSlot& me = st->actors[actorIdx];
+    const bool useTracks = g_useContactTracks.load(std::memory_order_relaxed);
+    const bool soloOk    = soloContactIk(me);
+    if (nActors < 2 && !soloOk) return;
     if (!me.active || !me.clip || !me.contactRig.valid) return;
 
     static constexpr int kMaxIkActors  = 3;
@@ -3577,7 +4102,8 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
         const float dx = (a.entityRootChar[0] + a.sceneLocalOff[0]) - (me.entityRootChar[0] + me.sceneLocalOff[0]);
         const float dy = (a.entityRootChar[1] + a.sceneLocalOff[1]) - (me.entityRootChar[1] + me.sceneLocalOff[1]);
         const float dz = (a.entityRootChar[2] + a.sceneLocalOff[2]) - (me.entityRootChar[2] + me.sceneLocalOff[2]);
-        const float d2 = dx * dx + dy * dy + dz * dz;
+        float d2 = dx * dx + dy * dy + dz * dz;
+        if (useTracks) d2 -= contacts::partnerPriority(me, a);  // a partner our hands hold beats a closer bystander
         if (localCount < kMaxIkActors) {
             actorMap[localCount]     = i;
             partnerDist2[localCount] = d2;
@@ -3593,13 +4119,14 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
             }
         }
     }
-    if (localCount < 2) return;
+    if (localCount < 2 && !soloOk) return;
 
     // 1. Reconstruct Skyrim canonical poses into shared posBuf (reused for gtaPos after step 2!)
     float       posBuf[kMaxIkActors][kContactJointCount][3];
     float       skyPalm[kMaxIkActors][2][3];
     ContactPose cachedPartnerPose{};
     int         cachedPartnerLocal = -1;
+    float       qPelvisAnim[kMaxIkActors][4] = {};  // clip pelvis rotation per local actor (fingertip surface fit)
 
     for (int li = 0; li < localCount; ++li) {
         const ActorPoseSlot& a = st->actors[actorMap[li]];
@@ -3611,11 +4138,14 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
         };
         if (li == 0) {
             reconstructSkyrimPose(myPose, a.actorScale, skyOff, a.sceneLocalYawRad, posBuf[0]);
+            std::memcpy(qPelvisAnim[0], myPose.hasSlot[SLOT_PELVIS] ? myPose.qDelta[SLOT_PELVIS] : myPose.rootRotDelta, 16);
         } else {
             cachedPartnerPose = ContactPose{};
             sampleActorContactPoseAt(a, nowSec, cachedPartnerPose);
             cachedPartnerLocal = li;
             reconstructSkyrimPose(cachedPartnerPose, a.actorScale, skyOff, a.sceneLocalYawRad, posBuf[li]);
+            std::memcpy(qPelvisAnim[li], cachedPartnerPose.hasSlot[SLOT_PELVIS] ? cachedPartnerPose.qDelta[SLOT_PELVIS]
+                                                                                 : cachedPartnerPose.rootRotDelta, 16);
         }
         std::memcpy(skyPalm[li][0], posBuf[li][CJOINT_L_PALM], 12);
         std::memcpy(skyPalm[li][1], posBuf[li][CJOINT_R_PALM], 12);
@@ -3637,11 +4167,45 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
     int      candCount[kMaxIkActors][2] = {};
     bool     domIsArm[kMaxIkActors][2]  = {};
 
+    // Baked contacts per hand. Target, segment and strength come from the track; where along the segment and how far
+    // off it is read from the live Skyrim pose, so strokes keep the animator's motion exactly.
+    struct BakedCand {
+        int8_t  local;
+        uint8_t segIdx;
+        uint8_t flags;   // contacts::ContactFlags
+        float   w;
+        float   t;
+        float   pOff[3];
+    };
+    BakedCand baked[kMaxIkActors][2][contacts::kMaxHandTargets];
+    uint8_t   bakedCount[kMaxIkActors][2] = {};
+    auto addBaked = [&](int ai, int side, float clipSec) {
+        contacts::HandTarget ht[contacts::kMaxHandTargets];
+        const int n = contacts::gatherHandTargets(*st, actorMap[ai], nActors, side, nowSec, clipSec, ht);
+        for (int k = 0; k < n; ++k) {
+            int bl = -1;
+            for (int li = 0; li < localCount; ++li) if (actorMap[li] == ht[k].actorIdx) bl = li;
+            const ContactSegDef& seg = kPartnerSegs[ht[k].segment];
+            if (bl < 0 || (bl == ai && seg.isArm)) continue;
+            BakedCand& b = baked[ai][side][bakedCount[ai][side]++];
+            b.local  = static_cast<int8_t>(bl);
+            b.segIdx = ht[k].segment;
+            b.flags  = ht[k].flags;
+            b.w      = ht[k].w;
+            const float* pPalm = posBuf[ai][side == 0 ? CJOINT_L_PALM : CJOINT_R_PALM];
+            float cp[3];
+            math::closestPointOnSegment(pPalm, posBuf[bl][seg.jA], posBuf[bl][seg.jB], cp, b.t);
+            for (int d = 0; d < 3; ++d) b.pOff[d] = pPalm[d] - cp[d];
+        }
+    };
+
     // Fix #6 (self-touch target): kPartnerSegs indices for the actor's OWN body parts a hand may
     // legitimately rest on (Pelvis, LowerTorso, L/R Thigh) — never its own arms.
     static constexpr int kSelfTargetSegs[4] = {5, 4, 12, 13};
 
     auto detectForActor = [&](int ai) {
+        const ActorPoseSlot& self = st->actors[actorMap[ai]];
+        const float clipSec = (self.contactTrack || self.prevContactTrack) ? evalActorClipTime(self, nowSec) : -1.0f;
         for (int side = 0; side < 2; ++side) {
             const float* pWrist = posBuf[ai][side == 0 ? SLOT_L_HAND : SLOT_R_HAND];
             const float* pPalm  = posBuf[ai][side == 0 ? CJOINT_L_PALM : CJOINT_R_PALM];
@@ -3775,13 +4339,14 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
 
             candCount[ai][side] = cnt;
             domIsArm[ai][side]  = (cnt > 0) ? bestArm : false;
+            if (useTracks && clipSec >= 0.0f) addBaked(ai, side, clipSec);
         }
     };
 
     detectForActor(0);
 
     // Fix #4: Allow capsule avoidance even when candCount[0] == 0; only early-out when no partner is within 1.5m
-    bool anyPartnerNear = false;
+    bool anyPartnerNear = (localCount < 2);  // solo: own body is always near
     const float mySceneSc = (me.sceneScale > 0.25f) ? me.sceneScale : 1.0f;
     for (int li = 1; li < localCount; ++li) {
         const float ptSc = (st->actors[actorMap[li]].sceneScale > 0.25f) ? st->actors[actorMap[li]].sceneScale : mySceneSc;
@@ -3793,7 +4358,8 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
             break;
         }
     }
-    const bool hasMyContact = (candCount[0][0] > 0 || candCount[0][1] > 0);
+    auto hasContact = [&](int ai, int side) { return candCount[ai][side] > 0 || bakedCount[ai][side] > 0; };
+    const bool hasMyContact = hasContact(0, 0) || hasContact(0, 1);
     if (!anyPartnerNear && !hasMyContact) {
         return;  // Fast early-out: no partner within 1.5m and neither hand near any partner segment
     }
@@ -3815,10 +4381,70 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
             skyMyPa[side][d] = posBuf[0][jPa][d] * mySceneSc;
         }
     }
+    // Hand on a woman's groin / belly: fit the fingertips instead of the knuckles (the marks are from a female body).
+    // The touched body is her own (a woman's own hand) or a female partner's when the baked contact is genital
+    // (fingering / rubbing, user item 7: the knuckle offset from the pelvis bone sank the fingertips ~4-5 cm into
+    // the GTA body, whose pubis stands further in front of the hip joints than Skyrim's).
+    const selftouch::Rig& handRig = me.contactRig.touch;
+    auto yawOf = [&](int li) { return st->actors[actorMap[li]].sceneLocalYawRad; };
+    auto toChar  = [](float yaw, const float v[3], float o[3]) {
+        const float c = std::cos(yaw), s = std::sin(yaw);
+        o[0] = c * v[0] + s * v[1]; o[1] = c * v[1] - s * v[0]; o[2] = v[2];
+    };
+    auto toScene = [](float yaw, const float v[3], float o[3]) {
+        const float c = std::cos(yaw), s = std::sin(yaw);
+        o[0] = c * v[0] - s * v[1]; o[1] = c * v[1] + s * v[0]; o[2] = v[2];
+    };
+    auto reYaw = [&](float fromYaw, float toYaw, float v[3]) {  // character axes of one actor -> of another
+        if (std::fabs(fromYaw - toYaw) < 1e-5f) return;
+        float s[3];
+        toScene(fromYaw, v, s);
+        toChar(toYaw, s, v);
+    };
+    int  touchLocal[2] = {-1, -1};  // local actor whose groin the hand touches
+    auto isTouch = [&](const BakedCand& c, int side) {
+        return c.local == touchLocal[side] && (c.segIdx == 4 || c.segIdx == 5);  // LowerTorso, Pelvis
+    };
+    selftouch::Hand touchHand[2];
+    float           touchWrist[2][3] = {};            // Skyrim wrist from the hips, later the GTA wrist in the scene
+    float           touchFit[2]      = {0.0f, 0.0f};  // how much the fingertip target replaces the knuckle one
+    float           touchW[2]        = {0.0f, 0.0f};  // contact weight
+    if (selftouch::g_enabled.load(std::memory_order_relaxed)) {
+        for (int side = 0; side < 2; ++side) {
+            float best = 0.0f;
+            for (int k = 0; k < bakedCount[0][side]; ++k) {
+                const BakedCand& c = baked[0][side][k];
+                if (c.segIdx != 4 && c.segIdx != 5) continue;
+                const ActorPoseSlot& b = st->actors[actorMap[c.local]];
+                const bool okBody = !b.penis.isMale && b.contactRig.touch.pelvisOk &&
+                                    (c.local == 0 ? !me.penis.isMale : (c.flags & contacts::CF_GENITAL) != 0);
+                if (okBody && c.w > best) {
+                    best             = c.w;
+                    touchLocal[side] = c.local;
+                }
+            }
+            if (touchLocal[side] < 0) continue;
+            for (int k = 0; k < bakedCount[0][side]; ++k) {
+                if (isTouch(baked[0][side][k], side)) touchW[side] += baked[0][side][k].w;
+            }
+            if (touchW[side] < 1e-4f) continue;
+            const int   tl   = touchLocal[side];
+            const float tlSc = (st->actors[actorMap[tl]].sceneScale > 0.25f) ? st->actors[actorMap[tl]].sceneScale : mySceneSc;
+            selftouch::prepareHand(myPose, handRig, side, (me.actorScale > 0.25f) ? me.actorScale : 1.0f,
+                                   (me.entityScale > 0.25f) ? me.entityScale : 1.0f, touchHand[side],
+                                   me.penis.isMale ? 1.0f : selftouch::kFemaleHandScale);
+            float v[3];
+            for (int d = 0; d < 3; ++d) v[d] = skyMyHa[side][d] - posBuf[tl][SLOT_PELVIS][d] * tlSc;
+            toChar(yawOf(tl), v, touchWrist[side]);
+        }
+    }
+
     // Fix #5 (self-touch): append Actor 0's OWN Pelvis + MidTorso + L/R Thigh capsules (indices
     // 0,1,5,6 of the 7-capsule body set; excludes arms/chest/head) so forearm & hand clear own body.
-    static constexpr int kSelfCaps = 4;
-    static constexpr int kSelfCapSrc[kSelfCaps] = {0, 1, 5, 6};  // Pelvis, MidTorso, L_Thigh, R_Thigh
+    // Head added 2026-12-18: GTA's shorter neck/torso puts the head ~6 cm lower than in Skyrim, so an arm used as a
+    // pillow ended up inside it (adult lying-side scenes). Only the excess over Skyrim is pushed out.
+    static constexpr int kSelfCaps = 5;
+    static constexpr int kSelfCapSrc[kSelfCaps] = {0, 1, 5, 6, 4};  // Pelvis, MidTorso, L_Thigh, R_Thigh, Head
     static constexpr int kMaxPartnerCaps = (kMaxIkActors - 1) * kAvoidCapsPerPartner;
     AvoidCapsule partnerCapsSky[kMaxPartnerCaps + kSelfCaps];
     AvoidCapsule partnerCapsGta[kMaxPartnerCaps + kSelfCaps];
@@ -3877,6 +4503,36 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
         for (int k = 0; k < kSelfCaps; ++k) partnerCapsGta[selfCapBase + k] = selfTmp[kSelfCapSrc[k]];
     }
     numPartnerCaps += kSelfCaps;  // self capsules now included in the Fix #4 excess-penetration loop
+
+    for (int side = 0; side < 2; ++side) {
+        if (!touchHand[side].ok) continue;
+        const int            tl   = touchLocal[side];
+        const ActorPoseSlot& body = st->actors[actorMap[tl]];
+        const float bodySc  = (body.sceneScale > 0.25f) ? body.sceneScale : mySceneSc;
+        const float bodyAct = (body.actorScale > 0.25f) ? body.actorScale : 1.0f;
+        const float bodyEnt = (body.entityScale > 0.25f) ? body.entityScale : 1.0f;
+        selftouch::Hand& h = touchHand[side];
+        for (int f = 0; f < 5; ++f) {  // the marks live in the touched body's character axes
+            reYaw(me.sceneLocalYawRad, yawOf(tl), h.skyTip[f]);
+            reYaw(me.sceneLocalYawRad, yawOf(tl), h.gtaBase[f]);
+            reYaw(me.sceneLocalYawRad, yawOf(tl), h.gtaTip[f]);
+        }
+        touchFit[side] = selftouch::aim(h, body.contactRig.touch, qPelvisAnim[tl], touchWrist[side], mySceneSc,
+                                        bodySc * bodyAct, bodyEnt);
+        if (touchFit[side] < 1e-4f) {
+            h.ok = false;
+            continue;
+        }
+        float wrist[3], w[3];
+        selftouch::wristFromTips(h, wrist);
+        toScene(yawOf(tl), wrist, w);
+        for (int d = 0; d < 3; ++d) touchWrist[side][d] = w[d] + posBuf[tl][SLOT_PELVIS][d];
+        for (int f = 0; f < 5; ++f) {  // back to our own axes for turnFingers (targets stay from the body's hips)
+            reYaw(yawOf(tl), me.sceneLocalYawRad, h.gtaBase[f]);
+            reYaw(yawOf(tl), me.sceneLocalYawRad, h.gtaTip[f]);
+            reYaw(yawOf(tl), me.sceneLocalYawRad, h.target[f]);
+        }
+    }
 
     float ikHand[kMaxIkActors][2][3];
     float ikElbow[kMaxIkActors][2][3];
@@ -3957,11 +4613,20 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
             }
         }
 
+        // Two palms holding each other meet halfway
+        auto mutualPalmTarget = [&](int ai, int side, int bi, int ps, float sceneSc, float outPalm[3]) {
+            const float* pA = posBuf[ai][side == 0 ? CJOINT_L_PALM : CJOINT_R_PALM];
+            const float* pB = posBuf[bi][ps   == 0 ? CJOINT_L_PALM : CJOINT_R_PALM];
+            for (int d = 0; d < 3; ++d) {
+                outPalm[d] = 0.5f * (pA[d] + pB[d]) + 0.5f * (skyPalm[ai][side][d] - skyPalm[bi][ps][d]) * sceneSc;
+            }
+        };
+
         // 5. Softmax blended wrist target (tau = 0.008m, scaled by sceneScale ONLY since skyPos has actorScale)
         auto computeBlendedTarget = [&](int ai, int side, int mutBi, int mutPs,
                                         float outTgt[3], float& outW) -> bool {
             const int cnt = candCount[ai][side];
-            if (cnt <= 0) return false;
+            if (!hasContact(ai, side)) return false;
 
             const float* pMyPalmFk  = posBuf[ai][side == 0 ? CJOINT_L_PALM : CJOINT_R_PALM];
             const float* pMyWristFk = posBuf[ai][side == 0 ? SLOT_L_HAND   : SLOT_R_HAND];
@@ -3971,8 +4636,8 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                 pMyPalmFk[2] - pMyWristFk[2],
             };
 
-            float minSc = cands[ai][side][0].score;
-            for (int k = 1; k < cnt; ++k) {
+            float minSc = 1e9f;
+            for (int k = 0; k < cnt; ++k) {
                 minSc = std::min(minSc, cands[ai][side][k].score);
             }
 
@@ -3989,16 +4654,11 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                 float desPalm[3];
 
                 if (mutBi >= 0 && c.partnerLocal == mutBi && seg.isArm && seg.armSide == mutPs) {
-                    const float* pPtPalmFk = posBuf[mutBi][mutPs == 0 ? CJOINT_L_PALM : CJOINT_R_PALM];
-                    const float* skyPA     = skyPalm[ai][side];
-                    const float* skyPB     = skyPalm[mutBi][mutPs];
-                    for (int d = 0; d < 3; ++d) {
-                        desPalm[d] = 0.5f * (pMyPalmFk[d] + pPtPalmFk[d]) +
-                                     0.5f * (skyPA[d] - skyPB[d]) * sceneSc;
-                    }
+                    mutualPalmTarget(ai, side, mutBi, mutPs, sceneSc, desPalm);
                 } else {
-                    const float* gA = curPos(c.partnerLocal, seg.jA);
-                    const float* gB = curPos(c.partnerLocal, seg.jB);
+                    // A paired hand always works from FK (in pass 1 that is what curPos returns anyway)
+                    const float* gA = (mutBi >= 0) ? posBuf[c.partnerLocal][seg.jA] : curPos(c.partnerLocal, seg.jA);
+                    const float* gB = (mutBi >= 0) ? posBuf[c.partnerLocal][seg.jB] : curPos(c.partnerLocal, seg.jB);
                     const float oneMinusT = 1.0f - c.t;
                     for (int d = 0; d < 3; ++d) {
                         const float gCp = oneMinusT * gA[d] + c.t * gB[d];
@@ -4013,13 +4673,53 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                 wMax    = std::max(wMax, c.w);
             }
 
-            if (den < 1e-8f || wMax < 1e-4f) return false;
+            if (den < 1e-8f || wMax < 1e-4f) {
+                den = 1.0f;
+                wMax = num[0] = num[1] = num[2] = 0.0f;
+            }
             const float invDen = 1.0f / den;
             outTgt[0] = num[0] * invDen;
             outTgt[1] = num[1] * invDen;
             outTgt[2] = num[2] * invDen;
             outW      = wMax;
-            return true;
+
+            // Baked contacts take over in proportion to their strength. The hand moves by w * (target - FK), so
+            // mixing the weighted targets is continuous through every fade.
+            float bSum = 0.0f, bNum[3] = {0.0f, 0.0f, 0.0f};
+            for (int k = 0; k < bakedCount[ai][side]; ++k) {
+                const BakedCand& c = baked[ai][side][k];
+                const ContactSegDef& seg = kPartnerSegs[c.segIdx];
+                const float* gA = curPos(c.local, seg.jA);
+                const float* gB = curPos(c.local, seg.jB);
+                float desPalm[3];
+                for (int d = 0; d < 3; ++d) desPalm[d] = gA[d] + c.t * (gB[d] - gA[d]) + c.pOff[d] * sceneSc;
+                if (ai == 0 && touchHand[side].ok && isTouch(c, side)) {
+                    for (int d = 0; d < 3; ++d) desPalm[d] += touchFit[side] * (touchWrist[side][d] + gtaPalmOff[d] - desPalm[d]);
+                }
+                if (seg.isArm) {  // the held hand holds back: meet halfway, as far as both tracks say so
+                    float m = 0.0f;
+                    for (int j = 0; j < bakedCount[c.local][seg.armSide]; ++j) {
+                        const BakedCand& o = baked[c.local][seg.armSide][j];
+                        if (o.local == ai && kPartnerSegs[o.segIdx].isArm && kPartnerSegs[o.segIdx].armSide == side) {
+                            m = std::max(m, std::min(c.w, o.w));
+                        }
+                    }
+                    if (m > 0.0f) {
+                        float mid[3];
+                        mutualPalmTarget(ai, side, c.local, seg.armSide, sceneSc, mid);
+                        for (int d = 0; d < 3; ++d) desPalm[d] += m * (mid[d] - desPalm[d]);
+                    }
+                }
+                for (int d = 0; d < 3; ++d) bNum[d] += c.w * (desPalm[d] - gtaPalmOff[d]);
+                bSum += c.w;
+            }
+            if (bSum > 1e-4f) {
+                const float b  = std::min(1.0f, bSum);
+                const float wL = (1.0f - b) * wMax;
+                outW = wL + b;
+                for (int d = 0; d < 3; ++d) outTgt[d] = (wL * outTgt[d] + b * bNum[d] / bSum) / outW;
+            }
+            return outW >= 1e-4f;
         };
 
         auto solveOneArm = [&](int ai, int side, const float tgt[3], float w) {
@@ -4096,13 +4796,13 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
 
         for (int ai = 0; ai < localCount; ++ai) {
             for (int side = 0; side < 2; ++side) {
-                if (candCount[ai][side] == 0) continue;
+                if (!hasContact(ai, side)) continue;
                 if (mutualActor[ai][side] >= 0) {
                     if (computeBlendedTarget(ai, side, mutualActor[ai][side], mutualSide[ai][side],
                                              p1Tgt[ai][side], p1W[ai][side])) {
                         hasP1[ai][side] = true;
                     }
-                } else if (!domIsArm[ai][side]) {
+                } else if (!domIsArm[ai][side] || bakedCount[ai][side] > 0) {  // baked: solving order never flips
                     if (computeBlendedTarget(ai, side, -1, -1, p1Tgt[ai][side], p1W[ai][side])) {
                         hasP1[ai][side] = true;
                     }
@@ -4121,8 +4821,15 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
         for (int ai = 0; ai < localCount; ++ai) {
             for (int side = 0; side < 2; ++side) {
                 const int cnt = candCount[ai][side];
-                if (cnt == 0 || mutualActor[ai][side] >= 0) continue;
-                bool anyArm = !hasP1[ai][side];
+                // A baked contact on an arm follows where pass 1 left that arm (also for hands paired above)
+                bool bakedOnArm = false;
+                for (int k = 0; k < bakedCount[ai][side]; ++k) {
+                    const ContactSegDef& seg = kPartnerSegs[baked[ai][side][k].segIdx];
+                    bakedOnArm |= seg.isArm || seg.jB == SLOT_L_FOREARM || seg.jB == SLOT_R_FOREARM;
+                }
+                const int mutBi = mutualActor[ai][side];
+                if (!hasContact(ai, side) || (mutBi >= 0 && !bakedOnArm)) continue;
+                bool anyArm = bakedOnArm || !hasP1[ai][side];
                 if (!anyArm) {
                     for (int k = 0; k < cnt; ++k) {
                         if (cands[ai][side][k].isArm != 0u) {
@@ -4133,7 +4840,7 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                 }
                 if (anyArm) {
                     float tgt[3], w = 0.0f;
-                    if (computeBlendedTarget(ai, side, -1, -1, tgt, w)) {
+                    if (computeBlendedTarget(ai, side, mutBi, mutualSide[ai][side], tgt, w)) {
                         solveOneArm(ai, side, tgt, w);
                     }
                 }
@@ -4164,6 +4871,7 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
             float curEl[3], curHa[3];
             std::memcpy(curEl, ikElbow[0][side], 12);
             std::memcpy(curHa, ikHand[0][side],  12);
+            const float touchHold = touchHand[side].ok ? std::clamp(touchW[side] * touchFit[side], 0.0f, 1.0f) : 0.0f;
 
             for (int iter = 0; iter < 2; ++iter) {
                 float pushHa[3]     = {0.0f, 0.0f, 0.0f};
@@ -4206,8 +4914,10 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                                     // Forearm self-collision: bias push strongly into elbow (pole deflection)
                                     // and attenuate/cap hand displacement so the forearm arcs cleanly around
                                     // belly/thigh while the hand stays near the groin/body target.
+                                    // A hand whose fingertips are fitted onto a groin stays there: only the elbow
+                                    // swings out (user item 9: this push slid the hand ~3-4 cm onto the thigh).
                                     const float kEl = pushMag * (1.0f + 0.45f * (1.0f - sG));
-                                    const float kHa = pushMag * (0.20f + 0.80f * sG) * 0.50f;
+                                    const float kHa = pushMag * (0.20f + 0.80f * sG) * 0.50f * (1.0f - touchHold);
                                     pushEl[0]     += outDir[0] * kEl; pushEl[1]     += outDir[1] * kEl; pushEl[2]     += outDir[2] * kEl;
                                     selfPushHa[0] += outDir[0] * kHa; selfPushHa[1] += outDir[1] * kHa; selfPushHa[2] += outDir[2] * kHa;
                                 } else {
@@ -4287,6 +4997,14 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
         }
     }
 
+    for (int side = 0; side < 2; ++side) {
+        if (!touchHand[side].ok) continue;
+        float v[3], wrist[3];
+        for (int d = 0; d < 3; ++d) v[d] = ikHand[0][side][d] - posBuf[touchLocal[side]][SLOT_PELVIS][d];
+        toChar(me.sceneLocalYawRad, v, wrist);
+        selftouch::turnFingers(touchHand[side], wrist, touchW[side] * touchFit[side], qIkFinger[side]);
+    }
+
     // 8. Convert scene-space IK deltas into actorIdx's local character space via inv(qYaw) * qScene * qYaw
     const bool hasYaw = std::fabs(me.sceneLocalYawRad) > 1e-5f;
     float qYaw[4]    = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -4332,6 +5050,7 @@ struct alignas(64) ContactIkCache {
     float                 qClav[2][4] = {};
     float                 qUArm[2][4] = {};
     float                 qFArm[2][4] = {};
+    float                 qFinger[2][5][4] = {};
 };
 inline ContactIkCache g_ikCache[kMaxActors];
 
@@ -4341,9 +5060,12 @@ inline void solveActorContactIKCached(const ActivePoseState* st,
                                       const SampledPose& myPose,
                                       float qIkClav[2][4],
                                       float qIkUArm[2][4],
-                                      float qIkFArm[2][4]) {
+                                      float qIkFArm[2][4],
+                                      float qIkFinger[2][5][4]) {
     if (!g_enableContactIK.load(std::memory_order_relaxed) ||
-        !st || st->actorCount < 2 || actorIdx < 0 || actorIdx >= st->actorCount || actorIdx >= kMaxActors) {
+        !st || actorIdx < 0 || actorIdx >= st->actorCount || actorIdx >= kMaxActors ||
+        (st->actorCount < 2 && !soloContactIk(st->actors[actorIdx]))) {
+        clearFingerTurns(qIkFinger);
         for (int s = 0; s < 2; ++s) {
             qIkClav[s][0] = 0.0f; qIkClav[s][1] = 0.0f; qIkClav[s][2] = 0.0f; qIkClav[s][3] = 1.0f;
             qIkUArm[s][0] = 0.0f; qIkUArm[s][1] = 0.0f; qIkUArm[s][2] = 0.0f; qIkUArm[s][3] = 1.0f;
@@ -4372,20 +5094,22 @@ inline void solveActorContactIKCached(const ActivePoseState* st,
         cache.myClip == myClip &&
         cache.partnerClip == ptClip &&
         cache.actorCount == nActors) {
-        float c[2][4], u[2][4], f[2][4];
+        float c[2][4], u[2][4], f[2][4], g[2][5][4];
         std::memcpy(c, cache.qClav, sizeof(c));
         std::memcpy(u, cache.qUArm, sizeof(u));
         std::memcpy(f, cache.qFArm, sizeof(f));
+        std::memcpy(g, cache.qFinger, sizeof(g));
         std::atomic_thread_fence(std::memory_order_acquire);
         if (cache.seq.load(std::memory_order_relaxed) == s1) {
             std::memcpy(qIkClav, c, sizeof(c));
             std::memcpy(qIkUArm, u, sizeof(u));
             std::memcpy(qIkFArm, f, sizeof(f));
+            std::memcpy(qIkFinger, g, sizeof(g));
             return;
         }
     }
 
-    solveActorContactIK(st, actorIdx, nowSec, myPose, qIkClav, qIkUArm, qIkFArm);
+    solveActorContactIK(st, actorIdx, nowSec, myPose, qIkClav, qIkUArm, qIkFArm, qIkFinger);
 
     uint32_t exp = cache.seq.load(std::memory_order_relaxed);
     if ((exp & 1u) == 0u &&
@@ -4398,9 +5122,16 @@ inline void solveActorContactIKCached(const ActivePoseState* st,
         std::memcpy(cache.qClav, qIkClav, sizeof(cache.qClav));
         std::memcpy(cache.qUArm, qIkUArm, sizeof(cache.qUArm));
         std::memcpy(cache.qFArm, qIkFArm, sizeof(cache.qFArm));
+        std::memcpy(cache.qFinger, qIkFinger, sizeof(cache.qFinger));
         cache.seq.store(exp + 2u, std::memory_order_release);
     }
 }
+
+}  // namespace ostim::skel
+
+#include "body_ik.h"  // head/neck + leg IK (uses the rig types above)
+
+namespace ostim::skel {
 
 struct alignas(64) OralAimState {
     uintptr_t skelObj       = 0;
@@ -4408,7 +5139,10 @@ struct alignas(64) OralAimState {
     float     yawRad        = 0.0f;  // EMA-smoothed oral yaw delta (rad) around MH_C_PenisBase local +Y
     float     lenBoost      = 1.0f;  // EMA-smoothed gentle oral length boost (1.0 .. 1.12)
     double    lastSec       = 0.0;
+    int8_t    oralPartner   = -1;    // Oral: actor whose mouth is on the shaft (release hysteresis)
+    uint16_t  gripMask      = 0;     // Handjob: palms gripping the shaft, bit = actor*2 + (0 left, 1 right)
 };
+static_assert(kMaxActors * 2 <= 16, "OralAimState::gripMask holds two palms per actor");
 inline OralAimState g_oralAim[kMaxActors];
 
 // Lock-free seqlock cache of each actor's COMPLETED post-guardedSkelUpdate world mouth & palm centers.
@@ -4418,15 +5152,21 @@ struct alignas(64) ActorContactCache {
     uintptr_t skelObj     = 0;
     float     mouthPos[3] = {0.0f, 0.0f, 0.0f};
     float     headFwdW[3] = {0.0f, 1.0f, 0.0f};
+    float     lipUpW[3]   = {0.0f, 0.0f, 1.0f};
     float     lPalmPos[3] = {0.0f, 0.0f, 0.0f};
     float     rPalmPos[3] = {0.0f, 0.0f, 0.0f};
     float     minBodyZ    = 1e9f;
+    float     hipMidPos[3] = {0.0f, 0.0f, 0.0f};        // midpoint of the hip joints
+    float     hipQ[4]     = {0.0f, 0.0f, 0.0f, 1.0f};   // character axes (right, forward, up) of the pelvis in world
+    float     hipSpan     = 0.0f;                       // distance between the hip joints (body scale included)
     double    updatedSec  = 0.0;
     uint8_t   hasMouth    = 0;
     uint8_t   hasFaceFwd  = 0;
+    uint8_t   hasLipUp    = 0;
     uint8_t   hasLPalm    = 0;
     uint8_t   hasRPalm    = 0;
     uint8_t   hasMinBodyZ = 0;
+    uint8_t   hasHips     = 0;
 };
 inline ActorContactCache    g_actorContactCache[kMaxActors];
 inline std::atomic<double>  g_geoOralGiverSec[kMaxActors];
@@ -4484,6 +5224,7 @@ __declspec(noinline) inline int applyRetargetedBonesPass(const ActorPoseSlot& ac
                                                          const float qIkClav[2][4],
                                                          const float qIkUArm[2][4],
                                                          const float qIkFArm[2][4],
+                                                         const float qIkFinger[2][5][4],
                                                          const float qSpRootObj[4],
                                                          bool wroteSpRoot,
                                                          uintptr_t buf,
@@ -4542,6 +5283,10 @@ __declspec(noinline) inline int applyRetargetedBonesPass(const ActorPoseSlot& ac
             else if (e.oanimSlotA == SLOT_R_UPPERARM) qIk = qIkUArm[1];
             else if (e.oanimSlotA == SLOT_L_FOREARM)  qIk = qIkFArm[0];
             else if (e.oanimSlotA == SLOT_R_FOREARM)  qIk = qIkFArm[1];
+            else if (e.oanimSlotA >= SLOT_L_THUMB0 && e.oanimSlotA <= SLOT_R_PINKY2) {
+                const int fi = e.oanimSlotA - SLOT_L_THUMB0;  // 2 hands x 5 fingers x 3 joints
+                qIk = qIkFinger[fi / 15][(fi % 15) / 3];
+            }
             if (qIk && std::fabs(qIk[3]) < 0.9999995f) {
                 float qCombined[4];
                 math::qmul(qIk, qDeltaChar, qCombined);
@@ -4618,6 +5363,78 @@ __declspec(noinline) inline int applyRetargetedBonesPass(const ActorPoseSlot& ac
 // ============================================================================
 //  SkeletonPose (0x04DA5740) Real-Time Retargeting Callback
 // ============================================================================
+// Pitch/yaw correction (relative to sosBend) that points the shaft at the mapped receiver's opening.
+// Leaves the outputs at 0 (= plain sosBend) when the receiver is missing, stale, out of reach or facing away.
+__declspec(noinline) inline void calcPenetrationAim(const ActivePoseState* state,
+                                                    int actorIdx,
+                                                    const ActorPoseSlot& actor,
+                                                    uintptr_t skelObj,
+                                                    int parIdx,
+                                                    double nowSec,
+                                                    float& outPitchDeltaDeg,
+                                                    float& outYawRad) {
+    const int ti = actor.facial.penisTargetIdx;
+    if (!g_enablePenetrationAim.load(std::memory_order_relaxed) || !state || ti < 0 || ti == actorIdx ||
+        ti >= std::min(state->actorCount, kMaxActors) || parIdx < 0 ||
+        actor.penis.sosBend <= -10 || actor.penis.shaftLen <= 0.0f) return;
+    const ActorPoseSlot& rcv = state->actors[ti];
+    if (!rcv.active || rcv.skelObj < 0x10000) return;
+
+    // Seqlock read of the receiver's completed hip frame
+    const ActorContactCache& cc = g_actorContactCache[ti];
+    float hip[3] = {}, hipQ[4] = {}, hipSpan = 0.0f;
+    bool  ok = false;
+    for (int att = 0; att < 2 && !ok; ++att) {
+        const uint32_t s0 = cc.seq.load(std::memory_order_acquire);
+        if ((s0 & 1u) != 0u) continue;
+        if (cc.skelObj != rcv.skelObj || !cc.hasHips) return;
+        std::memcpy(hip, cc.hipMidPos, 12);
+        std::memcpy(hipQ, cc.hipQ, 16);
+        hipSpan = cc.hipSpan;
+        const double ts = cc.updatedSec;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (cc.seq.load(std::memory_order_acquire) != s0) continue;
+        if ((nowSec - ts) > 0.25) return;
+        ok = true;
+    }
+    float base[3] = {}, qPar[4] = {};
+    if (!ok || !guardedWorldPos(skelObj, actor.penis.boneIdx[0], base) || !guardedWorldRot(skelObj, parIdx, qPar)) return;
+
+    const PenetrationSite& site = (actor.facial.penisTargetMode == PenisTargetMode::Anal) ? kAnalSite : kVaginalSite;
+    const float sc = std::clamp(hipSpan / kRefHipSpan, 0.70f, 1.40f);
+    const float pt[3] = {site.point[0] * sc, site.point[1] * sc, site.point[2] * sc};
+    float ptW[3], dirW[3];
+    math::qrot(hipQ, pt, ptW);
+    math::qrot(hipQ, site.dir, dirW);
+
+    // Aim at the opening while the tip is outside; once inside, shift the target deeper along the canal
+    // so the direction stays well defined (and steady) when the base reaches the opening.
+    float v[3] = {hip[0] + ptW[0] - base[0], hip[1] + ptW[1] - base[1], hip[2] + ptW[2] - base[2]};
+    const float dist  = math::vlen(v);
+    const float len   = actor.penis.shaftLen * ((actor.entityScale > 0.25f) ? actor.entityScale : 1.0f);
+    const float inner = kPenInnerFrac * std::max(0.0f, len - dist);
+    for (int k = 0; k < 3; ++k) v[k] += dirW[k] * inner;
+    if (!math::vnorm(v)) return;
+
+    float w = 1.0f - math::smoothstep(len + kPenRangeFull, len + kPenRangeZero, dist);
+    w *= math::smoothstep(kPenFacingZero, kPenFacingFull, math::vdot(v, dirW));
+    if (w <= 0.0f) return;
+
+    constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
+    float qParInv[4], vp[3];
+    math::qconj(qPar, qParInv);
+    math::qrot(qParInv, v, vp);  // parent axes: +X down, +Y forward, +Z right
+    const float basePitchDeg = std::clamp(static_cast<float>(actor.penis.sosBend), -9.0f, 9.0f) * 8.0f + 5.0f;
+    float dPitch = (std::atan2(vp[1], vp[0]) * kRadToDeg - 90.0f - actor.penis.chordOffsetDeg) / actor.penis.chordSlope
+                   - basePitchDeg;
+    if (dPitch < -180.0f) dPitch += 360.0f;
+    const float dYaw = -std::asin(std::clamp(vp[2], -1.0f, 1.0f)) * kRadToDeg;
+    w *= 1.0f - math::smoothstep(kPenMaxPitchDeg, kPenMaxPitchDeg + kPenFadeDeg, std::fabs(dPitch));
+    w *= 1.0f - math::smoothstep(kPenMaxYawDeg, kPenMaxYawDeg + kPenFadeDeg, std::fabs(dYaw));
+    outPitchDeltaDeg = std::clamp(dPitch, -kPenMaxPitchDeg, kPenMaxPitchDeg) * w;
+    outYawRad        = std::clamp(dYaw, -kPenMaxYawDeg, kPenMaxYawDeg) * w / kRadToDeg;
+}
+
 inline void applyPoseToActor(const ActivePoseState* state,
                              int actorIdx,
                              const ActorPoseSlot& actor,
@@ -4633,14 +5450,16 @@ inline void applyPoseToActor(const ActivePoseState* state,
     SampledPose pose{};
     sampleActorPoseAt(actor, nowSec, pose);
 
-    float qIkClav[2][4], qIkUArm[2][4], qIkFArm[2][4];
-    solveActorContactIKCached(state, actorIdx, nowSec, pose, qIkClav, qIkUArm, qIkFArm);
+    float qIkClav[2][4], qIkUArm[2][4], qIkFArm[2][4], qIkFinger[2][5][4];
+    solveActorContactIKCached(state, actorIdx, nowSec, pose, qIkClav, qIkUArm, qIkFArm, qIkFinger);
+    if (!diag::off(diag::kIk)) applyBodyIK(state, actorIdx, nowSec, pose, qIkUArm, qIkFArm);  // after the hand IK, which expects the authored pose
 
     auto localSlot = [&](int slotIdx) -> float* {
         return reinterpret_cast<float*>(buf + static_cast<size_t>(slotIdx) * 48);
     };
 
-    const bool syncFrame = (frame > 0x10000 && map > 0x10000 && (frame & 15u) == 0 && actor.totalBones > 0);
+    const bool syncFrame = !diag::off(diag::kFrame) &&
+                           (frame > 0x10000 && map > 0x10000 && (frame & 15u) == 0 && actor.totalBones > 0);
     ActorFrameSync* fs = (actorIdx >= 0 && actorIdx < kMaxActors) ? &g_frameSync[actorIdx] : nullptr;
     if (fs) {
         fs->skelObj.store(skelObj, std::memory_order_relaxed);
@@ -4655,7 +5474,7 @@ inline void applyPoseToActor(const ActivePoseState* state,
         fs->spineRootBoneIdx = -1;
         fs->pelvisBoneIdx    = -1;
         fs->boneCount        = 0;
-        fs->ovCount          = 0;
+        fs->clearOverrides();
     }
 
     // 1. Move SKEL_ROOT [0] to posed rootPos and reset SKEL_ROOT / SKEL_Spine_Root / SKEL_Pelvis locals.
@@ -4736,6 +5555,15 @@ inline void applyPoseToActor(const ActivePoseState* state,
         sr[4] = actor.spineRootBindT[0];
         sr[5] = actor.spineRootBindT[1];
         sr[6] = actor.spineRootBindT[2];
+        // Authored pelvis<->spine slide (v2 clips): char -> object -> parent (SKEL_ROOT) local, entity scale removed
+        float spShiftChar[3];
+        if (calcGtaSpineShift(actor, pose, spShiftChar)) {
+            const float invS = 1.0f / ((actor.entityScale > 0.25f) ? actor.entityScale : 1.0f);
+            float shObj[3], shLocal[3];
+            math::qrot(actor.qBasis, spShiftChar, shObj);
+            math::qrot(qSpParInv, shObj, shLocal);
+            for (int k = 0; k < 3; ++k) sr[4 + k] += shLocal[k] * invS;
+        }
         wroteSpRoot = true;
         if (fs) {
             fs->spineRootBoneIdx = actor.spineRootBoneIdx;
@@ -4776,7 +5604,7 @@ inline void applyPoseToActor(const ActivePoseState* state,
 
     // 2. Retarget all mapped bones in topological order (noinline keeps curObjQ off stack during Contact IK!)
     const int authoredQCount = applyRetargetedBonesPass(
-        actor, actorIdx, pose, qIkClav, qIkUArm, qIkFArm,
+        actor, actorIdx, pose, qIkClav, qIkUArm, qIkFArm, qIkFinger,
         qSpRootObj, wroteSpRoot, buf, n, syncFrame, frame, map, fs);
 
     if (syncFrame && actorIdx == 1) {
@@ -4939,14 +5767,14 @@ inline void applyPoseToActor(const ActivePoseState* state,
             // Erect penis pivots 85% at base + 15% subtle natural curve along shaft so the tip chord
             // reaches ~93.5% of pitchDeg (eliminating the ~9-12 deg chord under-rotation in lying/Femdom poses!)
             const float targetAng[PenisRig::kBoneCount] = {
-                (90.0f + 0.85f * pitchDeg) * kDegToRad,
-                (0.07f * pitchDeg) * kDegToRad,
-                (0.05f * pitchDeg) * kDegToRad,
-                (0.03f * pitchDeg) * kDegToRad,
+                (90.0f + kErectBendFrac[0] * pitchDeg) * kDegToRad,
+                (kErectBendFrac[1] * pitchDeg) * kDegToRad,
+                (kErectBendFrac[2] * pitchDeg) * kDegToRad,
+                (kErectBendFrac[3] * pitchDeg) * kDegToRad,
                 0.0f,
                 0.0f,
             };
-            const float transLenMult = 1.36f * std::clamp(aimLenBoost, 1.0f, 1.12f);
+            const float transLenMult = kErectShaftLenMult * std::clamp(aimLenBoost, 1.0f, 1.12f);
             for (int k = 0; k < PenisRig::kBoneCount; ++k) {
                 const int16_t sIdx = actor.penis.slotIdx[k];
                 if (sIdx < 0 || sIdx >= n) continue;
@@ -4972,7 +5800,7 @@ inline void applyPoseToActor(const ActivePoseState* state,
                 dst[5] = actor.penis.defTrans[k][1] * tMul;
                 dst[6] = actor.penis.defTrans[k][2] * tMul;
                 if (k == 1) {
-                    dst[8] = 1.12f; dst[9] = 1.15f; dst[10] = 1.15f;
+                    dst[8] = kErectGirthScale[0]; dst[9] = kErectGirthScale[1]; dst[10] = kErectGirthScale[2];
                 } else {
                     dst[8] = 1.0f; dst[9] = 1.0f; dst[10] = 1.0f;
                 }
@@ -4982,14 +5810,17 @@ inline void applyPoseToActor(const ActivePoseState* state,
             }
             if (actor.penis.scrotumSlot >= 0 && actor.penis.scrotumSlot < n) {
                 float* sc = localSlot(actor.penis.scrotumSlot);
+                // Keep scrotum cleanly outside pelvis skin (+Y forward, -X slightly up toward shaft root)
+                // without touching the shaft; fade back to bind pose on steep downward pitch (e.g. 69).
+                const float downFade = 1.0f - math::smoothstep(15.0f, 55.0f, -pitchDeg);
                 sc[0] = actor.penis.scrotumDefQ[0];
                 sc[1] = actor.penis.scrotumDefQ[1];
                 sc[2] = actor.penis.scrotumDefQ[2];
                 sc[3] = actor.penis.scrotumDefQ[3];
-                sc[4] = actor.penis.scrotumDefT[0] - 0.014f;
-                sc[5] = actor.penis.scrotumDefT[1] - 0.015f;
+                sc[4] = actor.penis.scrotumDefT[0] - 0.008f * downFade;
+                sc[5] = actor.penis.scrotumDefT[1] + 0.006f * downFade;
                 sc[6] = actor.penis.scrotumDefT[2];
-                sc[8] = 0.90f; sc[9] = 0.90f; sc[10] = 0.90f;
+                sc[8] = 1.0f; sc[9] = 1.0f; sc[10] = 1.0f;
                 if (syncFrame && actor.penis.scrotumBoneIdx >= 0) {
                     guardedWriteFrameBone(frame, map, actor.penis.scrotumBoneIdx, actor.totalBones, 0, sc, sc + 4);
                 }
@@ -5030,7 +5861,11 @@ inline void applyPoseToActor(const ActivePoseState* state,
     }
 
     // 3c. Lock SEC_*/BM_*/MH_*/RB_* soft-tissue local rot+trans to bind pose + low-pass damp scale!
+    // Twist first: the learned wrist/elbow rules read the hand and forearm it leaves behind.
+    distributeForearmTwist(actor, buf, n);
+    // Helpers are not written to the frame: strand hair reads the skeleton itself (palette), not the frame.
     lockSoftTissueBones(actor, actorIdx, skelObj, buf, n, nowSec);
+    applyBoneProbe(skelObj, buf, n);
 
     // 4. Recompute all object-space transforms from the modified local pose buffer
     guardedSkelUpdate(skelObj);
@@ -5038,19 +5873,31 @@ inline void applyPoseToActor(const ActivePoseState* state,
     // 4a. Publish this actor's COMPLETED post-guardedSkelUpdate world mouth & palm centers
     //     into g_actorContactCache (seqlock) so partners never read a mid-pose skeleton!
     if (actorIdx >= 0 && actorIdx < kMaxActors) {
-        float mPos[3] = {}, hFwd[3] = {0.0f, 1.0f, 0.0f};
+        float mPos[3] = {}, hFwd[3] = {0.0f, 1.0f, 0.0f}, lUp[3] = {0.0f, 0.0f, 1.0f};
         float lpPos[3] = {}, rpPos[3] = {};
-        bool gotM = false, gotFwd = false, gotLP = false, gotRP = false;
+        bool gotM = false, gotFwd = false, gotLipUp = false, gotLP = false, gotRP = false;
         if (actor.lipUpperBoneIdx >= 0 && actor.lipLowerBoneIdx >= 0) {
             float pUp[3] = {}, pLo[3] = {};
             if (guardedWorldPos(skelObj, actor.lipUpperBoneIdx, pUp) &&
                 guardedWorldPos(skelObj, actor.lipLowerBoneIdx, pLo)) {
-                // Aim at the upper-center of the open lip aperture (84% LipUpper + 16% LipLower, no inward -fwd drop)
-                // so wide jaw/lower-lip opening and upward head tilt never pull the shaft down into the chin!
-                for (int k = 0; k < 3; ++k) mPos[k] = 0.84f * pUp[k] + 0.16f * pLo[k];
+                // Aim at the true center of the open lip aperture (52% LipUpper + 48% LipLower):
+                // 84/16 placed the shaft centerline only ~7 mm below the upper lip, so the ~18 mm shaft radius
+                // clipped through the upper lip into the nose while leaving a wide gap above the lower lip.
+                for (int k = 0; k < 3; ++k) mPos[k] = 0.52f * pUp[k] + 0.48f * pLo[k];
+                float lipUp[3] = {pUp[0] - pLo[0], pUp[1] - pLo[1], pUp[2] - pLo[2]};
+                if (math::vlen(lipUp) > 0.005f && math::vnorm(lipUp)) {
+                    std::memcpy(lUp, lipUp, 12);
+                    gotLipUp = true;
+                }
                 float pHd[3] = {};
                 if (actor.headBoneIdx >= 0 && guardedWorldPos(skelObj, actor.headBoneIdx, pHd)) {
                     float fwd[3] = {mPos[0] - pHd[0], mPos[1] - pHd[1], mPos[2] - pHd[2]};
+                    if (gotLipUp) {
+                        const float proj = math::vdot(fwd, lUp);
+                        fwd[0] -= lUp[0] * proj;
+                        fwd[1] -= lUp[1] * proj;
+                        fwd[2] -= lUp[2] * proj;
+                    }
                     if (math::vnorm(fwd)) {
                         std::memcpy(hFwd, fwd, 12);
                         gotFwd = true;
@@ -5099,22 +5946,51 @@ inline void applyPoseToActor(const ActivePoseState* state,
             }
         }
 
-        if (gotM || gotLP || gotRP || gotMinZ) {
+        // Hip frame for a partner's penetration aim
+        float hipP[3] = {}, hipQ[4] = {}, hipSpan = 0.0f;
+        bool  gotHips = false;
+        {
+            float lh[3] = {}, rh[3] = {}, qp[4] = {};
+            if (actor.aimHipBoneIdx[0] >= 0 && actor.aimHipBoneIdx[1] >= 0 && actor.pelvisBoneIdx >= 0 &&
+                guardedWorldPos(skelObj, actor.aimHipBoneIdx[0], lh) &&
+                guardedWorldPos(skelObj, actor.aimHipBoneIdx[1], rh) &&
+                guardedWorldRot(skelObj, actor.pelvisBoneIdx, qp)) {
+                float d[3];
+                for (int k = 0; k < 3; ++k) {
+                    hipP[k] = 0.5f * (lh[k] + rh[k]);
+                    d[k]    = rh[k] - lh[k];
+                }
+                math::qmul(qp, actor.aimPelvBindToChar, hipQ);
+                qmath::normalize(hipQ);
+                hipSpan = math::vlen(d);
+                gotHips = true;
+            }
+        }
+
+        if (gotM || gotLP || gotRP || gotMinZ || gotHips) {
             ActorContactCache& cc = g_actorContactCache[actorIdx];
             const uint32_t s = cc.seq.load(std::memory_order_relaxed);
             cc.seq.store((s + 1u) | 1u, std::memory_order_release);
             cc.skelObj     = skelObj;
             cc.updatedSec  = nowSec;
-            cc.hasMouth    = gotM    ? 1 : 0;
-            cc.hasFaceFwd  = gotFwd  ? 1 : 0;
-            cc.hasLPalm    = gotLP   ? 1 : 0;
-            cc.hasRPalm    = gotRP   ? 1 : 0;
-            cc.hasMinBodyZ = gotMinZ ? 1 : 0;
-            if (gotM)    std::memcpy(cc.mouthPos, mPos, 12);
-            if (gotM)    std::memcpy(cc.headFwdW, hFwd, 12);
+            cc.hasMouth    = gotM     ? 1 : 0;
+            cc.hasFaceFwd  = gotFwd   ? 1 : 0;
+            cc.hasLipUp    = gotLipUp ? 1 : 0;
+            cc.hasLPalm    = gotLP    ? 1 : 0;
+            cc.hasRPalm    = gotRP    ? 1 : 0;
+            cc.hasMinBodyZ = gotMinZ  ? 1 : 0;
+            cc.hasHips     = gotHips  ? 1 : 0;
+            if (gotM)     std::memcpy(cc.mouthPos, mPos, 12);
+            if (gotM)     std::memcpy(cc.headFwdW, hFwd, 12);
+            if (gotLipUp) std::memcpy(cc.lipUpW,   lUp,  12);
             if (gotLP)   std::memcpy(cc.lPalmPos, lpPos, 12);
             if (gotRP)   std::memcpy(cc.rPalmPos, rpPos, 12);
             if (gotMinZ) cc.minBodyZ = minZ;
+            if (gotHips) {
+                std::memcpy(cc.hipMidPos, hipP, 12);
+                std::memcpy(cc.hipQ, hipQ, 16);
+                cc.hipSpan = hipSpan;
+            }
             cc.seq.store((s + 2u) & ~1u, std::memory_order_release);
         }
     }
@@ -5122,7 +5998,8 @@ inline void applyPoseToActor(const ActivePoseState* state,
     // 4b. Mode-Aware 3D Closed-Form Penis Aim (ZERO FEEDBACK LOOP):
     //     - Oral:    aims strictly at closest oral giver mouth cavity ([-75°, +88°], ±25° yaw, gentle lenBoost)
     //     - Handjob: aims strictly at closest gripping palm center (NO mouth aim, NO oral open, NO lenBoost!)
-    //     - Other:   disabled (vaginal/anal/boobjob/etc. use pure sosBend; NEVER pulls to mouth!)
+    //     - Vaginal/Anal: aims at the mapped receiver's opening (calcPenetrationAim), limited correction, NO lenBoost!
+    //     - Other:   disabled (boobjob/footjob/thighjob/etc. use pure sosBend; NEVER pulls to mouth!)
     //     - None:    strict close-range (<0.16m, faceDot > 0.35) oral fallback only
     if (actorIdx >= 0 && actorIdx < kMaxActors && actor.penis.hasPenis) {
         OralAimState& aim = g_oralAim[actorIdx];
@@ -5132,11 +6009,20 @@ inline void applyPoseToActor(const ActivePoseState* state,
             aim.yawRad        = 0.0f;
             aim.lenBoost      = 1.0f;
             aim.lastSec       = nowSec;
+            aim.oralPartner   = -1;
+            aim.gripMask      = 0;
         }
         const float dt = static_cast<float>(std::clamp(nowSec - aim.lastSec, 0.0, 0.05));
         if (dt >= 0.002f) {
             aim.lastSec = nowSec;
-            const float emaAlpha = 1.0f - std::exp(-dt / 0.085f);
+            constexpr float kAimTauFollow  = 0.028f;  // following a mouth/hand that is on the shaft (fast, low lag)
+            constexpr float kAimTauRelease = 0.16f;   // drifting back to the rest bend after it came off
+            float aimTau = kAimTauFollow;
+
+            bool  oralHardRim        = false;  // lips physically push the shaft when mouth is already on it
+            bool  oralHardChin       = false;  // chin/neck floor hit: zero EMA lag on pitch so tip never peeks out
+            float oralMaxLagPitchDeg = 0.0f;
+            float oralMaxLagYawRad   = 0.0f;
 
             float tgtPitchDelta = 0.0f;
             float tgtYawRad     = 0.0f;
@@ -5148,7 +6034,10 @@ inline void applyPoseToActor(const ActivePoseState* state,
                                  : (actor.penis.boneIdx[4] >= 0) ? actor.penis.boneIdx[4]
                                  : actor.penis.boneIdx[3];
 
-            if (mode != PenisTargetMode::Other && actor.penis.sosBend > -10 &&
+            const bool penetration = (mode == PenisTargetMode::Vaginal || mode == PenisTargetMode::Anal);
+            if (penetration) {
+                calcPenetrationAim(state, actorIdx, actor, skelObj, parIdx, nowSec, tgtPitchDelta, tgtYawRad);
+            } else if (mode != PenisTargetMode::Other && actor.penis.sosBend > -10 &&
                 state && actor.penis.boneIdx[0] >= 0 && parIdx >= 0) {
                 float pBase[3] = {}, qParW[4] = {};
                 if (guardedWorldPos(skelObj, actor.penis.boneIdx[0], pBase) &&
@@ -5160,7 +6049,8 @@ inline void applyPoseToActor(const ActivePoseState* state,
                     const int nAct = std::min(state->actorCount, kMaxActors);
 
                     auto readCache = [&](int pi, float outM[3], float outFwd[3], float outLP[3], float outRP[3],
-                                         uint8_t& hasM, uint8_t& hasFwd, uint8_t& hasLP, uint8_t& hasRP) -> bool {
+                                         uint8_t& hasM, uint8_t& hasFwd, uint8_t& hasLP, uint8_t& hasRP,
+                                         float* outUp = nullptr, uint8_t* hasUp = nullptr) -> bool {
                         const ActorPoseSlot& p = state->actors[pi];
                         if (!p.active || p.skelObj < 0x10000) return false;
                         const ActorContactCache& cc = g_actorContactCache[pi];
@@ -5171,11 +6061,13 @@ inline void applyPoseToActor(const ActivePoseState* state,
                             if (cc.skelObj != p.skelObj) return false;
                             std::memcpy(outM,   cc.mouthPos, 12);
                             std::memcpy(outFwd, cc.headFwdW, 12);
+                            if (outUp) std::memcpy(outUp, cc.lipUpW, 12);
                             std::memcpy(outLP,  cc.lPalmPos, 12);
                             std::memcpy(outRP,  cc.rPalmPos, 12);
                             mSec   = cc.updatedSec;
                             hasM   = cc.hasMouth;
                             hasFwd = cc.hasFaceFwd;
+                            if (hasUp) *hasUp = cc.hasLipUp;
                             hasLP  = cc.hasLPalm;
                             hasRP  = cc.hasRPalm;
                             std::atomic_thread_fence(std::memory_order_acquire);
@@ -5233,8 +6125,230 @@ inline void applyPoseToActor(const ActivePoseState* state,
                         return foundPalm;
                     };
 
+                    // Shaft line of the CURRENT pose (step 3b already applied this frame's aim): base -> tip.
+                    // Oral/Handjob decide "still on the shaft" against it (user item 5).
+                    float shaftU[3]  = {};
+                    float shaftL0    = 0.0f;   // shaft length without the oral length boost
+                    float shaftLmax  = 0.0f;   // longest the shaft can get (max boost 1.12)
+                    bool  haveShaft  = false;
+                    {
+                        float pTipS[3] = {};
+                        if (tipIdx >= 0 && guardedWorldPos(skelObj, tipIdx, pTipS)) {
+                            shaftU[0] = pTipS[0] - pBase[0];
+                            shaftU[1] = pTipS[1] - pBase[1];
+                            shaftU[2] = pTipS[2] - pBase[2];
+                            const float curLen = math::vlen(shaftU);
+                            if (std::isfinite(curLen) && curLen > 0.05f && math::vnorm(shaftU)) {
+                                shaftL0   = curLen / std::max(aim.lenBoost, 1.0f);
+                                shaftLmax = shaftL0;  // constant length (no dynamic lenBoost)
+                                haveShaft = true;
+                            }
+                        }
+                    }
+                    const float chordSlope = (actor.penis.chordSlope > 0.1f) ? actor.penis.chordSlope : 1.0f;
+
+                    // World direction -> pitch delta over the rest bend (measured tip chord) + base yaw.
+                    auto dirToAim = [&](const float v[3], float& outDP, float& outYaw) -> bool {
+                        float vd[3] = {v[0], v[1], v[2]};
+                        if (!math::vnorm(vd)) return false;
+                        float vp[3];
+                        math::qrot(qParInv, vd, vp);
+                        float dP = (std::atan2(vp[1], vp[0]) * kRadToDeg - 90.0f - actor.penis.chordOffsetDeg) / chordSlope
+                                   - basePitchDeg;
+                        if (dP < -180.0f) dP += 360.0f;
+                        outDP  = dP;
+                        outYaw = -std::asin(std::clamp(vp[2], -0.58f, 0.58f));
+                        return std::isfinite(dP + outYaw);
+                    };
+
+                    // Handjob rings (user item 5b): every palm that grips the shaft (near the shaft line, within its
+                    // length) counts, and the shaft aims along the sum of their directions -> passes through both
+                    // hands of a two-handed / two-girl handjob, not just the lower one. A palm merely lying nearby
+                    // (off the shaft line) never joins. Acquire with the old rule (closest in-window palm) when none grips.
+                    auto aimAtGrips = [&](bool allowSelf) -> bool {
+                        constexpr float kGripRadIn  = 0.035f, kGripConeIn  = 0.30f, kGripReachIn  = 0.03f;
+                        constexpr float kGripRadOut = 0.05f,  kGripConeOut = 0.40f, kGripReachOut = 0.06f;
+                        struct Ring { float v[3]; float d; float along; float perp; uint16_t bit; bool win; };
+                        Ring rings[kMaxActors * 2];
+                        int  nR = 0;
+                        const int maxPasses = allowSelf ? 2 : 1;
+                        for (int pass = 0; pass < maxPasses && nR == 0; ++pass) {
+                            for (int pi = 0; pi < nAct; ++pi) {
+                                if (pass == 0 && pi == actorIdx) continue;
+                                if (pass == 1 && pi != actorIdx) continue;
+                                float mPos[3], hFwd[3], lp[3], rp[3];
+                                uint8_t hM = 0, hF = 0, hL = 0, hR = 0;
+                                if (!readCache(pi, mPos, hFwd, lp, rp, hM, hF, hL, hR)) continue;
+                                const float* palms[2] = {hL ? lp : nullptr, hR ? rp : nullptr};
+                                for (int s = 0; s < 2; ++s) {
+                                    if (!palms[s]) continue;
+                                    Ring& r = rings[nR];
+                                    r.v[0] = palms[s][0] - pBase[0];
+                                    r.v[1] = palms[s][1] - pBase[1];
+                                    r.v[2] = palms[s][2] - pBase[2];
+                                    r.d = math::vlen(r.v);
+                                    if (!std::isfinite(r.d) || r.d < 0.02f || r.d > shaftLmax + kGripReachOut) continue;
+                                    r.along = math::vdot(r.v, shaftU);
+                                    const float pv[3] = {r.v[0] - r.along * shaftU[0], r.v[1] - r.along * shaftU[1],
+                                                         r.v[2] - r.along * shaftU[2]};
+                                    r.perp = math::vlen(pv);
+                                    r.bit  = static_cast<uint16_t>(1u << (pi * 2 + s));
+                                    float vd[3] = {r.v[0] / r.d, r.v[1] / r.d, r.v[2] / r.d}, vp[3];
+                                    math::qrot(qParInv, vd, vp);
+                                    const float ap = std::atan2(vp[1], vp[0]) * kRadToDeg - 90.0f;
+                                    r.win = ap >= -70.0f && ap <= 80.0f && std::fabs(vp[2]) <= 0.60f;
+                                    ++nR;
+                                }
+                            }
+                        }
+                        uint16_t mask = 0;
+                        float    sum[3] = {};
+                        float    farD = 0.0f;
+                        for (int i = 0; i < nR; ++i) {
+                            const Ring& r = rings[i];
+                            const bool ok = (aim.gripMask & r.bit)
+                                ? (r.along >= 0.0f && r.along <= shaftLmax + kGripReachOut &&
+                                   r.perp <= kGripRadOut + kGripConeOut * r.along)
+                                : (r.win && r.along >= 0.02f && r.along <= shaftLmax + kGripReachIn &&
+                                   r.perp <= kGripRadIn + kGripConeIn * r.along);
+                            if (!ok) continue;
+                            mask |= r.bit;
+                            sum[0] += r.v[0]; sum[1] += r.v[1]; sum[2] += r.v[2];
+                            farD = std::max(farD, r.d);
+                        }
+                        if (mask == 0) {
+                            int   pick = -1;
+                            float bestAng = 1e9f;
+                            for (int i = 0; i < nR; ++i) {
+                                const Ring& r = rings[i];
+                                if (!r.win || r.d > shaftLmax + kGripReachIn) continue;
+                                const float ang = std::atan2(r.perp, r.along);
+                                if (ang < bestAng) { bestAng = ang; pick = i; }
+                            }
+                            if (pick >= 0) {
+                                mask = rings[pick].bit;
+                                std::memcpy(sum, rings[pick].v, 12);
+                                farD = rings[pick].d;
+                            }
+                        }
+                        aim.gripMask = mask;
+                        if (mask == 0) return false;
+                        float dP = 0.0f, yaw = 0.0f;
+                        if (!dirToAim(sum, dP, yaw)) return false;
+                        const float w = 1.0f - math::smoothstep(shaftLmax + 0.01f, shaftLmax + kGripReachOut, farD);
+                        tgtPitchDelta = std::clamp(dP, -65.0f, 75.0f) * w;
+                        tgtYawRad     = std::clamp(yaw, -0.40f, 0.40f) * w;
+                        aimTau        = kAimTauFollow;
+                        return true;
+                    };
+
                     if (mode == PenisTargetMode::Handjob) {
-                        aimAtClosestFingerRing(0.30f, true);
+                        if (haveShaft) {
+                            aim.oralPartner = -1;
+                            aimTau = kAimTauRelease;
+                            aimAtGrips(true);
+                        } else {
+                            aimAtClosestFingerRing(0.30f, true);
+                        }
+                    } else if (mode == PenisTargetMode::Oral && haveShaft) {
+                        // Oral (user item 5a): while her mouth is within the shaft's reach of its base it is ON the
+                        // shaft -> full aim, the shaft follows her head when she pulls back. Only once the mouth is
+                        // past the tip (+gap, wider gap to let go than to engage) does the aim fade out, slowly.
+                        constexpr float kOralEngageGap   = 0.02f;
+                        constexpr float kOralReleaseGap  = 0.05f;
+                        constexpr float kOralApproachEnd = 0.12f;  // approach aim fades to 0 this far past the tip
+                        constexpr float kOralHoldDist    = 0.04f;  // mouth at the base: direction is noise, hold
+                        aimTau = kAimTauRelease;
+                        int   bPi = -1;
+                        bool  bOn = false, bWas = false, bHasFwd = false, bHasUp = false;
+                        float bD = 0.0f;
+                        float bV[3] = {}, bFwd[3] = {}, bUp[3] = {};
+                        for (int pi = 0; pi < nAct; ++pi) {
+                            if (pi == actorIdx) continue;
+                            float mPos[3], hFwd[3], lUp[3], lp[3], rp[3];
+                            uint8_t hM = 0, hF = 0, hU = 0, hL = 0, hR = 0;
+                            if (!readCache(pi, mPos, hFwd, lp, rp, hM, hF, hL, hR, lUp, &hU) || !hM) continue;
+                            const float v[3] = {mPos[0] - pBase[0], mPos[1] - pBase[1], mPos[2] - pBase[2]};
+                            const float d = math::vlen(v);
+                            if (!std::isfinite(d) || d < 1e-3f) continue;
+                            const bool  was     = (aim.oralPartner == pi);
+                            const bool  tagged  = state->actors[pi].facial.isGivingOral;
+                            const float faceDot = hF ? (-math::vdot(hFwd, v) / d) : 0.0f;
+                            bool onShaft = d <= shaftLmax + (was ? kOralReleaseGap : kOralEngageGap);
+                            if (onShaft && !was && !tagged && faceDot < -0.10f) onShaft = false;
+                            if (!onShaft) {
+                                if (d >= shaftLmax + kOralApproachEnd || d < 0.02f) continue;
+                                const float vd[3] = {v[0] / d, v[1] / d, v[2] / d};
+                                float vp[3];
+                                math::qrot(qParInv, vd, vp);
+                                const float ap = std::atan2(vp[1], vp[0]) * kRadToDeg - 90.0f;
+                                if (ap < -75.0f || ap > 88.0f || std::fabs(vp[2]) > 0.60f) continue;
+                                const float minFaceDot = (d < 0.28f) ? -0.10f : 0.15f;
+                                if (!tagged && faceDot < minFaceDot) continue;
+                            }
+                            // priority: on the shaft > current partner > nearest
+                            const bool better = (bPi < 0) || (onShaft != bOn ? onShaft : (was != bWas ? was : d < bD));
+                            if (!better) continue;
+                            bPi = pi; bOn = onShaft; bWas = was; bD = d; bHasFwd = (hF != 0); bHasUp = (hU != 0);
+                            std::memcpy(bV, v, 12);
+                            if (hF) std::memcpy(bFwd, hFwd, 12);
+                            if (hU) std::memcpy(bUp,  lUp,  12);
+                        }
+                        const bool engaged = (bPi >= 0) && bOn;
+                        bool handled = false;
+                        if (engaged) {
+                            aim.gripMask = 0;
+                        } else {
+                            aim.oralPartner = -1;
+                            // mouth not on the shaft yet (e.g. foreplay handjob stage): a gripping ring wins
+                            handled = aimAtGrips(false) || bPi < 0;
+                        }
+                        if (!handled) {
+                            const float w = engaged ? 1.0f
+                                : (1.0f - math::smoothstep(shaftLmax + kOralEngageGap, shaftLmax + kOralApproachEnd, bD));
+                            // Priority 1 (no-exit constraint): keep the straight shaft's tip strictly inside the
+                            // chin/jaw/neck skin (never poking out below the chin).
+                            // Priority 2 (mouth entry): aim straight at the lip center (bV), lifting ONLY by the
+                            // minimum amount needed if the predicted tip would drop below the chin floor.
+                            float aimV[3] = {bV[0], bV[1], bV[2]};
+                            float aimDist = bD;
+                            if (engaged && bHasFwd && bHasUp && bD < shaftL0 && bD > 1e-3f) {
+                                const float invD = 1.0f / bD;
+                                const float u[3] = {bV[0] * invD, bV[1] * invD, bV[2] * invD};
+                                const float past = shaftL0 - bD;
+                                const float tipRel[3] = {u[0] * past, u[1] * past, u[2] * past};
+                                const float tipBack = -math::vdot(tipRel, bFwd);
+                                const float tipUp   =  math::vdot(tipRel, bUp);
+                                constexpr float kChinFloor = +0.004f;  // +4 mm above lip center -> absorbs glans radius + 1-frame head velocity
+                                if (tipBack > 0.01f && tipUp < kChinFloor) {
+                                    const float lift = kChinFloor - tipUp;
+                                    aimV[0] = u[0] * shaftL0 + bUp[0] * lift;
+                                    aimV[1] = u[1] * shaftL0 + bUp[1] * lift;
+                                    aimV[2] = u[2] * shaftL0 + bUp[2] * lift;
+                                    aimDist = math::vlen(aimV);
+                                    oralHardChin = true;
+                                }
+                            }
+                            float dP = 0.0f, yaw = 0.0f;
+                            if (engaged && aimDist < kOralHoldDist) {
+                                tgtPitchDelta = aim.pitchDeltaDeg;
+                                tgtYawRad     = aim.yawRad;
+                            } else if (dirToAim(aimV, dP, yaw)) {
+                                tgtPitchDelta = std::clamp(dP, -75.0f, 85.0f) * w;
+                                tgtYawRad     = std::clamp(yaw, -0.44f, 0.44f) * w;
+                            }
+                            aim.oralPartner = engaged ? static_cast<int8_t>(bPi) : static_cast<int8_t>(-1);
+                            aimTau = engaged ? kAimTauFollow : kAimTauRelease;
+                            if (engaged && bWas && aimDist >= kOralHoldDist) {
+                                // Mouth-rim hard clamp: lips/chin allow ~8 mm of soft play, beyond that they push the shaft
+                                constexpr float kMouthRimPlay = 0.008f;
+                                const float maxLagRad = std::clamp(kMouthRimPlay / std::max(aimDist, kOralHoldDist), 0.03f, 0.14f);
+                                oralHardRim        = true;
+                                oralMaxLagYawRad   = maxLagRad;
+                                oralMaxLagPitchDeg = maxLagRad * kRadToDeg / std::max(actor.penis.chordSlope, 0.5f);
+                            }
+                            g_geoOralGiverSec[bPi].store(nowSec, std::memory_order_release);
+                        }
                     } else {
                         // Oral (explicit) or None (ultra-strict close-range < 0.16 m oral fallback only)
                         const bool  explicitOral = (mode == PenisTargetMode::Oral);
@@ -5288,26 +6402,25 @@ inline void applyPoseToActor(const ActivePoseState* state,
                             const float absPitchDeg = (std::atan2(bestVDesP[1], bestVDesP[0]) * kRadToDeg - 90.0f) / 0.935f;
                             tgtPitchDelta = std::clamp((absPitchDeg - basePitchDeg) * wDist, -75.0f, 85.0f);
                             tgtYawRad     = std::clamp(-std::asin(std::clamp(bestVDesP[2], -0.58f, 0.58f)) * wDist, -0.44f, 0.44f);
-
-                            float pTip[3] = {};
-                            if (tipIdx >= 0 && guardedWorldPos(skelObj, tipIdx, pTip)) {
-                                const float tipVec[3] = {pTip[0] - pBase[0], pTip[1] - pBase[1], pTip[2] - pBase[2]};
-                                const float curLen    = math::vlen(tipVec);
-                                const float baseLen   = curLen / std::max(aim.lenBoost, 1.0f);
-                                if (dist > baseLen * 0.85f && baseLen > 0.05f) {
-                                    const float need = (dist + 0.025f) / baseLen;
-                                    tgtLenBoost = 1.0f + (std::clamp(need, 1.0f, 1.12f) - 1.0f) * wDist;
-                                }
-                            }
                             g_geoOralGiverSec[bestPartner].store(nowSec, std::memory_order_release);
                         }
                     }
                 }
             }
 
+            const float emaAlpha = 1.0f - std::exp(-dt / aimTau);
             aim.pitchDeltaDeg += (tgtPitchDelta - aim.pitchDeltaDeg) * emaAlpha;
             aim.yawRad        += (tgtYawRad     - aim.yawRad)        * emaAlpha;
             aim.lenBoost      += (tgtLenBoost   - aim.lenBoost)      * emaAlpha;
+            if (oralHardRim) {
+                const float maxP = oralHardChin ? 0.0f : oralMaxLagPitchDeg;
+                aim.pitchDeltaDeg = std::clamp(aim.pitchDeltaDeg,
+                                               tgtPitchDelta - maxP,
+                                               tgtPitchDelta + maxP);
+                aim.yawRad        = std::clamp(aim.yawRad,
+                                               tgtYawRad - oralMaxLagYawRad,
+                                               tgtYawRad + oralMaxLagYawRad);
+            }
         }
     }
 
@@ -5351,7 +6464,9 @@ inline void poseHookDispatch(uintptr_t skelObj, uintptr_t frame, uintptr_t map) 
     const int count = (st->actorCount <= kMaxActors) ? st->actorCount : kMaxActors;
     for (int i = 0; i < count; ++i) {
         if (st->actors[i].active && st->actors[i].skelObj == skelObj) {
-            applyPoseToActor(st, i, st->actors[i], skelObj, buf, n, frame, map);
+            diag::scan(0, i, buf, n);
+            if (!diag::off(diag::kBones)) applyPoseToActor(st, i, st->actors[i], skelObj, buf, n, frame, map);
+            diag::scan(1, i, buf, n);
             return;
         }
     }
@@ -5396,7 +6511,7 @@ inline void poseJobDispatch(uintptr_t job) {
 }
 
 inline void copyJobDispatch(uintptr_t job) {
-    if (job < 0x10000) return;
+    if (job < 0x10000 || diag::off(diag::kBones | diag::kFrame)) return;
     const ActivePoseState* st = g_liveState.load(std::memory_order_acquire);
     if (!st || st->actorCount <= 0) return;
     const uintptr_t owner = *reinterpret_cast<const uintptr_t*>(job + 0x58);
@@ -5435,7 +6550,7 @@ inline void copyJobDispatch(uintptr_t job) {
             if ((s0 & 1u) == 0 && fs.ovCount > 0 && pairMap > 0x10000) {
                 MappedCopyDiag md{};
                 const bool wantDiag = (i == 1 && g_authDiag.m1584Captured.load(std::memory_order_relaxed) == 0);
-                const int hits = guardedPatchMappedCopyFrame(to, lim, pairMap, fs.ov, fs.ovCount, wantDiag ? &md : nullptr);
+                const int hits = guardedPatchMappedCopyFrame(to, lim, pairMap, fs.ov, fs.ovCount, fs.ovLookup, ActorFrameSync::kLookupWords, wantDiag ? &md : nullptr);
                 if (wantDiag) {
                     int expM = 0;
                     if (g_authDiag.m1584Captured.compare_exchange_strong(expM, 1, std::memory_order_acq_rel)) {
@@ -5610,7 +6725,8 @@ public:
                       float phaseSec,
                       float speed,
                       bool looping,
-                      bool crossfade) {
+                      bool crossfade,
+                      const contacts::Track* contactTrack = nullptr) {
         if (!isReady() || !ped.valid() || !clip || !clip->valid()) return false;
         if (actorSlot < 0 || actorSlot >= kMaxActors) return false;
 
@@ -5648,6 +6764,8 @@ public:
         const float savedSceneYawRad   = samePed ? ma.pose.sceneLocalYawRad : 0.0f;
         const int   savedSosBend       = samePed ? ma.pose.penis.sosBend : 0;
         const bool  savedIsMale        = samePed ? ma.pose.penis.isMale : false;
+        const contacts::Track* const oldTrack     = samePed ? ma.pose.contactTrack : nullptr;
+        const int8_t                 oldSceneSlot = samePed ? ma.pose.sceneSlot : int8_t{-1};
 
         if (!needBind && crossfade && ma.clip) {
             prevClip = ma.clip;
@@ -5689,6 +6807,13 @@ public:
         ma.pose.speed          = std::max(0.05f, speed);
         ma.pose.looping        = looping;
         ma.pose.playing        = true;
+        // A track baked from another version of this clip would fire at the wrong times: drop it
+        const bool trackOk = contactTrack && actorSlot < contactTrack->actorCount &&
+                             std::fabs(contactTrack->actors[actorSlot].durationSec - clip->duration()) < 0.02f;
+        ma.pose.contactTrack     = trackOk ? contactTrack : nullptr;
+        ma.pose.sceneSlot        = trackOk ? static_cast<int8_t>(actorSlot) : int8_t{-1};
+        ma.pose.prevContactTrack = ma.prevClip ? oldTrack : nullptr;
+        ma.pose.prevSceneSlot    = ma.prevClip ? oldSceneSlot : int8_t{-1};
         // Keep per-actor alignment offsets at 0 because OStimThread positions entities directly
         ma.pose.offsetX          = 0.0f;
         ma.pose.offsetY          = 0.0f;
@@ -5750,6 +6875,28 @@ public:
         outBindHeadH     = p.bindHeadHeight;
         outBindMouthH    = p.bindMouthHeight;
         outBindHipToSole = p.hipToSole;
+        return true;
+    }
+
+    bool getActorSlotWorldPos(Ped ped, int slot, Vector3& outPos) const {
+        if (!isReady() || slot < 0) return false;
+        const int idx = findByPed(ped);
+        if (idx < 0 || !slots_[idx].occupied || !slots_[idx].pose.active) return false;
+        const ActorPoseSlot& p = slots_[idx].pose;
+        if (p.skelObj < 0x10000) return false;
+        int boneIdx = -1;
+        for (int b = 0; b < p.boneCount; ++b) {
+            const MappedBoneEntry& e = p.bones[b];
+            if (static_cast<int>(e.oanimSlotA) == slot && static_cast<int>(e.oanimSlotB) == slot) {
+                boneIdx = e.boneIdx;
+                break;
+            }
+        }
+        if (boneIdx < 0) return false;
+        float pos[3] = {};
+        if (!guardedWorldPos(p.skelObj, boneIdx, pos)) return false;
+        if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) return false;
+        outPos = {pos[0], pos[1], pos[2]};
         return true;
     }
 
@@ -5851,6 +6998,10 @@ public:
                 const bool               useEntityRootPos = ma.pose.useEntityRootPos;
                 const int                sosBend          = ma.pose.penis.sosBend;
                 const bool               isMale           = ma.pose.penis.isMale;
+                const contacts::Track*   track            = ma.pose.contactTrack;
+                const contacts::Track*   prevTrack        = ma.pose.prevContactTrack;
+                const int8_t             sceneSlot        = ma.pose.sceneSlot;
+                const int8_t             prevSceneSlot    = ma.pose.prevSceneSlot;
 
                 if (!bindActorSkeleton(ma.ped, scratchPose_)) continue;
                 scratchPose_.clip             = ma.clip.get();
@@ -5878,6 +7029,10 @@ public:
                 scratchPose_.useEntityRootPos = useEntityRootPos;
                 scratchPose_.penis.sosBend    = sosBend;
                 scratchPose_.penis.isMale     = isMale;
+                scratchPose_.contactTrack     = track;
+                scratchPose_.prevContactTrack = prevTrack;
+                scratchPose_.sceneSlot        = sceneSlot;
+                scratchPose_.prevSceneSlot    = prevSceneSlot;
                 ma.pose = scratchPose_;
                 recomputeEntityRootMean(ma);
                 changed = true;
@@ -5886,6 +7041,12 @@ public:
         if (changed) {
             publishAll();
         }
+    }
+
+    // Receiver for PenisTargetMode::Vaginal/Anal; published by the setActorFacial call that follows
+    void setActorPenisTarget(Ped ped, Ped target) {
+        const int idx = findByPed(ped);
+        if (idx >= 0) slots_[idx].penisTargetPed = target;
     }
 
     void setActorFacial(Ped ped,
@@ -5899,7 +7060,8 @@ public:
                         float oralJawExtra = 0.0f,
                         bool isGivingOral = false,
                         bool isReceivingOral = false,
-                        PenisTargetMode penisTargetMode = PenisTargetMode::None) {
+                        PenisTargetMode penisTargetMode = PenisTargetMode::None,
+                        bool isKissing = false) {
         const int idx = findByPed(ped);
         if (idx < 0) return;
         FacialControlState& fc = slots_[idx].pose.facial;
@@ -5914,6 +7076,13 @@ public:
         fc.isGivingOral    = isGivingOral;
         fc.isReceivingOral = isReceivingOral;
         fc.penisTargetMode = penisTargetMode;
+        const float mouthAction = (isGivingOral || isKissing) ? 1.0f : 0.0f;
+        if (mouthAction != fc.mouthActionTo) {
+            const double nowSec = math::qpcSeconds();
+            fc.mouthActionFrom  = bodyik::mouthActionGain(fc, nowSec);
+            fc.mouthActionTo    = mouthAction;
+            fc.mouthActionSec   = nowSec;
+        }
         publishAll();
     }
 
@@ -5979,10 +7148,12 @@ private:
         ActorPoseSlot                    pose{};
         std::shared_ptr<const OAnimClip> clip;
         std::shared_ptr<const OAnimClip> prevClip;
+        Ped                              penisTargetPed{};  // Vaginal/Anal receiver
 
         void reset() {
             occupied = false;
             ped      = Ped{};
+            penisTargetPed = Ped{};
             new (&pose) ActorPoseSlot();
             clip.reset();
             prevClip.reset();
@@ -6035,13 +7206,24 @@ private:
         for (auto& sp : state->keepAlive) sp.reset();
 
         int outIdx = 0;
+        Ped outPed[kMaxActors]{}, outTarget[kMaxActors]{};
         for (int i = 0; i < kMaxActors && outIdx < kMaxActors; ++i) {
             const ManagedActor& ma = slots_[i];
             if (!ma.occupied || !ma.pose.active || !ma.clip) continue;
             state->actors[outIdx]            = ma.pose;
             state->keepAlive[outIdx * 2]     = ma.clip;
             state->keepAlive[outIdx * 2 + 1] = ma.prevClip;
+            outPed[outIdx]                   = ma.ped;
+            outTarget[outIdx]                = ma.penisTargetPed;
             ++outIdx;
+        }
+        // Thread slots and engine indices differ after a role swap, so the receiver is resolved by ped here
+        for (int i = 0; i < outIdx; ++i) {
+            int8_t& ti = state->actors[i].facial.penisTargetIdx;
+            ti = -1;
+            for (int j = 0; j < outIdx && outTarget[i].valid(); ++j) {
+                if (j != i && outPed[j] == outTarget[i]) ti = static_cast<int8_t>(j);
+            }
         }
         state->actorCount = outIdx;
         publishState(state);

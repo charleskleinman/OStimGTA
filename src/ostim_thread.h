@@ -44,6 +44,8 @@ struct ActorFloorDef {
     float normal[3] = {0.0f, 0.0f, 1.0f};
 };
 
+struct ThreadActorState;
+
 struct ThreadCallbacks {
     std::function<void(int actorSlot, Ped ped, const std::string& animStem,
                        float phaseSec, float speed, bool looping, bool crossfade)> onPlayAnim;
@@ -143,7 +145,8 @@ struct ThreadActorState {
     bool        isGivingOral    = false;
     bool        isReceivingOral = false;
     bool        isIdlePose      = false;
-    uint8_t     penisTargetMode = 0;  // 0=None, 1=Oral, 2=Handjob, 3=Other (penetration/boobjob/etc.)
+    uint8_t     penisTargetMode = 0;  // 0=None, 1=Oral, 2=Handjob, 3=Other (boobjob/etc.), 4=Vaginal, 5=Anal
+    int         penisTargetSlot = -1; // Vaginal/Anal: scene slot of the receiving actor
     std::string roleExpr;
     std::string actionExpr;
 };
@@ -240,13 +243,26 @@ public:
         }
     }
 
+    void setMaxPartnerScaleChange(float ratio) {
+        const float r = std::clamp(ratio, 0.0f, 0.25f);
+        if (std::fabs(maxPartnerScaleChange_ - r) < 1e-5f) return;
+        maxPartnerScaleChange_ = r;
+        if (active_ && currentNode_ && autoScaleActors_) {
+            recomputeActorScales(true);
+            applyAllActorTransforms();
+            holdAllActorBodySizes();
+        }
+    }
+
     void applyConfig(const OStimConfig& cfg) {
         resetPositionOnEnd_          = cfg.resetPositionOnEnd;
+        setMaxPartnerScaleChange(cfg.maxPartnerScaleChange);
         setAutoScaleActors(cfg.autoScaleActors);
         autoUndress_                 = cfg.autoUndress;
         undressAtStart_              = cfg.undressAtStart;
         partialUndressing_           = cfg.partialUndressing;
         redressOnEnd_                = cfg.redressOnEnd;
+        noDirt_                      = cfg.noDirt;
         rememberAppearance_          = cfg.rememberAppearance;
         defaultFemale_               = cfg.defaultFemale;
         defaultMale_                 = cfg.defaultMale;
@@ -361,6 +377,7 @@ public:
         facialAccum_         = 0.0f;
         hairFloorAccum_      = 0.0f;
         hairFloorDirty_      = true;
+        resetNoDirtStats();
         nodeQueue_.clear();
 
         setSceneActiveEnv(true);
@@ -412,6 +429,8 @@ public:
                 }
             }
         }
+        washActorsDirt("scene end", /*sceneEnd=*/true);  // after redress; deleted spawns are skipped
+        resetNoDirtStats();
 
         active_             = false;
         currentNode_        = nullptr;
@@ -419,6 +438,7 @@ public:
         autoFloorLiftZ_     = 0.0f;
         autoFloorLocked_    = false;
         autoFloorWarmupSec_ = 0.0f;
+        autoFloorEasing_    = false;
         rolePermTotal_  = 1;
         autoMode_       = false;
         autoStage_      = AutoModeStage::None;
@@ -458,6 +478,13 @@ public:
         hairFloorAccum_ += dtSec;
         if (hairFloorDirty_ || hairFloorAccum_ >= 0.25f) {
             publishHairFloors();
+        }
+
+        // 2c. "noDirt": wash ground dirt off the actors once a second (blocks accumulation)
+        noDirtAccum_ += dtSec;
+        if (noDirtAccum_ >= 1.0f) {
+            noDirtAccum_ = 0.0f;
+            washActorsDirt("periodic");
         }
 
         // 3. Advance scene & per-actor animation phase + fire timed annotations
@@ -722,9 +749,7 @@ public:
                 rolePermIndex_ = std::max(0, rolePermTotal_ - 1);
             }
         }
-        autoFloorLiftZ_     = 0.0f;
-        autoFloorLocked_    = false;
-        autoFloorWarmupSec_ = 0.0f;
+        holdAutoFloorLift();
         for (ThreadActorState& a : actors_) {
             a.hasSceneTransform = false;
             a.sosOffset         = 0;
@@ -759,6 +784,19 @@ public:
         applyAllActorTransforms();
         holdAllActorBodySizes();
         publishHairFloors();
+        publishSnapshot();
+    }
+
+    void configureActorMeta(int slot, bool spawnedByOStim, std::vector<SavedCharacterExpr> exprs,
+                            const std::string& displayName) {
+        if (!active_ || slot < 0 || slot >= static_cast<int>(actors_.size())) return;
+        ThreadActorState& a = actors_[static_cast<size_t>(slot)];
+        a.spawnedByOStim    = spawnedByOStim;
+        a.savedExprs        = std::move(exprs);
+        if (!displayName.empty()) a.name = displayName;
+        if (!a.savedExprs.empty() && cb_.onReapplyExprs) {
+            cb_.onReapplyExprs(a.ped, a.savedExprs);
+        }
         publishSnapshot();
     }
 
@@ -925,9 +963,7 @@ public:
 
         actors_[static_cast<size_t>(slotIdx)] = std::move(st);
 
-        autoFloorLiftZ_     = 0.0f;
-        autoFloorLocked_    = false;
-        autoFloorWarmupSec_ = 0.0f;
+        holdAutoFloorLift();
         for (ThreadActorState& a : actors_) {
             a.hasSceneTransform = false;
             a.sosOffset         = 0;
@@ -1077,11 +1113,19 @@ private:
 
     bool                          autoMode_                    = false;
     bool                          autoScaleActors_             = true;
+    float                         maxPartnerScaleChange_       = 0.08f;
     bool                          resetPositionOnEnd_          = true;
     bool                          autoUndress_                 = true;
     bool                          undressAtStart_              = false;
     bool                          partialUndressing_           = true;
     bool                          redressOnEnd_                = true;
+    bool                          noDirt_                      = true;   // see washActorsDirt()
+    float                         noDirtAccum_                 = 0.0f;
+    int                           noDirtWashes_                = 0;
+    int                           noDirtDirtyHits_             = 0;
+    float                         noDirtMaxLevel_              = 0.0f;
+    bool                          noDirtLoggedOn_              = false;
+    bool                          noDirtLoggedOff_             = false;
     bool                          rememberAppearance_          = false;
     FemaleAppearance              defaultFemale_{};
     MaleAppearance                defaultMale_{};
@@ -1113,6 +1157,10 @@ private:
     float                         autoFloorLiftZ_     = 0.0f;
     bool                          autoFloorLocked_    = false;
     float                         autoFloorWarmupSec_ = 0.0f;
+    bool                          autoFloorEasing_    = false;  // lift eases autoFloorEaseFrom_ -> autoFloorTargetZ_
+    float                         autoFloorEaseFrom_  = 0.0f;
+    float                         autoFloorTargetZ_   = 0.0f;
+    float                         autoFloorEaseSec_   = 0.0f;
 
     mutable std::mutex            snapshotMtx_;
     ThreadSnapshot                snapshot_{};
@@ -1369,8 +1417,15 @@ private:
                 if (i == anchorIdx && std::fabs(sAlign[i] - 1.0f) < 1e-4f) {
                     targetSize[i] = actors_[i].origBodySize;
                 } else {
-                    targetSize[i] = std::clamp((sceneScale * sScene[i] * sAlign[i]) / normH[i],
-                                               0.80f, 1.25f);
+                    // Full proportion match would visibly resize the partner (head included), so stay near the
+                    // original size and leave the rest to Contact IK. Manual sAlign works in full on top.
+                    // Hip joints are placed by sceneScale alone, so the limit cannot shift pelvis alignment.
+                    float fit = sceneScale * sScene[i] / normH[i];
+                    if (i != anchorIdx) {
+                        fit = std::clamp(fit, actors_[i].origBodySize * (1.0f - maxPartnerScaleChange_),
+                                              actors_[i].origBodySize * (1.0f + maxPartnerScaleChange_));
+                    }
+                    targetSize[i] = std::clamp(fit * sAlign[i], 0.80f, 1.25f);
                 }
             }
         } else {
@@ -1574,11 +1629,31 @@ private:
         }
     }
 
+    // Auto Ground-Floor Lift across a scene/stage switch (also role swap / actor replace): the lift of the previous
+    // stage is HELD while the clips cross-fade (0.25 s) and settle, then the new stage is measured once and the lift
+    // EASES to the new value. Before, it dropped to 0 at the switch and popped to the new value 0.40 s later: two hard
+    // jerks of the whole scene on every switch.
+    static constexpr float kAutoFloorSettleSec = 0.40f;  // 0.25 s pose crossfade + 0.15 s settle (as before)
+    static constexpr float kAutoFloorEaseSec   = 0.50f;  // smoothstep, no velocity step at either end
+
+    void holdAutoFloorLift() {
+        autoFloorLocked_    = false;
+        autoFloorWarmupSec_ = 0.0f;
+        autoFloorEasing_    = false;  // an ease still running stops where it is and is held
+    }
+
     void updateAutoFloorLift(float dtSec) {
+        if (autoFloorEasing_) {
+            autoFloorEaseSec_ += dtSec;
+            const float t = std::clamp(autoFloorEaseSec_ / kAutoFloorEaseSec, 0.0f, 1.0f);
+            autoFloorLiftZ_ = autoFloorEaseFrom_ + (autoFloorTargetZ_ - autoFloorEaseFrom_) * (t * t * (3.0f - 2.0f * t));
+            if (t >= 1.0f) autoFloorEasing_ = false;
+        }
         if (autoFloorLocked_) return;
         if (!active_ || !currentNode_ || !cb_.onQuerySceneMinBodyZ) {
             autoFloorLiftZ_     = 0.0f;
             autoFloorWarmupSec_ = 0.0f;
+            autoFloorEasing_    = false;
             return;
         }
         const std::string fType = strutil::canonicalFurniture(furniture_.type);
@@ -1586,31 +1661,40 @@ private:
         if (isElevatedFurniture) {
             autoFloorLiftZ_  = 0.0f;
             autoFloorLocked_ = true;
+            autoFloorEasing_ = false;
             return;
         }
 
-        // Never measure or lock during intermediate transition nodes or multi-hop route queues!
+        // Never measure or lock during intermediate transition nodes or multi-hop route queues (the lift is held)
         if (currentNode_->isTransition || !nodeQueue_.empty()) {
-            autoFloorLiftZ_     = 0.0f;
             autoFloorWarmupSec_ = 0.0f;
             return;
         }
 
-        // Wait for the 0.25s skeleton crossfade + 0.15s settle margin at autoFloorLiftZ_ == 0.0f
-        // so all actors are 100% in the final settled scene pose before measuring!
+        // Wait for the skeleton crossfade + settle margin so all actors are in the final scene pose before measuring
         autoFloorWarmupSec_ += dtSec;
-        if (autoFloorWarmupSec_ < 0.40f) {
+        if (autoFloorWarmupSec_ < kAutoFloorSettleSec) {
             return;
         }
 
         float liveMinZ = 0.0f;
         if (!cb_.onQuerySceneMinBodyZ(liveMinZ)) return;
 
-        // One-shot calculation at autoFloorLiftZ_ == 0.0f -> zero feedback, zero transition swing, zero jitter!
-        float neededLift = anchorPos_.z - liveMinZ;
+        // One-shot measurement. The held lift has not changed since the switch, so the measured bodies carry it:
+        // take it back out (zero feedback, the same result as measuring at lift 0).
+        const float held = autoFloorLiftZ_;
+        float neededLift = anchorPos_.z - (liveMinZ - held);
         if (neededLift < 0.015f) neededLift = 0.0f;  // 15 mm deadzone so normal ground scenes stay at exact 0.0
-        autoFloorLiftZ_  = std::clamp(neededLift, 0.0f, 1.25f);
-        autoFloorLocked_ = true;
+        autoFloorTargetZ_  = std::clamp(neededLift, 0.0f, 1.25f);
+        autoFloorEaseFrom_ = held;
+        autoFloorEaseSec_  = 0.0f;
+        autoFloorEasing_   = std::fabs(autoFloorTargetZ_ - held) > 1e-4f;
+        if (!autoFloorEasing_) autoFloorLiftZ_ = autoFloorTargetZ_;
+        autoFloorLocked_   = true;
+        char logBuf[160];
+        std::snprintf(logBuf, sizeof(logBuf), "[OStimGTA] FloorLift: held=%.3f -> target=%.3f (ease %.2fs after %.2fs settle)",
+                      held, autoFloorTargetZ_, autoFloorEasing_ ? kAutoFloorEaseSec : 0.0f, kAutoFloorSettleSec);
+        logLine(logBuf);
     }
 
     Vector3 computeSceneOrigin() const {
@@ -1705,6 +1789,7 @@ private:
             a.isReceivingOral = false;
             a.isIdlePose      = false;
             a.penisTargetMode = 0;
+            a.penisTargetSlot = -1;
             a.roleExpr.clear();
             a.actionExpr.clear();
 
@@ -1881,6 +1966,20 @@ private:
             }
         }
 
+        // Penetration: ref.actor is the one with the penis, ref.target the receiver. It states where this actor's
+        // penis is, so it wins over any mode derived from other actions (e.g. somebody's hand on him).
+        for (const SceneActionRef& ref : currentNode_->actions) {
+            const std::string aid = canonicalActionId(ref);
+            const uint8_t mode = (aid == "vaginalsex") ? 4 : (aid == "analsex") ? 5 : 0;
+            const int nAct = static_cast<int>(actors_.size());
+            if (mode == 0 || ref.actor < 0 || ref.actor >= nAct) continue;
+            if (ref.target < 0 || ref.target >= nAct || ref.target == ref.actor) continue;
+            ThreadActorState& act = actors_[static_cast<size_t>(ref.actor)];
+            if (act.penisTargetSlot >= 0) continue;  // first penetration action wins
+            act.penisTargetMode = mode;
+            act.penisTargetSlot = ref.target;
+        }
+
         // Fallback to scene ID / tags when actions didn't specify oral/kiss explicitly
         if (!anyExplicitActionFlag) {
             std::string metaLow = strutil::toLower(currentNode_->id + " " + currentNode_->displayName);
@@ -1987,9 +2086,7 @@ private:
         speedIdx_           = node->defaultSpeed;
         phaseSec_           = 0.0f;
         strokeFoleyAccum_   = 0.0f;
-        autoFloorLiftZ_     = 0.0f;
-        autoFloorLocked_    = false;
-        autoFloorWarmupSec_ = 0.0f;
+        holdAutoFloorLift();  // keep the previous stage's lift until the new stage has settled
         for (ThreadActorState& a : actors_) {
             a.sosOffset         = 0;
             a.hasSceneTransform = false;
@@ -2008,6 +2105,69 @@ private:
         holdAllActorBodySizes();
         publishHairFloors();
         pushFacialUpdates();
+        washActorsDirt("stage");
+    }
+
+    // ---- "noDirt" option: keep scene actors clean ----
+    // Washes environment dirt (CLEAR_PED_ENV_DIRT) and blood/mud damage (CLEAR_PED_BLOOD_DAMAGE)
+    // off every scene actor: at scene start + every stage (enterNode), once a second (tick) and
+    // at scene end (stop). Tattoos, makeup, wetness, sweat and the mod's MetaPed items are not
+    // touched (see natives.h). The dirt level is read BEFORE each wash, so the log shows whether
+    // dirt kept coming back and whether the wash actually removes it. Script fiber only.
+    void resetNoDirtStats() {
+        noDirtAccum_     = 0.0f;
+        noDirtWashes_    = 0;
+        noDirtDirtyHits_ = 0;
+        noDirtMaxLevel_  = 0.0f;
+        noDirtLoggedOn_  = false;
+        noDirtLoggedOff_ = false;
+    }
+
+    void washActorsDirt(const char* why, bool sceneEnd = false) {
+        if (actors_.empty()) return;
+        if (!noDirt_) {
+            if (!noDirtLoggedOff_) {
+                noDirtLoggedOff_ = true;
+                logLine("[OStimGTA] NoDirt: off (option disabled) - scene actors are not washed");
+            }
+            return;
+        }
+        const bool logNow = !noDirtLoggedOn_ || sceneEnd;
+        char lvls[160];
+        size_t len = 0;
+        lvls[0] = '\0';
+        for (size_t i = 0; i < actors_.size(); ++i) {
+            const Ped ped = actors_[i].ped;
+            if (!nat::doesEntityExist(ped)) continue;
+            const float lvl = nat::getPedDirtLevel(ped);  // -1 = getter missing
+            if (lvl > 0.02f) ++noDirtDirtyHits_;
+            noDirtMaxLevel_ = std::max(noDirtMaxLevel_, lvl);
+            nat::clearPedEnvDirt(ped);
+            nat::clearPedBloodDamage(ped);
+            if (logNow && len + 24 < sizeof(lvls)) {
+                const int n = std::snprintf(lvls + len, sizeof(lvls) - len, " %d:%.2f%s",
+                                            static_cast<int>(i), lvl, actors_[i].isPlayer ? "(player)" : "");
+                if (n > 0) len = std::min(sizeof(lvls) - 1, len + static_cast<size_t>(n));
+            }
+        }
+        ++noDirtWashes_;
+        if (!logNow) return;
+        char logBuf[400];
+        if (!noDirtLoggedOn_) {
+            noDirtLoggedOn_ = true;
+            std::snprintf(logBuf, sizeof(logBuf),
+                          "[OStimGTA] NoDirt: on - natives envDirt=%d blood=%d dirtLevel=%d; first wash at %s, "
+                          "then every stage, every 1 s and at scene end; dirt level before (actor:level):%s",
+                          nativeExists(nid::CLEAR_PED_ENV_DIRT) ? 1 : 0,
+                          nativeExists(nid::CLEAR_PED_BLOOD_DAMAGE) ? 1 : 0,
+                          nativeExists(nid::_GET_PED_DIRT_LEVEL) ? 1 : 0, why, lvls);
+        } else {
+            std::snprintf(logBuf, sizeof(logBuf),
+                          "[OStimGTA] NoDirt: %s - washes=%d, dirty-before-wash=%d, max dirt level=%.2f; "
+                          "levels before final wash (actor:level):%s",
+                          why, noDirtWashes_, noDirtDirtyHits_, noDirtMaxLevel_, lvls);
+        }
+        logLine(logBuf);
     }
 
     void advanceTransitionQueue() {
