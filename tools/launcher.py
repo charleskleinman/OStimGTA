@@ -66,7 +66,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 APP_TITLE = "OStimGTA Installer"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.0.1"
 VICEHOOK_RELEASES_URL = "https://github.com/0x000NULL/vicehook/releases"
 OSTIMGTA_RELEASES_API = "https://api.github.com/repos/charleskleinman/OStimGTA/releases/latest"
 ASI_NAME = "OStimGTA.asi"
@@ -400,6 +400,10 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "tip_git_read": "Скопировать ссылку на GitHub",
         "tip_move_up": "Выше: при совпадении сцен или анимаций приоритет у пака выше",
         "tip_move_down": "Ниже",
+        "tip_remove_pack": "Удалить пак из списка и из папки игры",
+        "confirm_remove_title": "Удалить пак?",
+        "confirm_remove_body": "Удалить пак «{name}» из списка импортированных, удалить его сцены из папки игры (mods\\OStimGTA\\data\\scenes\\{pid}) и очистить его кэш?",
+        "pack_removed": "Пак «{name}» удалён.",
         "link_copied": "Ссылка скопирована: {url}",
         "imp_label": "Импорт по ссылке на GitHub:",
         "imp_do": "Импортировать",
@@ -491,6 +495,10 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "tip_git_read": "Copy the GitHub link",
         "tip_move_up": "Up: when scenes or animations overlap, the pack higher in the list wins",
         "tip_move_down": "Down",
+        "tip_remove_pack": "Remove pack from list and game folder",
+        "confirm_remove_title": "Remove pack?",
+        "confirm_remove_body": "Remove \"{name}\" from your imported list, delete its scenes from the game folder (mods\\OStimGTA\\data\\scenes\\{pid}), and clear its download cache?",
+        "pack_removed": "Pack \"{name}\" removed.",
         "link_copied": "Link copied: {url}",
         "imp_label": "Import from a GitHub link:",
         "imp_do": "Import",
@@ -1633,6 +1641,63 @@ class OStimLauncherApp:
         self.root.update_idletasks()
         self.pack_canvas.yview_moveto(y)
 
+    def _remove_imported(self, pid: str) -> None:
+        """Remove an imported pack from imported_packs.json, game scenes folder, and cache."""
+        if self.is_running:
+            return
+        pk = PACK_BY_ID.get(pid)
+        if not pk or not getattr(pk, "generic", False):
+            return
+        name = pk.display_ru if self.lang == "ru" else pk.display_en
+        if not messagebox.askyesno(
+            self.tr("confirm_remove_title"),
+            self.tr("confirm_remove_body", name=name, pid=pid),
+        ):
+            return
+
+        # 1. Remove from imported_packs.json
+        records = [r for r in load_imported_packs() if str(r.get("pack_id")) != pid]
+        save_imported_packs(records)
+
+        # 2. Remove from in-memory registries
+        PACK_BY_ID.pop(pid, None)
+        PACK_CATALOG[:] = [p for p in PACK_CATALOG if p.pack_id != pid]
+        convert_ostim.GENERIC_PACKS[:] = [lf for lf in convert_ostim.GENERIC_PACKS if lf[0] != pid]
+        convert_ostim.PACK_ORDER[:] = [l for l in convert_ostim.PACK_ORDER if l != pid]
+        self.imported.discard(pid)
+        self.local_archives.pop(pid, None)
+        self.pack_vars.pop(pid, None)
+
+        # 3. Remove installed scene folder from mods\OStimGTA\data\scenes\<pid>
+        mods_dir = self.mods_dir_var.get().strip()
+        if mods_dir:
+            scene_dir = os.path.join(mods_dir, "OStimGTA", "data", "scenes", pid)
+            if os.path.isdir(scene_dir):
+                shutil.rmtree(scene_dir, ignore_errors=True)
+
+        # 4. Remove unpacked cache folder & cached zip if present
+        cache_root = get_cache_root()
+        if pk.cache_folder and pk.cache_folder != "__base__":
+            shutil.rmtree(os.path.join(cache_root, "packs", pk.cache_folder), ignore_errors=True)
+        for dl in pk.downloads:
+            for ext in (".zip", ".7z"):
+                zp = os.path.join(cache_root, "zips", f"{dl.key}{ext}")
+                if os.path.isfile(zp):
+                    try:
+                        os.remove(zp)
+                    except OSError:
+                        pass
+
+        # 5. Refresh UI
+        y = self.pack_canvas.yview()[0]
+        self._build_pack_rows()
+        self.root.update_idletasks()
+        self.pack_canvas.yview_moveto(y)
+        self._refresh_pack_statuses()
+        self._update_summary()
+        self._refresh_cache_button()
+        self.status_var.set(self.tr("pack_removed", name=name))
+
     def _bake_contacts(self, out_dir: str) -> None:
         """data/contact_tracks.bin: where hands, mouth and feet touch in every scene. Without it the game runs
         solo scenes with no hand IK at all (the hand misses the body by ~10 cm)."""
@@ -1691,6 +1756,12 @@ class OStimLauncherApp:
                                width=2, cursor="hand2" if can else "arrow", state="normal" if can else "disabled")
                 mb.pack(side="left", padx=(0, 2))
                 ToolTip(mb, lambda t=tip: self.tr(t))
+            rb = tk.Button(row, text="✕", command=lambda p=pid: self._remove_imported(p), relief="flat",
+                           bd=0, bg=row_bg, fg=COLOR_RED, activebackground="#4A1D24",
+                           activeforeground=COLOR_RED, font=("Segoe UI", 8, "bold"),
+                           width=2, cursor="hand2")
+            rb.pack(side="left", padx=(0, 4))
+            ToolTip(rb, lambda: self.tr("tip_remove_pack"))
 
         name_box = tk.Frame(row, bg=row_bg)
         name_box.pack(side="left", fill="x", expand=True)
