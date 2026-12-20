@@ -56,6 +56,7 @@ enum class FaceMood : uint8_t {
     Slow            = 5,
     Fast            = 6,
     Climax          = 7,
+    PhotoSmile      = 8,
 };
 
 enum class VocalKind : uint8_t {
@@ -291,6 +292,7 @@ inline void evalVocalPulse(const ActorFaceSlot& slot, uint64_t nowMs, float& out
 //  - moan/climax/laugh pulses can be strengthened but never weakened by JSON; kiss pulses restore the mood's lips
 //  - lip-bite waves keep their closed mouth, blinks always win
 inline void applyExprLayer(FacePose& pose, const ExprLayer& e, FaceMood mood, float vocalEnv, VocalKind vocalKind, float blink) {
+    if (mood == FaceMood::PhotoSmile) return;
     if (e.wEmotion + e.wMouth + e.wLid + e.wBrow <= 0.0f) return;
     const bool  isOral = (mood == FaceMood::OralFemaleGiver || mood == FaceMood::OralMaleGiver);
     const float kissK  = (vocalKind == VocalKind::Kiss) ? vocalEnv : 0.0f;
@@ -357,6 +359,25 @@ inline FacePose evalMoodPose(const ActorFaceParams& p,
 
     FacePose pose{};
     switch (mood) {
+    case FaceMood::PhotoSmile: {
+        // Soft, youthful, photogenic smile for PhotoShoot_4P: bright wide-open eyes,
+        // zero brow furrow, gentle cheek lift (no harsh smile wrinkles/nasolabial folds), cute closed-lip smile.
+        float eye = 0.08f;
+        if (blink > 0.01f) eye = std::min(eye, -blink);
+        pose.jaw_y           = -0.018f - 0.008f * slow;
+        pose.eye_lid         = std::clamp(eye, -1.0f, 0.15f);
+        pose.eye_squint      = 0.04f + 0.02f * slow;
+        pose.brow_inner      = 0.05f + 0.02f * slow;
+        pose.brow_furrow     = 0.0f;
+        pose.cheek_lift      = 0.18f + 0.03f * slow;
+        pose.nose_tension    = 0.0f;
+        pose.lip_smile       = 0.46f + 0.04f * slow;
+        pose.mouth_stretch_l = 0.14f + 0.02f * slow;
+        pose.mouth_stretch_r = 0.14f + 0.02f * slow;
+        pose.upper_lip_part  = 0.025f + 0.01f * slow;
+        pose.lower_lip_part  = 0.020f + 0.01f * slow;
+        break;
+    }
     case FaceMood::Idle: {
         // Soft sensual gaze + natural blinking + gentle warmth scaled slightly by excitement.
         float eye = -(0.12f + 0.14f * exc01 + 0.08f * slow);

@@ -2484,8 +2484,17 @@ class OStimLauncherApp:
                     "log",
                     f"[Packs] Существующие паки сохранены ({', '.join(all_kept)}) — пересборка не требуется.",
                 )
-                if not os.path.isfile(os.path.join(out_dir, "data", "contact_tracks.bin")):
-                    self._bake_contacts(out_dir)  # installs made before v2.0.0 baked contact tracks
+                ct_path = os.path.join(out_dir, "data", "contact_tracks.bin")
+                need_bake = not os.path.isfile(ct_path)
+                if not need_bake:
+                    try:
+                        with open(ct_path, "rb") as _cf:
+                            _hdr = _cf.read(8)
+                        need_bake = len(_hdr) < 8 or _hdr[:4] != b"OCTK" or int.from_bytes(_hdr[4:8], "little") < bake_contacts.VERSION
+                    except OSError:
+                        need_bake = True
+                if need_bake:
+                    self._bake_contacts(out_dir)  # upgrade missing or older-version contact tracks to v2
                 self._emit("done_asi_only", (asi_updated, out_dir))
                 return
 

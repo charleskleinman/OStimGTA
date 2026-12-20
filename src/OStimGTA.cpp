@@ -61,6 +61,7 @@
 #include "facial_expressions.h"
 #include "audio_engine.h"
 #include "ui_overlay.h"
+#include "photo_scene.h"
 
 namespace {
 
@@ -1133,7 +1134,10 @@ static ThreadCallbacks makeThreadCallbacks() {
             face_driver::FaceMood mood = face_driver::FaceMood::Slow;
             float oralOpen = 0.0f;
 
-            if ((act && act->isClimaxing) || exprLow == "climax" || exprLow == "orgasm") {
+            const bool isPhotoShootScene = (g_thread.currentNode() && g_thread.currentNode()->id == "photoshoot_4p");
+            if (isPhotoShootScene && act && act->isFemale) {
+                mood = face_driver::FaceMood::PhotoSmile;
+            } else if ((act && act->isClimaxing) || exprLow == "climax" || exprLow == "orgasm") {
                 mood = face_driver::FaceMood::Climax;
             } else if (isOralGiverExpr) {
                 mood               = act->isFemale ? face_driver::FaceMood::OralFemaleGiver : face_driver::FaceMood::OralMaleGiver;
@@ -1514,6 +1518,7 @@ static void stopActiveScene(bool redress) {
     if (g_thread.isActive()) {
         g_thread.stop(redress);
     }
+    photo_scene::g_photoProps.clear();
     restoreHiddenPlayer(true);
     restoreHiddenSceneNpcs();
     if (g_scriptedSceneCamMode) {
@@ -1579,11 +1584,12 @@ static bool startSceneWithPeds(std::vector<Ped> peds, const SceneNode* explicitN
         }
     }
 
+    const bool isCustomPhotoScene = explicitNode && (explicitNode->id == "photoshoot_4p");
     FurnitureSpot autoFurnSpot{};
-    const FurnitureSpot* furnPtr = (g_hasSelectedFurniture && g_selectedFurniture.valid)
+    const FurnitureSpot* furnPtr = (!isCustomPhotoScene && g_hasSelectedFurniture && g_selectedFurniture.valid)
                                        ? &g_selectedFurniture
                                        : nullptr;
-    if (!furnPtr && g_cfg.autoUseFurniture) {
+    if (!furnPtr && !isCustomPhotoScene && g_cfg.autoUseFurniture) {
         const auto nearbyFurn = FurnitureScanner::scanNearby(peds[0], g_cfg.furnitureSearchRadius);
         for (const FurnitureSpot& fs : nearbyFurn) {
             if (fs.valid && fs.type != "none") {
@@ -1774,6 +1780,161 @@ static bool start2PNearest(const SceneNode* explicitNode = nullptr) {
     return startMultiActorScene(2, explicitNode, g_cfg.npcSearchRadius);
 }
 
+static bool startPhotoShootScene() {
+    if (!g_engineReady) {
+        setBanner(i18n::tr(i18n::Str::MsgEngineRequired), 4500ULL, true);
+        return false;
+    }
+    if (!ensurePoseHookReady()) {
+        setBanner(i18n::tr(i18n::Str::MsgPoseHookErr), 4500ULL, true);
+        return false;
+    }
+    const SceneNode* photoNode = g_graph.findNode("photoshoot_4p");
+    if (!photoNode || !photoNode->hasAnimation || photoNode->actorCount() != 4) {
+        setBanner("PhotoShoot_4P scene/anims not found in OStimGTA/data!", 5000ULL, true);
+        logf("PhotoScene: node 'photoshoot_4p' missing or incomplete (ptr=%p)", photoNode);
+        return false;
+    }
+
+    const Ped player = nat::playerPedId();
+    if (!safety::isAdultLivingHumanPed(player)) {
+        setBanner(i18n::tr(i18n::Str::MsgPlayerNotReady), 3000ULL, true);
+        return false;
+    }
+
+    if (g_thread.isActive()) {
+        stopActiveScene(g_cfg.redressOnEnd);
+        WAIT(100);
+    }
+
+    const Vector3 savedPlayerPos = nat::getEntityCoords(player);
+    const float   savedPlayerHdg = nat::getEntityHeading(player);
+    const float   pSin           = std::sin(savedPlayerHdg);
+    const float   pCos           = std::cos(savedPlayerHdg);
+    // Place the 3 women 2.5 m ahead of the player along their sightline, facing back toward the player
+    // (at heading == savedPlayerHdg, canonical char +Y points along (sin h, -cos h) == -playerFwd).
+    Vector3 anchor{
+        savedPlayerPos.x + (-pSin) * 2.5f,
+        savedPlayerPos.y + ( pCos) * 2.5f,
+        savedPlayerPos.z
+    };
+    float groundZ = anchor.z - 0.95f;
+    if (nat::getGroundZAndNormal({anchor.x, anchor.y, anchor.z + 1.0f}, groundZ)) {
+        anchor.z = groundZ + 0.95f;
+    }
+
+    setBanner(i18n::getLang() == i18n::Lang::RU
+                  ? "Спавн фото-сцены (4 актора)..."
+                  : "Spawning Photo Shoot scene (4 actors)...",
+              8000ULL, false);
+
+    const auto recipes = photo_scene::buildReferenceRecipes();
+    std::vector<photo_scene::SpawnedActorResult> results;
+    std::vector<Ped> peds;
+    results.reserve(recipes.size());
+    peds.reserve(recipes.size());
+
+    auto cleanupPartial = [&]() {
+        for (Ped p : peds) {
+            if (nat::doesEntityExist(p)) {
+                nat::setEntityAsMissionEntity(p, true, true);
+                alignas(16) Entity ref = p;
+                if (nativeExists(photo_scene::prop_nid::DELETE_ENTITY)) {
+                    vh::invoke<void>(photo_scene::prop_nid::DELETE_ENTITY, reinterpret_cast<Any>(&ref));
+                }
+            }
+        }
+        peds.clear();
+        results.clear();
+    };
+
+    const auto logAdapter = [](const char* msg) { logf("%s", msg); };
+    // Spread temporary spawn spots slightly along sidewalk so peds don't collide while dressing
+    const float initOffX[4] = {0.0f, 0.7f, -0.7f, -1.4f};
+    for (size_t i = 0; i < recipes.size(); ++i) {
+        const Vector3 spPos{
+            anchor.x + pCos * initOffX[i],
+            anchor.y + pSin * initOffX[i],
+            anchor.z
+        };
+        photo_scene::SpawnedActorResult res{};
+        if (!photo_scene::spawnAndDressCharacter(recipes[i], spPos, savedPlayerHdg, res, logAdapter)) {
+            cleanupPartial();
+            setBanner("PhotoShoot_4P: failed to spawn actor", 4500ULL, true);
+            return false;
+        }
+        peds.push_back(res.ped);
+        results.push_back(std::move(res));
+    }
+
+    // Ensure actor 0 sits at the exact anchor before OStimThread::start captures anchorPos_ / anchorHeadingRad_
+    nat::setEntityCoords(peds[0], anchor, false, false, false, false, -1.0f);
+    nat::setEntityHeading(peds[0], savedPlayerHdg);
+    WAIT(50);
+
+    if (!startSceneWithPeds(peds, photoNode, /*preserveSlotOrder=*/true)) {
+        cleanupPartial();
+        return false;
+    }
+
+    for (size_t i = 0; i < results.size(); ++i) {
+        g_thread.configureActorMeta(static_cast<int>(i), /*spawnedByOStim=*/true,
+                                    results[i].exprs, results[i].label);
+    }
+    if (g_thread.isAutoMode()) {
+        g_thread.toggleAutoMode();
+    }
+
+    hidePlayerAtSceneCenter(player, savedPlayerPos, savedPlayerHdg);
+    // Keep clothed photographer strictly flaccid so genitals never poke through trousers
+    g_skelMgr.setActorSosBend(peds[3], -10);
+    photo_scene::g_photoProps.activate(peds[0], peds[1], peds[3], logAdapter);
+
+    // Enable FreeCam & frame the exact reference photo over the photographer's shoulder
+    if (g_sceneZoomCam.isActive()) {
+        g_sceneZoomCam.disable();
+    }
+    g_freeCam.setSpeed(g_cfg.freeCamSpeed);
+    const Vector3 aPos = g_thread.anchorPos();
+    const float   aHdg = g_thread.anchorHeadingRad();
+    const float   sSin = std::sin(aHdg);
+    const float   sCos = std::cos(aHdg);
+    auto charToWorld = [&](float rx, float fy, float uz) -> Vector3 {
+        const float ex = -rx;
+        const float ey = -fy;
+        return {
+            aPos.x + sCos * ex - sSin * ey,
+            aPos.y + sSin * ex + sCos * ey,
+            aPos.z + uz
+        };
+    };
+    // Move the hidden player ped well behind the camera so no interactive "[F]" prop prompts trigger!
+    if (nat::doesEntityExist(player)) {
+        nat::setEntityCoords(player, charToWorld(0.0f, +7.0f, 0.0f), false, false, false, false, -1.0f);
+    }
+
+    if (!g_freeCam.isActive()) {
+        if (g_freeCam.enable(aPos, aHdg)) {
+            g_freeCamActive.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (g_freeCam.isActive()) {
+        const Vector3 camPos = charToWorld(-0.22f, +1.94f, +1.52f);
+        const Vector3 camTgt = charToWorld(+0.04f,  0.00f, +0.93f);
+        g_freeCam.setLookAt(camPos, camTgt, 40.0f);
+    }
+
+    g_ui.closeMenu();
+    publishUiViewState();
+    syncKbFilterMode();
+    setBanner(i18n::getLang() == i18n::Lang::RU
+                  ? "Фото-сцена готова! WASD/мышь: камера, '/': подгонка, END: выход"
+                  : "Photo Shoot ready! WASD/Mouse: cam, '/': align, END: exit",
+              5500ULL, false);
+    logf("PhotoScene: launched PhotoShoot_4P successfully");
+    return true;
+}
+
 static void applyAllConfigToEngines() {
     i18n::applyConfigLanguage(g_cfg.language);
     g_keys.loadFrom(g_cfg);
@@ -1789,6 +1950,7 @@ static void applyAllConfigToEngines() {
     skel::g_enablePenetrationAim.store(g_cfg.enablePenetrationAim, std::memory_order_relaxed);
     skel::g_enableContactIK.store(g_cfg.enableContactIK, std::memory_order_relaxed);
     skel::g_useContactTracks.store(g_cfg.useContactTracks, std::memory_order_relaxed);
+    skel::bodysurf::g_enabled.store(g_cfg.bodySurfaceAdapt, std::memory_order_relaxed);
     skel::g_enableHeadIK.store(g_cfg.enableHeadIK, std::memory_order_relaxed);
     skel::g_enableLegIK.store(g_cfg.enableLegIK, std::memory_order_relaxed);
 }
@@ -1813,6 +1975,10 @@ static void processUiCommands() {
 
             case ui::UiCommandType::START_1P_SOLO:
                 start1PSolo(nullptr);
+                break;
+
+            case ui::UiCommandType::START_PHOTO_SCENE:
+                startPhotoShootScene();
                 break;
 
             case ui::UiCommandType::END_SCENE:
@@ -2982,10 +3148,16 @@ static void scriptMain() {
             [](const std::string& msg) { logf("%s", msg.c_str()); });
     }
 
-    // 5c. Baked hand contacts (optional)
+    // 5c. Baked hand contacts & skeleton-inferred body surfaces (optional)
     if (!g_cfg.dataDir.empty()) {
         const bool ok = contacts::load(g_cfg.dataDir + "\\data\\contact_tracks.bin");
-        logf("Contact tracks: %s", ok ? "loaded" : "not available, hands use per-frame detection only");
+        const contacts::Database* cdb = ok ? contacts::g_db.load(std::memory_order_acquire) : nullptr;
+        if (cdb) {
+            logf("Contact tracks: loaded v%u (%zu speeds, %zu contacts, %zu surface profiles)",
+                 cdb->version, cdb->tracks.size(), cdb->contacts.size(), cdb->surfaces.size());
+        } else {
+            logf("Contact tracks: not available, hands use per-frame detection only");
+        }
     }
 
     // 6. Load persistent per-(combo, scene, actor) alignment database & appearance presets
@@ -3000,6 +3172,7 @@ static void scriptMain() {
     const std::string savedCharsPath = (!g_cfg.dataDir.empty() ? (g_cfg.dataDir + "\\saved_characters.ini")
                                                                : (g_dllDir + "\\saved_characters.ini"));
     g_savedChars.load(savedCharsPath);
+    photo_scene::g_photoProps.init();
 
     // 7. Initialize zero-external-lib XAudio2 3D WAV engine & push full config to all engines
     const bool audioOk = g_audio.init(g_cfg.dataDir);
@@ -3263,6 +3436,22 @@ static void scriptMain() {
         tickAutoSkeletonDump(nowMs);
         tickPoseRecorder(nowMs);
         tickBoneProbe();
+        {   // Ctrl+Shift+F6: one-click launch of the 4-actor Photo Shoot reference scene
+            static bool wasF6 = false;
+            const bool d6 = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
+                            (GetAsyncKeyState(VK_F6) & 0x8000);
+            if (d6 && !wasF6) {
+                startPhotoShootScene();
+            }
+            wasF6 = d6;
+        }
+        if (photo_scene::g_photoProps.isActive()) {
+            photo_scene::g_photoProps.tick(
+                [](Ped ped, int slot, Vector3& outPos) {
+                    return g_skelMgr.getActorSlotWorldPos(ped, slot, outPos);
+                },
+                nowMs);
+        }
         {   // Ctrl+Shift+F10: A/B switch for the stale body hair colliders in scenes
             static bool was = false;
             const bool d = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&

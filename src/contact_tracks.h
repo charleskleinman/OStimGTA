@@ -1,5 +1,5 @@
-// src/contact_tracks.h — Baked contact tracks: which body segment a hand (mouth, foot) touches and when.
-// Written by tools/bake_contacts.py; the file layout is documented there.
+// src/contact_tracks.h — Baked contact tracks & skeleton-inferred source body surfaces.
+// Written by tools/bake_contacts.py; the file layout (v1 & v2) is documented there.
 //
 // The database is built once on the script thread and never changed or freed, so the pose thread reads plain const
 // memory through the Track pointer copied into ActorPoseSlot: no locks, no allocation.
@@ -19,12 +19,21 @@
 namespace ostim::contacts {
 
 enum Effector : uint8_t { EFF_L_HAND = 0, EFF_R_HAND = 1, EFF_MOUTH = 2, EFF_L_FOOT = 3, EFF_R_FOOT = 4, EFF_COUNT = 5 };
-enum ContactFlags : uint8_t { CF_ACTION = 1, CF_FULL_CLIP = 2, CF_GENITAL = 4, CF_SELF = 8 };
+enum ContactFlags : uint8_t {
+    CF_ACTION        = 1,
+    CF_FULL_CLIP     = 2,
+    CF_GENITAL       = 4,
+    CF_SELF          = 8,
+    CF_MOTION_LOCK   = 16,  // verified by rigid-body motion coherence (inlier on reconstructed source surface)
+    CF_SURFACE_ADAPT = 32,  // eligible for runtime R_GTA(s, theta) - R_src(s, theta) thickness adaptation
+};
 
-static constexpr uint32_t kFileVersion = 1;
-static constexpr int      kMaxSlots    = 8;   // actor slots per scene, as skel::kMaxActors
-static constexpr int      kHandSegs    = 16;  // == skel::kPartnerSegCount
-static constexpr int      kSegCount    = 18;  // + L/R foot
+static constexpr uint32_t kFileVersionV1   = 1;
+static constexpr uint32_t kFileVersion     = 2;
+static constexpr int      kMaxSlots        = 8;   // actor slots per scene, as skel::kMaxActors
+static constexpr int      kHandSegs        = 16;  // == skel::kPartnerSegCount
+static constexpr int      kSegCount        = 18;  // + L/R foot
+static constexpr int      kSurfaceFamCount = 10;  // Head, Neck, UpperChest, UpperTorso, LowerTorso, Pelvis, UArm, FArm, Thigh, Calf
 
 struct Contact {
     uint8_t  effTarget;  // high nibble Effector, low nibble target actor slot
@@ -43,11 +52,28 @@ struct Contact {
 };
 static_assert(sizeof(Contact) == 16);
 
+// Parametric directional surface R_src(s, theta) in METERS for one body segment family:
+//   sc = clamp(s, -0.5, 1.3) - 0.5
+//   R  = c[0] + c[1]*sc + c[2]*sc^2 + c[3]*cos(th) + c[4]*sin(th) + c[5]*cos(2th) + c[6]*sin(2th) + c[7]*sc*sin(th)
+struct SurfaceSeg {
+    float    c[8];
+    uint8_t  valid;   // 0..255 confidence weight (0 = unavailable)
+    uint8_t  flags;   // bit 0 = central left-right symmetric segment
+    uint16_t scenes;  // independent scenes contributing to this family
+};
+static_assert(sizeof(SurfaceSeg) == 36);
+
+struct SurfaceProfile {
+    SurfaceSeg segs[kSurfaceFamCount];
+};
+static_assert(sizeof(SurfaceProfile) == 360);
+
 struct ActorTrack {
-    const Contact* contacts     = nullptr;
-    uint16_t       count        = 0;
-    uint8_t        handPartners = 0;  // bit per actor slot this actor's hands touch at any time
-    float          durationSec  = 0.0f;
+    const Contact*        contacts     = nullptr;
+    const SurfaceProfile* surface      = nullptr;  // reconstructed Skyrim body surface for this actor (v2, else nullptr)
+    uint16_t              count        = 0;
+    uint8_t               handPartners = 0;        // bit per actor slot this actor's hands touch at any time
+    float                 durationSec  = 0.0f;
 };
 
 struct Track {  // one scene at one speed
@@ -56,33 +82,43 @@ struct Track {  // one scene at one speed
 };
 
 struct Database {
-    std::vector<Contact>  contacts;
-    std::vector<uint64_t> keys;    // sorted
-    std::vector<Track>    tracks;  // parallel to keys
+    uint32_t                    version = 0;
+    std::vector<Contact>        contacts;
+    std::vector<SurfaceProfile> surfaces;
+    std::vector<uint64_t>       keys;    // sorted
+    std::vector<Track>          tracks;  // parallel to keys
 };
 inline std::atomic<const Database*> g_db{nullptr};
 
 inline std::unique_ptr<Database> parse(const std::vector<char>& d) {
-    struct Header { char magic[4]; uint32_t version, speeds, actors, contacts, nameBytes, hash, reserved; };
+    struct Header { char magic[4]; uint32_t version, speeds, actors, contacts, nameBytes, hash, surfaceCount; };
     struct SpeedRec { uint64_t key; uint32_t firstActor; uint8_t actorCount; uint8_t pad[3]; };
-    struct ActorRec { uint32_t firstContact; uint16_t contactCount; uint16_t pad; float duration; };
+    struct ActorRec { uint32_t firstContact; uint16_t contactCount; uint16_t surfaceIdx; float duration; };
     static_assert(sizeof(Header) == 32 && sizeof(SpeedRec) == 16 && sizeof(ActorRec) == 12);
 
     Header h{};
     if (d.size() < sizeof(h)) return nullptr;
     std::memcpy(&h, d.data(), sizeof(h));
-    if (std::memcmp(h.magic, "OCTK", 4) != 0 || h.version != kFileVersion) return nullptr;
-    const uint64_t need = sizeof(h) + uint64_t{h.speeds} * sizeof(SpeedRec) + uint64_t{h.actors} * sizeof(ActorRec) +
-                          uint64_t{h.contacts} * sizeof(Contact) + h.nameBytes;
+    if (std::memcmp(h.magic, "OCTK", 4) != 0) return nullptr;
+    if (h.version != kFileVersionV1 && h.version != kFileVersion) return nullptr;
+    const uint32_t nSurf = (h.version >= kFileVersion) ? h.surfaceCount : 0u;
+    const uint64_t need = sizeof(h)
+                        + uint64_t{h.speeds}   * sizeof(SpeedRec)
+                        + uint64_t{h.actors}   * sizeof(ActorRec)
+                        + uint64_t{h.contacts} * sizeof(Contact)
+                        + uint64_t{h.nameBytes}
+                        + uint64_t{nSurf}      * sizeof(SurfaceProfile);
     if (need != d.size()) return nullptr;
     uint32_t hash = 0x811c9dc5u;
     for (size_t i = sizeof(h); i < d.size(); ++i) hash = (hash ^ static_cast<uint8_t>(d[i])) * 0x01000193u;
     if (hash != h.hash) return nullptr;
 
     auto db = std::make_unique<Database>();
+    db->version = h.version;
     std::vector<SpeedRec> sp(h.speeds);
     std::vector<ActorRec> ac(h.actors);
     db->contacts.resize(h.contacts);
+    db->surfaces.resize(nSurf);
     const char* p = d.data() + sizeof(h);
     auto take = [&p](auto& v) {
         const size_t n = v.size() * sizeof(v[0]);
@@ -92,7 +128,16 @@ inline std::unique_ptr<Database> parse(const std::vector<char>& d) {
     take(sp);
     take(ac);
     take(db->contacts);
+    p += h.nameBytes;
+    take(db->surfaces);
 
+    for (const SurfaceProfile& prof : db->surfaces) {
+        for (int f = 0; f < kSurfaceFamCount; ++f) {
+            for (int k = 0; k < 8; ++k) {
+                if (!std::isfinite(prof.segs[f].c[k])) return nullptr;
+            }
+        }
+    }
     for (const Contact& c : db->contacts) {
         if (c.effector() >= EFF_COUNT || c.target() >= kMaxSlots || c.segment >= kSegCount) return nullptr;
         if (c.effector() <= EFF_R_HAND && c.segment >= kHandSegs) return nullptr;
@@ -110,8 +155,14 @@ inline std::unique_ptr<Database> parse(const std::vector<char>& d) {
             const ActorRec& a = ac[s.firstActor + static_cast<uint32_t>(k)];
             if (uint64_t{a.firstContact} + a.contactCount > h.contacts) return nullptr;
             if (!std::isfinite(a.duration) || a.duration <= 0.0f) return nullptr;
+            const SurfaceProfile* spPtr = nullptr;
+            if (h.version >= kFileVersion && a.surfaceIdx != 0xFFFFu) {
+                if (a.surfaceIdx >= nSurf) return nullptr;
+                spPtr = &db->surfaces[a.surfaceIdx];
+            }
             ActorTrack& at = t.actors[k];
             at.contacts    = db->contacts.data() + a.firstContact;
+            at.surface     = spPtr;
             at.count       = a.contactCount;
             at.durationSec = a.duration;
             for (int c = 0; c < at.count; ++c) {
@@ -156,6 +207,11 @@ inline const Track* find(const std::string& sceneId, int speedIdx) {
     return (it != db->keys.end() && *it == key) ? &db->tracks[static_cast<size_t>(it - db->keys.begin())] : nullptr;
 }
 
+inline const SurfaceProfile* actorSurface(const Track* tr, int slot) {
+    if (!tr || slot < 0 || slot >= tr->actorCount) return nullptr;
+    return tr->actors[slot].surface;
+}
+
 // Strength 0..1 of a contact at clip time `sec`, with its fades.
 inline float strengthAt(const Contact& c, float sec, float durSec, bool looping) {
     if ((c.flags & CF_FULL_CLIP) != 0) return 1.0f;
@@ -178,7 +234,7 @@ inline float strengthAt(const Contact& c, float sec, float durSec, bool looping)
 struct HandTarget {
     int8_t  actorIdx = -1;  // index into ActivePoseState::actors
     uint8_t segment  = 0;
-    uint8_t flags    = 0;   // ContactFlags of the baked contact (CF_GENITAL: fingertip surface fit on a partner)
+    uint8_t flags    = 0;   // ContactFlags of the baked contact
     float   w        = 0.0f;
 };
 static constexpr int kMaxHandTargets = 3;  // 2 of the current clip (overlapping fades) + 1 of the clip fading out
@@ -197,12 +253,9 @@ inline int gatherHandTargets(const StateT& st, int actorIdx, int actorCount, int
             const Contact& c = at.contacts[i];
             if (c.effector() > hand) break;  // grouped by effector
             if (c.effector() != hand) continue;
-            // A weakly supported contact only leans on the per-frame guess instead of replacing it
             const float w = gain * strengthAt(c, sec, at.durationSec, looping) *
                             std::min(1.0f, static_cast<float>(c.confidence) / 140.0f);
             if (!(w > 1e-4f)) continue;
-            // Who plays the target slot: prefer an actor in the same phase as us (both on the current clip, or both
-            // on the one fading out); the other kind covers the moment when only some actors have switched yet.
             int who = -1;
             for (int k = 0; k < actorCount; ++k) {
                 const auto& a = st.actors[k];

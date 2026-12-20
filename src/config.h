@@ -52,6 +52,7 @@ struct OStimConfig {
     bool  autoScaleActors       = true;
     bool  enableContactIK       = true;
     bool  useContactTracks      = true;   // baked hand contacts (data\\contact_tracks.bin), incl. solo self-touch
+    bool  bodySurfaceAdapt      = true;   // adapt contacts from reconstructed source surface to live NPC GM_* surface
     bool  enableHeadIK          = true;   // neck/head IK: lips meet their kiss/oral target
     bool  enableLegIK           = true;   // leg IK: planted feet stay planted
     float npcSearchRadius       = 12.0f;  // meters (4.0 .. 40.0)
@@ -131,6 +132,7 @@ struct OStimConfig {
         autoScaleActors             = def.autoScaleActors;
         enableContactIK             = def.enableContactIK;
         useContactTracks            = def.useContactTracks;
+        bodySurfaceAdapt            = def.bodySurfaceAdapt;
         enableHeadIK                = def.enableHeadIK;
         enableLegIK                 = def.enableLegIK;
         npcSearchRadius             = def.npcSearchRadius;
@@ -504,6 +506,7 @@ struct OStimConfig {
                 else if (key == "AUTOSCALEACTORS")       autoScaleActors       = parseBool(val, autoScaleActors);
                 else if (key == "ENABLECONTACTIK")       enableContactIK       = parseBool(val, enableContactIK);
                 else if (key == "USECONTACTTRACKS")      useContactTracks      = parseBool(val, useContactTracks);
+                else if (key == "BODYSURFACEADAPT")      bodySurfaceAdapt      = parseBool(val, bodySurfaceAdapt);
                 else if (key == "ENABLEHEADIK")          enableHeadIK          = parseBool(val, enableHeadIK);
                 else if (key == "ENABLELEGIK")           enableLegIK           = parseBool(val, enableLegIK);
                 else if (key == "NPCSEARCHRADIUS")       npcSearchRadius       = parseFloat(val, npcSearchRadius, 4.0f, 40.0f);
@@ -622,6 +625,7 @@ struct OStimConfig {
         f << "autoScaleActors="       << bstr(autoScaleActors)    << "\n";
         f << "enableContactIK="       << bstr(enableContactIK)    << "\n";
         f << "useContactTracks="      << bstr(useContactTracks)   << "\n";
+        f << "bodySurfaceAdapt="      << bstr(bodySurfaceAdapt)   << "\n";
         f << "enableHeadIK="          << bstr(enableHeadIK)       << "\n";
         f << "enableLegIK="           << bstr(enableLegIK)        << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(npcSearchRadius, 4.0f, 40.0f));
