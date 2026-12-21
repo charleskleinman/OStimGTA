@@ -182,7 +182,13 @@ inline float aim(Hand& h, const Rig& r, const float qPelvis[4], const float skyW
         for (int d = 0; d < 3; ++d) l[d] += move[d] / sum + lift * out[d];
         math::qrot(qPelvis, l, h.target[f]);
     }
-    return (1.0f - math::smoothstep(0.10f, 0.17f, std::sqrt(nearest))) * math::smoothstep(-0.06f, -0.02f, forward);
+    float wLoc[3];
+    math::qrot(inv, skyWrist, wLoc);
+    const float behindButtock = (1.0f - math::smoothstep(-0.09f, -0.03f, wLoc[1]))
+                              * math::smoothstep(-0.13f, -0.07f, wLoc[2]);
+    return (1.0f - math::smoothstep(0.10f, 0.17f, std::sqrt(nearest)))
+         * math::smoothstep(-0.06f, -0.02f, forward)
+         * (1.0f - behindButtock);
 }
 
 // Wrist that brings the four fingertips to their targets on average

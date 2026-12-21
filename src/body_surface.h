@@ -316,30 +316,30 @@ inline float evalMorphFactor(int segIdx, float s, float ct, float st, const Morp
         case 2: { // UpperChest: front breasts/pecs + rear upper back/scapulae
             const float fFront = 1.0f + 0.55f * (m.chestFront - 1.0f) * frontW * (1.0f - math::smoothstep(0.45f, 0.90f, s));
             const float fBack  = 1.0f + 1.15f * (m.backUpper  - 1.0f) * backW * (0.45f + 0.55f * latW);
-            return std::clamp(fFront * fBack, 0.72f, 1.55f);
+            return std::clamp(fFront * fBack, 0.62f, 1.55f);
         }
         case 3: { // UpperTorso: breasts/pecs in front, rib/spine width at sides/back
             const float fFront = 1.0f + 0.55f * (m.chestFront - 1.0f) * frontW * (0.35f + 0.65f * math::smoothstep(0.05f, 0.75f, s));
             const float fBack  = 1.0f + 0.65f * (m.backUpper  - 1.0f) * (1.0f - frontW);
-            return std::clamp(fFront * fBack, 0.72f, 1.55f);
+            return std::clamp(fFront * fBack, 0.62f, 1.55f);
         }
         case 4: { // LowerTorso: waist width + belly front + glute-transition back
             const float fFront = 1.0f + 0.55f * (m.stomach - 1.0f) * frontW;
             const float fSide  = 1.0f + 0.55f * (m.waist   - 1.0f) * (1.0f - frontW);
             const float fLowBk = 1.0f + 0.35f * (m.butt    - 1.0f) * backW * (1.0f - math::smoothstep(0.0f, 0.55f, s));
-            return std::clamp(fFront * fSide * fLowBk, 0.72f, 1.50f);
+            return std::clamp(fFront * fSide * fLowBk, 0.62f, 1.50f);
         }
         case 5: { // Pelvis: glutes dominate rear (-Y) & diagonal back (BL/BR) & outer hips!
             const float dB = m.butt - 1.0f;
             const float rearInfl = 0.80f * backW * backW + 0.24f * latW + 0.10f * frontW;
             const float fButt    = 1.0f + dB * rearInfl;
             const float fFront   = 1.0f + 0.35f * (m.stomach - 1.0f) * frontW * math::smoothstep(0.10f, 0.85f, s);
-            return std::clamp(fButt * fFront, 0.72f, 1.60f);
+            return std::clamp(fButt * fFront, 0.62f, 1.60f);
         }
-        case 6: return std::clamp(1.0f + 0.55f * (m.uArmL - 1.0f), 0.75f, 1.45f);
-        case 7: return std::clamp(1.0f + 0.55f * (m.uArmR - 1.0f), 0.75f, 1.45f);
-        case 8: return std::clamp(1.0f + 0.50f * (m.fArmL - 1.0f), 0.78f, 1.40f);
-        case 9: return std::clamp(1.0f + 0.50f * (m.fArmR - 1.0f), 0.78f, 1.40f);
+        case 6: return std::clamp(1.0f + 0.55f * (m.uArmL - 1.0f), 0.65f, 1.45f);
+        case 7: return std::clamp(1.0f + 0.55f * (m.uArmR - 1.0f), 0.65f, 1.45f);
+        case 8: return std::clamp(1.0f + 0.50f * (m.fArmL - 1.0f), 0.68f, 1.40f);
+        case 9: return std::clamp(1.0f + 0.50f * (m.fArmR - 1.0f), 0.68f, 1.40f);
         case 12:
         case 13: { // Thighs: BM_Thigh scales whole cross-section; BM_Quadriceps adds front/outer mid-thigh fullness
             const float tSc = (segIdx == 12) ? m.thighL : m.thighR;
@@ -349,10 +349,10 @@ inline float evalMorphFactor(int segIdx, float s, float ct, float st, const Morp
             const float fAll  = 1.0f + 0.92f * dT;
             const float fQuad = 1.0f + 0.22f * dQ * (0.45f + 0.55f * std::max(0.0f, st + 0.5f * ct));
             const float fButt = 1.0f + 0.38f * (m.butt - 1.0f) * backW * (1.0f - math::smoothstep(0.10f, 0.55f, s));
-            return std::clamp(fAll * fQuad * fButt, 0.72f, 1.55f);
+            return std::clamp(fAll * fQuad * fButt, 0.62f, 1.55f);
         }
-        case 14: return std::clamp(1.0f + 0.92f * (m.calfL - 1.0f), 0.75f, 1.45f);
-        case 15: return std::clamp(1.0f + 0.92f * (m.calfR - 1.0f), 0.75f, 1.45f);
+        case 14: return std::clamp(1.0f + 0.92f * (m.calfL - 1.0f), 0.65f, 1.45f);
+        case 15: return std::clamp(1.0f + 0.92f * (m.calfR - 1.0f), 0.65f, 1.45f);
         default: return 1.0f;
     }
 }
@@ -396,12 +396,12 @@ inline void buildRig(GetPos&& getPos,
     if (getPos("skel_l_thigh", pLT) && getPos("skel_r_thigh", pRT)) {
         const float d[3] = {pRT[0] - pLT[0], pRT[1] - pLT[1], pRT[2] - pLT[2]};
         const float hs = math::vlen(d);
-        if (hs > 0.10f && hs < 0.35f) hipScale = std::clamp(hs / refHipSpan, 0.82f, 1.25f);
+        if (hs > 0.10f && hs < 0.35f) hipScale = std::clamp(hs / refHipSpan, 0.72f, 1.25f);
     }
     if (getPos("skel_l_upperarm", pLU) && getPos("skel_r_upperarm", pRU)) {
         const float d[3] = {pRU[0] - pLU[0], pRU[1] - pLU[1], pRU[2] - pLU[2]};
         const float ss = math::vlen(d);
-        if (ss > 0.18f && ss < 0.55f) shScale = std::clamp(ss / refShSpan, 0.82f, 1.25f);
+        if (ss > 0.18f && ss < 0.55f) shScale = std::clamp(ss / refShSpan, 0.72f, 1.25f);
     }
 
     auto fitSegment = [&](int segIdx, const float orig[3], const float vec[3], bool vertical, bool symmetric,
@@ -529,8 +529,8 @@ inline void buildRig(GetPos&& getPos,
                 float rBase = evalSegSurface(baseFit, sVal, ct, st, fam);
                 if (hasGmFit && sVal >= gmFit.sMinFit - 0.05f && sVal <= gmFit.sMaxFit + 0.05f) {
                     const float rGm = evalSegSurface(gmFit, sVal, ct, st, fam);
-                    // Only let garment rings expand over nude base (thick clothing) or refine within +-15 mm
-                    rBase = std::max(rBase, std::min(rGm, rBase + 0.030f));
+                    // Allow measured GM_* rings to both shrink (slim custom peds, up to -22 mm) and expand (thick clothing, +30 mm)
+                    rBase = std::clamp(rGm, rBase - 0.022f, rBase + 0.030f);
                 }
                 const float rMorphed = std::clamp(rBase * evalMorphFactor(segIdx, sVal, ct, st, morph),
                                                   kFamClamp[fam][0], kFamClamp[fam][1]);
@@ -770,14 +770,14 @@ inline SkySample sampleSkyrimContact(int segIdx,
                        * (1.0f - math::smoothstep(sHi + 0.05f, sHi + 0.35f, s));
     if (wAxial < 1e-4f) return out;
 
-    // Palm skin radius (accounting for 30% metacarpal half-thickness when palm faces bone)
+    // Palm skin radius (anatomical metacarpal bone-to-palmar-skin half-thickness: ~14 mm male / ~12 mm female)
     float hBackScene[3], hBackRest[3];
     math::qrot(qHandScene, kSkyHandBackDir[handSide], hBackScene);
     math::qrot(qSegInv, hBackScene, hBackRest);
     const float hx = math::vdot(hBackRest, &skyF[0]);
     const float hy = math::vdot(hBackRest, &skyF[3]);
     const float facing = std::clamp(hx * ct + hy * st, 0.0f, 1.0f);
-    const float skinOff = 0.30f * kSkyHandWidthM * scHnd * invSc * facing;
+    const float skinOff = 0.17f * kSkyHandWidthM * scHnd * invSc * facing;
     const float rhoSkin = std::max(0.015f, rho - skinOff);
 
     const float sEval = std::clamp(s, sLo, sHi);
@@ -893,62 +893,136 @@ inline float evalSegSDF(const float pt[3],
     const float L  = sf.lenBind * S;
     const float s  = uz / L;
 
-    // Exact C1-continuous rounded-end-cap axial distance dz beyond [sMinFit, sMaxFit] (zero jump anywhere in R^3!)
-    float dz = 0.0f;
-    float dzSign = 0.0f;
-    if (s < sf.sMinFit)      { dz = (sf.sMinFit - s) * L; dzSign = -1.0f; }
-    else if (s > sf.sMaxFit) { dz = (s - sf.sMaxFit) * L; dzSign = +1.0f; }
+    // Exact C-infinity inward-beveled finite cylinder SDF spanning [sMinFit, sMaxFit]:
+    //   - Flat end-faces sit AT sMinFit and sMaxFit (never protrude past bent knees or pelvis/torso seams!).
+    //   - Smooth inward bevel rb <= 16 mm with eps = 4 mm gives exact 0.00 mm surface bias, exact Euclidean distance
+    //     beyond segment ends, and bounded C-infinity analytic gradients everywhere in R^3 (zero V-kinks!).
+    const float sMid     = 0.5f * (sf.sMinFit + sf.sMaxFit);
+    const float hLen     = std::max(0.010f * S, 0.5f * (sf.sMaxFit - sf.sMinFit) * L);
+    const float zOff     = (s - sMid) * L;
+    const float zAbs     = std::sqrt(zOff * zOff + 1e-6f);
+    const float dzAbsDz  = zOff / zAbs;
+    const float zRel     = zAbs - hLen;
+    if (zRel > 0.35f * S) return zRel;  // fast early-out far beyond segment ends
 
     const float rho = std::sqrt(ux * ux + uy * uy);
-    if (dz > 0.35f * S) return dz;  // fast early-out far beyond segment ends
-
     float ct = 1.0f, st = 0.0f;
     if (rho > 1e-4f) {
         ct = ux / rho;
         st = uy / rho;
     }
     const float rSurf = evalSegSurface(sf, s, ct, st, fam) * S;
+    const float dr    = rho - rSurf;
 
-    const float capDist = std::sqrt(rho * rho + dz * dz);
-    if (capDist < 1e-4f) {
+    const float rb   = std::min({0.016f * S, 0.40f * rSurf, 0.45f * hLen});
+    const float eps  = 0.006f * S;
+    const float eps2 = eps * eps;
+    const float qx   = dr + rb;
+    const float qz   = zRel + rb;
+
+    const float sx  = std::sqrt(qx * qx + eps2);
+    const float px  = 0.5f * (qx + sx);
+    const float dpx = 0.5f * (1.0f + qx / sx);
+
+    const float sz  = std::sqrt(qz * qz + eps2);
+    const float pz  = 0.5f * (qz + sz);
+    const float dpz = 0.5f * (1.0f + qz / sz);
+
+    const float dm   = qx - qz;
+    const float sm   = std::sqrt(dm * dm + eps2);
+    const float m    = 0.5f * (qx + qz + sm);
+    const float dmDx = 0.5f * (1.0f + dm / sm);
+    const float dmDz = 1.0f - dmDx;
+
+    const float sn     = std::sqrt(m * m + eps2);
+    const float inTerm = 0.5f * (m - sn);
+    const float dinDm  = 0.5f * (1.0f - m / sn);
+
+    const float ext    = std::sqrt(px * px + pz * pz);
+    const float sd     = inTerm + ext - rb;
+    const float extRx  = (ext > 1e-7f) ? (px / ext) * dpx : 0.0f;
+    const float extRz  = (ext > 1e-7f) ? (pz / ext) * dpz : 0.0f;
+    const float gRad   = dinDm * dmDx + extRx;
+    const float gAx    = dzAbsDz * (dinDm * dmDz + extRz);
+
+    const float gLen = std::sqrt(gRad * gRad + gAx * gAx);
+    if (gLen > 1e-6f) {
+        const float invG = 1.0f / gLen;
+        const float wRad = gRad * invG;
+        const float wAx  = gAx  * invG;
+        const float nBind[3] = {
+            wRad * (ct * sf.frameBind[0] + st * sf.frameBind[3]) + wAx * sf.frameBind[6],
+            wRad * (ct * sf.frameBind[1] + st * sf.frameBind[4]) + wAx * sf.frameBind[7],
+            wRad * (ct * sf.frameBind[2] + st * sf.frameBind[5]) + wAx * sf.frameBind[8],
+        };
+        math::qrot(qLive, nBind, outN);
+        if (!math::vnorm(outN)) { outN[0] = 0.0f; outN[1] = 0.0f; outN[2] = 1.0f; }
+    } else {
         math::qrot(qLive, &sf.frameBind[0], outN);
-        math::vnorm(outN);
-        return -rSurf;
+        if (!math::vnorm(outN)) { outN[0] = 0.0f; outN[1] = 0.0f; outN[2] = 1.0f; }
     }
-
-    const float wRad = rho / capDist;
-    const float wAx  = (dzSign * dz) / capDist;
-    const float nBind[3] = {
-        wRad * (ct * sf.frameBind[0] + st * sf.frameBind[3]) + wAx * sf.frameBind[6],
-        wRad * (ct * sf.frameBind[1] + st * sf.frameBind[4]) + wAx * sf.frameBind[7],
-        wRad * (ct * sf.frameBind[2] + st * sf.frameBind[5]) + wAx * sf.frameBind[8],
-    };
-    math::qrot(qLive, nBind, outN);
-    if (!math::vnorm(outN)) { outN[0] = 0.0f; outN[1] = 0.0f; outN[2] = 1.0f; }
-
-    float sd = capDist - rSurf;
-    // Anatomical anterior-inferior vulva/groin window on Pelvis (seg 5) ONLY when CF_GENITAL is active:
-    // st > +0.30 (front), |ct| < 0.72 (midline between legs), s < +0.35 (below navel/pubis). Buttocks & hips stay 100% solid!
-    if (allowGenitalOpening && segIdx == 5 && sd < 0.0f) {
-        const float wFront = math::smoothstep(0.25f, 0.55f, st);
-        const float wMid   = 1.0f - math::smoothstep(0.45f, 0.78f, std::fabs(ct));
-        const float wLow   = 1.0f - math::smoothstep(0.10f, 0.45f, s);
-        const float wOpen  = wFront * wMid * wLow;
-        sd += wOpen * 0.090f * S;
-    }
+    (void)allowGenitalOpening;
     return sd;
+}
+
+// Smooth [0..1] anatomical 3D vaginal canal cavity weight in a female actor's pelvis frame.
+// Calibrated directly to GTA VI's kVaginalSite = (0, +0.022, -0.066), canal axis = (0, +0.070, +0.998) from hip midpoint.
+// Strictly narrow midline elliptical cylinder: buttocks (y < -48 mm; glute peak at -150 mm), outer hips (|x| > 68 mm),
+// front thighs, and belly ALWAYS return 0.0 (100% solid!).
+// When `approachCorridorW > 0` (authored fingers genuinely inside vaginal canal), smoothly extends the narrow midline
+// approach corridor between the inner thighs so the penetrating knuckles, palm, and wrist aren't ejected by thick thighs.
+inline float evalVaginalCanalWeight(const float pt[3],
+                                    const float pelvOriginScene[3],
+                                    const float qPelvScene[4],
+                                    float entScale,
+                                    float approachCorridorW = 0.0f) {
+    const float S    = (entScale > 0.25f) ? entScale : 1.0f;
+    const float invS = 1.0f / S;
+    float qInv[4], diff[3], loc[3];
+    math::qconj(qPelvScene, qInv);
+    diff[0] = pt[0] - pelvOriginScene[0];
+    diff[1] = pt[1] - pelvOriginScene[1];
+    diff[2] = pt[2] - pelvOriginScene[2];
+    math::qrot(qInv, diff, loc);
+    loc[0] *= invS; loc[1] *= invS; loc[2] *= invS;
+
+    const float dx   = loc[0];
+    const float dy   = loc[1] - 0.022f;
+    const float dz   = loc[2] + 0.066f;
+    const float tAx  = 0.0697565f * dy + 0.9975641f * dz;  // depth along canal (0 = vulva opening, +0.10 = deep inside)
+    const float pPer = 0.9975641f * dy - 0.0697565f * dz;  // anterior-posterior offset (+ = front/pubis, - = rear/perineum)
+
+    const float wX = 1.0f - math::smoothstep(0.032f, 0.054f, std::fabs(dx));
+    const float wY = (pPer >= 0.0f)
+                         ? (1.0f - math::smoothstep(0.034f, 0.056f, pPer))
+                         : (1.0f - math::smoothstep(0.028f, 0.048f, -pPer));
+    const float wT = math::smoothstep(-0.040f, -0.012f, tAx)
+                   * (1.0f - math::smoothstep(0.110f, 0.150f, tAx));
+    float w = wX * wY * wT;
+
+    if (approachCorridorW > 1e-4f) {
+        const float aX = 1.0f - math::smoothstep(0.048f, 0.072f, std::fabs(dx));
+        const float aY = (pPer >= 0.0f)
+                             ? (1.0f - math::smoothstep(0.048f, 0.074f, pPer))
+                             : (1.0f - math::smoothstep(0.030f, 0.052f, -pPer));
+        const float aT = math::smoothstep(-0.190f, -0.135f, tAx)
+                       * (1.0f - math::smoothstep(0.115f, 0.155f, tAx));
+        w = std::max(w, std::clamp(approachCorridorW, 0.0f, 1.0f) * aX * aY * aT);
+    }
+    return w;
 }
 
 // Universal pure 1-DOF anatomical finger un-curler against live GTA body surfaces:
 //   - Uses each finger's CONSTANT rest-pose sagittal flexion hinge axis `flexAx = normalize(cross(segRest, handBackRest))`
 //     (eliminates `qParInv * handBack` singularity & guarantees ZERO sideways spread/abduction drift during thrusting!).
-//   - Single continuous monotonic parameter u in [0..1] per finger (ZERO Stage-1/Stage-2 discontinuity cliff,
-//     ZERO `backSign` 180-deg flip!):
+//   - Single continuous monotonic parameter u in [0..1] per finger (ZERO Stage-1/Stage-2 discontinuity cliff):
 //       * u in [0.00..0.70]: smoothly reduces authored palmar curl toward straight (PIP/DIP leading MCP naturally).
-//       * u in [0.70..1.00]: gentle anatomical dorsal drape (MCP <= 22 deg, PIP <= 8 deg, DIP <= 6 deg; never spider-claws!).
-//   - Gentle adjacent-finger tendon coupling across Index..Pinky prevents isolated single-finger spikes.
-//   - Reports any residual penetration & outward normal so the caller smoothly lifts the wrist along the skin normal
-//     whenever anatomical un-curling alone cannot clear a steeply buried hand.
+//       * u in [0.70..1.00]: gentle anatomical dorsal drape (MCP <= 32 deg, PIP <= 10 deg, DIP <= 6 deg; never spider-claws!).
+//   - Supports anatomical wrist surface compliance: pass `qHandOrigScene` (original pre-tilt hand rotation) alongside
+//     `qHandScene` (current compliant hand rotation); local finger quaternions are invariant under left-multiplication by
+//     `qHandTilt`, and output `outDeltaQ` is exact relative to original `qAnimScene` so fingers ride rigidly with `qIkHand`!
+//   - Reports residual penetration, outward normal, AND weighted torque lever `outResidualTorque` around `wristScene`
+//     so Step 7c tilts the wrist flat onto curved skin before ever lifting the wrist into mid-air!
 template <typename QuerySDF>
 inline void uncurlFingers(int handSide,
                           const float wristScene[3],
@@ -960,19 +1034,39 @@ inline void uncurlFingers(int handSide,
                           QuerySDF&& querySDF,
                           float outDeltaQ[5][3][4],
                           float* outResidualPen = nullptr,
-                          float* outResidualN = nullptr) {
-    static constexpr float kId[4]       = {0.0f, 0.0f, 0.0f, 1.0f};
-    static constexpr float kTipFrac     = 0.9f;
-    static constexpr float kDegToRad    = 3.14159265358979323846f / 180.0f;
-    static constexpr float kUncurlSplit = 0.70f;
-    static constexpr float kMaxDorsal[3] = {22.0f * kDegToRad, 8.0f * kDegToRad, 6.0f * kDegToRad};
+                          float* outResidualN = nullptr,
+                          const float* qHandOrigScene = nullptr,
+                          float* outResidualTorque = nullptr) {
+    static constexpr float kId[4]        = {0.0f, 0.0f, 0.0f, 1.0f};
+    static constexpr float kTipFrac      = 0.9f;
+    static constexpr float kDegToRad     = 3.14159265358979323846f / 180.0f;
+    static constexpr float kUncurlSplit  = 0.70f;
+    static constexpr float kMaxDorsal[3] = {32.0f * kDegToRad, 10.0f * kDegToRad, 6.0f * kDegToRad};
 
-    const float S       = (entScale > 0.25f) ? entScale : 1.0f;
-    const float rFinger = 0.012f * S;  // 12 mm anatomical finger pad + nail clearance
-    const int   side    = (handSide == 0) ? 0 : 1;
+    const float S        = (entScale > 0.25f) ? entScale : 1.0f;
+    const float rFinger  = 0.0075f * S;  // 7.5 mm anatomical phalanx bone-to-palmar-skin radius (6.5 mm at distal tip)
+    const float rTip     = 0.0065f * S;
+    const int   side     = (handSide == 0) ? 0 : 1;
+    const float* qHOrig  = qHandOrigScene ? qHandOrigScene : qHandScene;
+    const bool hasHandTilt = (qHandOrigScene != nullptr) &&
+        (std::fabs(qHandScene[0] * qHOrig[0] + qHandScene[1] * qHOrig[1] +
+                   qHandScene[2] * qHOrig[2] + qHandScene[3] * qHOrig[3]) < 0.9999995f);
 
     float handBackRest[3] = {kSkyHandBackDir[side][0], kSkyHandBackDir[side][1], kSkyHandBackDir[side][2]};
     math::vnorm(handBackRest);
+    float palmBackScene[3] = {0.0f, 1.0f, 0.0f};
+    math::qrot(qHandScene, handBackRest, palmBackScene);
+    math::vnorm(palmBackScene);
+    float palmFwdScene[3] = {0.0f, 0.0f, -1.0f};
+    {
+        float knAvgRest[3] = {0.0f, 0.0f, 0.0f};
+        for (int fi = 1; fi < 5; ++fi)
+            for (int d = 0; d < 3; ++d) knAvgRest[d] += 0.25f * fingerBase[fi][d];
+        if (math::vnorm(knAvgRest)) math::qrot(qHandScene, knAvgRest, palmFwdScene);
+        const float dpb = math::vdot(palmFwdScene, palmBackScene);
+        for (int d = 0; d < 3; ++d) palmFwdScene[d] -= dpb * palmBackScene[d];
+        if (!math::vnorm(palmFwdScene)) { palmFwdScene[0] = 0.0f; palmFwdScene[1] = 0.0f; palmFwdScene[2] = -1.0f; }
+    }
 
     struct FingerState {
         float p0[3]            = {};
@@ -1011,12 +1105,13 @@ inline void uncurlFingers(int handSide,
                 math::qmul(st.qSpread[j], qFlexNew, ql);
                 qmath::normalize(ql);
             } else {
-                // Thumb (f == 0): anchor CMC base (j=0) gently (<=40%) while MCP/IP (j=1,2) uncurl naturally
-                const float tUnc = (j == 0) ? (0.40f * sUncurl) : sUncurl;
+                // Thumb (f == 0): real human CMC saddle joint (j=0) naturally extends up to ~48 deg dorsally into the palm
+                // plane when the palm lays flat on skin (bind thumb hangs ~21 deg palmar!), while MCP/IP follow cleanly.
+                const float tUnc = (j == 0) ? (0.75f * sUncurl) : sUncurl;
                 float qBase[4];
                 qmath::slerp(st.qLoc[j], kId, tUnc, qBase);
                 if (sDorsal > 1e-4f && st.hasFlexAx) {
-                    const float dScale = (j == 0) ? 0.45f : 1.0f;
+                    const float dScale = (j == 0) ? 1.50f : 1.0f;
                     float qD[4];
                     qmath::fromAxisAngle(st.flexAx, kMaxDorsal[j] * dScale * sDorsal, qD);
                     math::qmul(qBase, qD, ql);
@@ -1043,20 +1138,17 @@ inline void uncurlFingers(int handSide,
         float sumSq = 0.0f;
         float nTmp[3];
         for (int k = 1; k < 4; ++k) {
-            const float p = std::max(0.0f, rFinger - querySDF(pts[k], nTmp));
+            const float rk = (k == 3) ? rTip : rFinger;
+            const float p = std::max(0.0f, rk - querySDF(pts[k], nTmp));
             if (p > maxP) maxP = p;
             sumSq += kJW[k - 1] * p * p;
         }
         outMaxPen = maxP;
-        // Biomechanical elastic energy E(u) = 0.5 * sum(w_k * pen_k(u)^2) + 0.5 * lam^2 * u^2.
-        // Local monotonic descent from u=0 guarantees C1 continuity (ZERO threshold cliffs!) and NEVER vaults
-        // over a non-monotonic curled-fist barrier; residual penetration smoothly lifts the wrist in Step 7c!
-        const float lam = 0.005f * S;
+        const float lam = 0.0085f * S;
         return 0.5f * sumSq + 0.5f * (lam * lam) * (u * u);
     };
 
     // Pass 1: Decompose each finger around its CONSTANT rest-pose anatomical flexion axis & solve 1-DOF u in [0..1]
-    //         via barrier-free local monotonic energy descent + golden-section refinement.
     for (int f = 0; f < 5; ++f) {
         for (int j = 0; j < 3; ++j) std::memcpy(outDeltaQ[f][j], kId, 16);
         FingerState& st = fs[f];
@@ -1066,12 +1158,11 @@ inline void uncurlFingers(int handSide,
         for (int d = 0; d < 3; ++d) st.p0[d] = wristScene[d] + bRot[d] * S;
         for (int d = 0; d < 3; ++d) st.seg2[d] = fingerSeg[f][1][d] * kTipFrac;
 
-        // Constant rest-pose flexion axis: positive rotation moves fingerSeg[f][0] toward handBackRest (dorsal extension)!
         math::vcross(fingerSeg[f][0], handBackRest, st.flexAx);
         st.hasFlexAx = math::vnorm(st.flexAx);
 
         for (int j = 0; j < 3; ++j) {
-            const float* qPar = (j == 0) ? qHandScene : qAnimScene[f][j - 1];
+            const float* qPar = (j == 0) ? qHOrig : qAnimScene[f][j - 1];
             float qParInv[4];
             math::qconj(qPar, qParInv);
             math::qmul(qParInv, qAnimScene[f][j], st.qLoc[j]);
@@ -1083,7 +1174,6 @@ inline void uncurlFingers(int handSide,
             st.curlRad[j] = 0.0f;
 
             if (f > 0 && st.hasFlexAx) {
-                // Exact swing-twist decomposition qLoc = qSpread * qFlex around CONSTANT flexAx!
                 const float proj = st.qLoc[j][0] * st.flexAx[0] + st.qLoc[j][1] * st.flexAx[1] + st.qLoc[j][2] * st.flexAx[2];
                 if (proj < -1e-4f) {
                     float qFlex[4] = {proj * st.flexAx[0], proj * st.flexAx[1], proj * st.flexAx[2], st.qLoc[j][3]};
@@ -1105,72 +1195,45 @@ inline void uncurlFingers(int handSide,
             continue;
         }
 
-        // Smooth barrier-aware biomechanical energy scan across u in [0..1] (24 samples, ZERO hard break cliff!):
-        //   E_phys(u) = 0.5 * sum(w_k * pen_k(u)^2) + 0.5 * lam^2 * u^2 + 0.5 * beta * peakExcess(u)^2
-        // where peakExcess(u) = max_{0 <= v <= u} max(0, maxPen(v) - pen0) is the height of any non-monotonic
-        // penetration hill along the un-curl path:
-        //   - Curled fist grazing skin (pen0 ~ 2mm, hill +6..12mm): barrier work >> pen0^2 -> stays cleanly at u=0!
-        //   - Hand buried on waist/back/thigh (pen0 ~ 15-40mm, tiny <=1mm tangent bump): E_phys drops cleanly to uBest!
-        //   - Smooth energy-advantage ramp prevents any discontinuous argmin jump even at exact barrier ties!
-        constexpr int   kSteps = 24;
-        const float     du     = 1.0f / static_cast<float>(kSteps);
-        const float     beta   = 12.0f;
-        float           peakEx = 0.0f;
-        float           bestE  = e0;
-        float           bestPeakEx = 0.0f;
-        int             minI   = 0;
+        // C-infinity Boltzmann soft-argmin over barrier-aware biomechanical energy u in [0..1] (24 samples):
+        //   - Eliminates ALL first-order double-well phase-transition snaps when two local minima cross on curved skin.
+        //   - Constant quadratic barrier beta = 2.2 keeps lightly grazing fists curled while smoothly opening buried grips.
+        //   - Faster than hard argmin + golden-section search (24 SDF sweeps vs 32) and 100% smooth everywhere!
+        constexpr int   kSteps   = 24;
+        constexpr float kBarBeta = 2.2f;
+        const float     du       = 1.0f / static_cast<float>(kSteps);
+        float           eGrid[kSteps + 1];
+        eGrid[0] = e0;
+        float           minE     = e0;
+        float           peakEx   = 0.0f;
         for (int gi = 1; gi <= kSteps; ++gi) {
             const float u = static_cast<float>(gi) * du;
             float pCur = 0.0f;
             const float eBase = evalPenAndEnergy(f, u, pCur);
             const float ex = std::max(0.0f, pCur - pen0);
             if (ex > peakEx) peakEx = ex;
-            const float eCur = eBase + 0.5f * beta * peakEx * peakEx;
-            if (eCur < bestE) {
-                bestE      = eCur;
-                bestPeakEx = peakEx;
-                minI       = gi;
-            }
+            const float eCur = eBase + 0.5f * kBarBeta * peakEx * peakEx;
+            eGrid[gi] = eCur;
+            if (eCur < minE) minE = eCur;
         }
 
-        if (minI == 0) {
-            st.uSol = 0.0f;
-            continue;
+        const float tempE = 0.5f * (0.0010f * S) * (0.0010f * S);
+        const float invT  = 1.0f / std::max(1e-10f, tempE);
+        float wSum = 0.0f;
+        float uSum = 0.0f;
+        for (int gi = 0; gi <= kSteps; ++gi) {
+            const float dE = (eGrid[gi] - minE) * invT;
+            if (dE > 24.0f) continue;
+            const float w = std::exp(-dE);
+            wSum += w;
+            uSum += w * (static_cast<float>(gi) * du);
         }
-
-        // Smooth golden-section refinement around minI inside [lo, hi] (6 iterations -> < 0.002 precision!)
-        float lo = static_cast<float>(minI - 1) * du;
-        float hi = (minI < kSteps) ? static_cast<float>(minI + 1) * du : 1.0f;
-        static constexpr float kInvPhi = 0.61803398875f;
-        float x1 = hi - kInvPhi * (hi - lo);
-        float x2 = lo + kInvPhi * (hi - lo);
-        float pTmp = 0.0f;
-        const float barCost = 0.5f * beta * bestPeakEx * bestPeakEx;
-        float f1 = evalPenAndEnergy(f, x1, pTmp) + barCost;
-        float f2 = evalPenAndEnergy(f, x2, pTmp) + barCost;
-        for (int gs = 0; gs < 6; ++gs) {
-            if (f1 < f2) {
-                hi = x2; x2 = x1; f2 = f1;
-                x1 = hi - kInvPhi * (hi - lo);
-                f1 = evalPenAndEnergy(f, x1, pTmp) + barCost;
-            } else {
-                lo = x1; x1 = x2; f1 = f2;
-                x2 = lo + kInvPhi * (hi - lo);
-                f2 = evalPenAndEnergy(f, x2, pTmp) + barCost;
-            }
-        }
-        const float uRef = 0.5f * (lo + hi);
-        const float eRef = evalPenAndEnergy(f, uRef, pTmp) + barCost;
-        if (eRef < e0) {
-            const float adv = (e0 - eRef) / (e0 + 1e-9f);
-            st.uSol = uRef * math::smoothstep(0.0f, 0.30f, adv);
-        } else {
-            st.uSol = 0.0f;
-        }
+        const float uSoft   = (wSum > 1e-8f) ? (uSum / wSum) : 0.0f;
+        const float penRamp = math::smoothstep(0.0005f * S, 0.0030f * S, pen0);
+        st.uSol = uSoft * penRamp;
     }
 
     // Pass 2: Smooth anatomical extensor-tendon coupling across Index..Pinky (f=1..4)
-    // Prevents an isolated finger from jutting out while neighbors stay curled; C1-smoothly attenuated if it would graze skin!
     float uCoupled[5] = {fs[0].uSol, fs[1].uSol, fs[2].uSol, fs[3].uSol, fs[4].uSol};
     for (int f = 1; f < 5; ++f) {
         float nbMax = 0.0f;
@@ -1187,18 +1250,20 @@ inline void uncurlFingers(int handSide,
         }
     }
 
-    // Pass 3: Final chain evaluation, residual penetration reporting for wrist normal-lift, and delta output
+    // Pass 3: Final chain evaluation, residual penetration + wrist-torque reporting, and exact delta output
     float resMaxPen  = 0.0f;
     float resWSum    = 0.0f;
     float resNSum[3] = {0.0f, 0.0f, 0.0f};
+    float torqSum[3] = {0.0f, 0.0f, 0.0f};
     for (int f = 0; f < 5; ++f) {
         float pts[4][3], qFinal[3][4];
         evalFingerAt(f, uCoupled[f], pts, qFinal);
 
-        if (outResidualPen || outResidualN) {
+        if (outResidualPen || outResidualN || outResidualTorque) {
             for (int k = 1; k < 4; ++k) {
                 float nTmp[3];
-                const float pen = rFinger - querySDF(pts[k], nTmp);
+                const float rk = (k == 3) ? rTip : rFinger;
+                const float pen = rk - querySDF(pts[k], nTmp);
                 if (pen > 0.001f) {
                     const float w = pen * math::smoothstep(0.001f, 0.008f, pen);
                     if (pen > resMaxPen) resMaxPen = pen;
@@ -1206,11 +1271,37 @@ inline void uncurlFingers(int handSide,
                     resNSum[0] += w * nTmp[0];
                     resNSum[1] += w * nTmp[1];
                     resNSum[2] += w * nTmp[2];
+                    if (outResidualTorque) {
+                        const float rv[3] = {
+                            pts[k][0] - wristScene[0],
+                            pts[k][1] - wristScene[1],
+                            pts[k][2] - wristScene[2],
+                        };
+                        float ax[3];
+                        math::vcross(rv, nTmp, ax);
+                        const float axLen = math::vlen(ax);
+                        if (axLen > 0.020f * S) {
+                            const float ramp    = math::smoothstep(0.001f, 0.008f, pen);
+                            const float angNeed = std::min(0.45f, pen / axLen) * ramp;
+                            const float invAx   = 1.0f / axLen;
+                            float om[3] = {angNeed * ax[0] * invAx, angNeed * ax[1] * invAx, angNeed * ax[2] * invAx};
+                            // True anatomical wrist compliance DOFs: 100% sagittal pitch (flex/extend), 55% forearm roll,
+                            // 15% radial/ulnar sideways yaw (prevents unnatural sideways wrist-snapping on waist/hip contours!)
+                            const float rollComp = math::vdot(om, palmFwdScene);
+                            const float yawComp  = math::vdot(om, palmBackScene);
+                            for (int d = 0; d < 3; ++d) {
+                                om[d] -= 0.45f * rollComp * palmFwdScene[d] + 0.85f * yawComp * palmBackScene[d];
+                            }
+                            torqSum[0] += w * om[0];
+                            torqSum[1] += w * om[1];
+                            torqSum[2] += w * om[2];
+                        }
+                    }
                 }
             }
         }
 
-        if (uCoupled[f] <= 1e-5f) continue;
+        if (uCoupled[f] <= 1e-5f && !hasHandTilt) continue;
         for (int j = 0; j < 3; ++j) {
             float qAInv[4], qD[4];
             math::qconj(qAnimScene[f][j], qAInv);
@@ -1228,6 +1319,16 @@ inline void uncurlFingers(int handSide,
             std::memcpy(outResidualN, resNSum, 12);
         } else {
             outResidualN[0] = 0.0f; outResidualN[1] = 0.0f; outResidualN[2] = 1.0f;
+        }
+    }
+    if (outResidualTorque) {
+        if (resWSum > 1e-6f) {
+            const float invW = 1.0f / resWSum;
+            outResidualTorque[0] = torqSum[0] * invW;
+            outResidualTorque[1] = torqSum[1] * invW;
+            outResidualTorque[2] = torqSum[2] * invW;
+        } else {
+            outResidualTorque[0] = outResidualTorque[1] = outResidualTorque[2] = 0.0f;
         }
     }
 }

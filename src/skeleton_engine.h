@@ -1549,9 +1549,9 @@ inline bodysurf::MorphScales computeMorphScalesFromTable(const float scales[Live
     }
     const float dbAvg = 0.5f * (sYZ(22) + sYZ(23));
     const float s4Avg = 0.5f * (sYZ(24) + sYZ(25));
-    m.backUpper = std::max(0.95f, 0.5f * (dbAvg + std::max(1.0f, s4Avg)));
-    m.stomach   = 0.5f * (sYZ(26) + sYZ(27));
-    m.waist     = std::clamp(0.5f * (sYZ(28) + sYZ(29)), 0.85f, 1.45f);
+    m.backUpper = std::clamp(0.5f * (dbAvg + s4Avg), 0.62f, 1.55f);
+    m.stomach   = std::clamp(0.5f * (sYZ(26) + sYZ(27)), 0.62f, 1.55f);
+    m.waist     = std::clamp(0.5f * (sYZ(28) + sYZ(29)), 0.62f, 1.50f);
     return m;
 }
 
@@ -3740,7 +3740,8 @@ inline void reconstructSkyrimPose(const PoseT& pose,
                                   float actorScale,
                                   const float sceneOff[3],
                                   float sceneYawRad,
-                                  float outSky[kContactJointCount][3]) {
+                                  float outSky[kContactJointCount][3],
+                                  const float* yawPivotXY = nullptr) {
     const float sc = (actorScale > 0.25f) ? actorScale : 1.0f;
     outSky[0][0] = pose.rootPos[0] * sc;
     outSky[0][1] = pose.rootPos[1] * sc;
@@ -3817,8 +3818,8 @@ inline void reconstructSkyrimPose(const PoseT& pose,
     const float oy = sceneOff ? sceneOff[1] : 0.0f;
     const float oz = sceneOff ? sceneOff[2] : 0.0f;
     if (std::fabs(sceneYawRad) > 1e-5f) {
-        const float pivX = outSky[0][0];
-        const float pivY = outSky[0][1];
+        const float pivX = yawPivotXY ? yawPivotXY[0] : outSky[0][0];
+        const float pivY = yawPivotXY ? yawPivotXY[1] : outSky[0][1];
         const float c = std::cos(sceneYawRad);
         const float s = std::sin(sceneYawRad);
         for (int j = 0; j < kContactJointCount; ++j) {
@@ -4338,12 +4339,14 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                                                      float qIkClav[2][4],
                                                      float qIkUArm[2][4],
                                                      float qIkFArm[2][4],
+                                                     float qIkHand[2][4],
                                                      float qIkFinger[2][5][3][4]) {
     clearFingerTurns(qIkFinger);
     for (int s = 0; s < 2; ++s) {
         qIkClav[s][0] = 0.0f; qIkClav[s][1] = 0.0f; qIkClav[s][2] = 0.0f; qIkClav[s][3] = 1.0f;
         qIkUArm[s][0] = 0.0f; qIkUArm[s][1] = 0.0f; qIkUArm[s][2] = 0.0f; qIkUArm[s][3] = 1.0f;
         qIkFArm[s][0] = 0.0f; qIkFArm[s][1] = 0.0f; qIkFArm[s][2] = 0.0f; qIkFArm[s][3] = 1.0f;
+        qIkHand[s][0] = 0.0f; qIkHand[s][1] = 0.0f; qIkHand[s][2] = 0.0f; qIkHand[s][3] = 1.0f;
     }
 
     if (!g_enableContactIK.load(std::memory_order_relaxed)) return;
@@ -4442,15 +4445,19 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
             a.sceneLocalOff[1] * invSc,
             a.sceneLocalOff[2] * invSc,
         };
+        const float skyPiv[2] = {
+            a.useEntityRootPos ? a.entityRootChar[0] * invSc : 0.0f,
+            a.useEntityRootPos ? a.entityRootChar[1] * invSc : 0.0f,
+        };
         if (li == 0) {
-            reconstructSkyrimPose(myPose, a.actorScale, skyOff, a.sceneLocalYawRad, posBuf[0]);
+            reconstructSkyrimPose(myPose, a.actorScale, skyOff, a.sceneLocalYawRad, posBuf[0], skyPiv);
             std::memcpy(qPelvisAnim[0], myPose.hasSlot[SLOT_PELVIS] ? myPose.qDelta[SLOT_PELVIS] : myPose.rootRotDelta, 16);
             fillSegRots(0, myPose, a.sceneLocalYawRad);
         } else {
             cachedPartnerPose = ContactPose{};
             sampleActorContactPoseAt(a, nowSec, cachedPartnerPose);
             cachedPartnerLocal = li;
-            reconstructSkyrimPose(cachedPartnerPose, a.actorScale, skyOff, a.sceneLocalYawRad, posBuf[li]);
+            reconstructSkyrimPose(cachedPartnerPose, a.actorScale, skyOff, a.sceneLocalYawRad, posBuf[li], skyPiv);
             std::memcpy(qPelvisAnim[li], cachedPartnerPose.hasSlot[SLOT_PELVIS] ? cachedPartnerPose.qDelta[SLOT_PELVIS]
                                                                                  : cachedPartnerPose.rootRotDelta, 16);
             fillSegRots(li, cachedPartnerPose, a.sceneLocalYawRad);
@@ -4672,6 +4679,85 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
         const int jHa = (side == 0) ? SLOT_L_HAND : SLOT_R_HAND;
         for (int d = 0; d < 3; ++d) skyMyHa[side][d] = posBuf[0][jHa][d] * mySceneSc;
     }
+
+    // Geometric detection of authored Skyrim vaginal finger penetration (Index/Middle/Ring fingertips >1.5-3.8 cm
+    // inside any female actor's Skyrim vaginal canal: 3BA Pussy02 = (0, -0.012, -0.060), axis = (0, +0.070, +0.998)).
+    // Distinguishes true internal vaginal penetration (FFM 69) from exterior clitoral/pubic rubbing (self_touch)
+    // and buttocks (FFM 69-5) purely from authored 3D geometry — works identically on naked & bikini peds!
+    float vagPenW[2]     = {0.0f, 0.0f};
+    int   vagPenLocal[2] = {-1, -1};
+    {
+        float qMyYaw[4];
+        makeYawQ(me.sceneLocalYawRad, qMyYaw);
+        const float hSc = ((me.actorScale > 0.25f) ? me.actorScale : 1.0f) *
+                          (me.penis.isMale ? 1.0f : selftouch::kFemaleHandScale);
+        for (int side = 0; side < 2; ++side) {
+            const uint32_t jHa    = (side == 0) ? SLOT_L_HAND : SLOT_R_HAND;
+            const uint32_t firstF = (side == 0) ? SLOT_L_THUMB0 : SLOT_R_THUMB0;
+            const float    mx     = (side == 0) ? 1.0f : -1.0f;
+            float tipScene[3][3], dirScene[3][3];
+            for (int fi = 1; fi <= 3; ++fi) {
+                const uint32_t fs = firstF + 3u * static_cast<uint32_t>(fi);
+                float qF[3][4];
+                for (int j = 0; j < 3; ++j) {
+                    const uint32_t sl = fs + static_cast<uint32_t>(j);
+                    if (myPose.hasSlot[sl] != 0) {
+                        math::qmul(qMyYaw, myPose.qDelta[sl], qF[j]);
+                        qmath::normalize(qF[j]);
+                    } else {
+                        std::memcpy(qF[j], (j == 0) ? qHandScene[0][side] : qF[j - 1], 16);
+                    }
+                }
+                const float b[3]  = {mx * selftouch::kSkyBase[fi][0], selftouch::kSkyBase[fi][1], selftouch::kSkyBase[fi][2]};
+                const float v0[3] = {mx * selftouch::kSkySeg[fi][0][0], selftouch::kSkySeg[fi][0][1], selftouch::kSkySeg[fi][0][2]};
+                const float v1[3] = {mx * selftouch::kSkySeg[fi][1][0], selftouch::kSkySeg[fi][1][1], selftouch::kSkySeg[fi][1][2]};
+                float rB[3], r0[3], r1[3], r2[3];
+                math::qrot(qHandScene[0][side], b, rB);
+                math::qrot(qF[0], v0, r0);
+                math::qrot(qF[1], v1, r1);
+                math::qrot(qF[2], v1, r2);
+                for (int d = 0; d < 3; ++d) {
+                    const float chord = r0[d] + r1[d] + selftouch::kTipFrac * r2[d];
+                    tipScene[fi - 1][d] = posBuf[0][jHa][d] + hSc * (rB[d] + chord);
+                    dirScene[fi - 1][d] = chord;
+                }
+                math::vnorm(dirScene[fi - 1]);
+            }
+            for (int bi = 0; bi < localCount; ++bi) {
+                const ActorPoseSlot& b = st->actors[actorMap[bi]];
+                if (b.penis.isMale) continue;
+                const float bAct = (b.actorScale > 0.25f) ? b.actorScale : 1.0f;
+                const float invB = 1.0f / bAct;
+                float qPInv[4];
+                math::qconj(qSegScene[bi][5], qPInv);
+                float maxW = 0.0f;
+                for (int ti = 0; ti < 3; ++ti) {
+                    float diff[3], loc[3], dLoc[3];
+                    for (int d = 0; d < 3; ++d) diff[d] = tipScene[ti][d] - posBuf[bi][SLOT_PELVIS][d];
+                    math::qrot(qPInv, diff, loc);
+                    math::qrot(qPInv, dirScene[ti], dLoc);
+                    loc[0] *= invB; loc[1] *= invB; loc[2] *= invB;
+                    // Skyrim 3BA Pussy02 opening = (0, -0.012, -0.060), canal axis = (0, +0.070, +0.998)
+                    const float dx    = loc[0];
+                    const float dy    = loc[1] + 0.012f;
+                    const float dz    = loc[2] + 0.060f;
+                    const float tAx   = 0.0697565f * dy + 0.9975641f * dz;
+                    const float pPer  = 0.9975641f * dy - 0.0697565f * dz;
+                    const float axDot = 0.0697565f * dLoc[1] + 0.9975641f * dLoc[2];
+                    const float inX   = 1.0f - math::smoothstep(0.028f, 0.048f, std::fabs(dx));
+                    const float inY   = 1.0f - math::smoothstep(0.022f, 0.038f, std::fabs(pPer));
+                    const float inD   = math::smoothstep(0.015f, 0.038f, tAx)
+                                      * (1.0f - math::smoothstep(0.115f, 0.155f, tAx));
+                    const float inDir = math::smoothstep(0.15f, 0.50f, axDot);
+                    maxW = std::max(maxW, inX * inY * inD * inDir);
+                }
+                if (maxW > vagPenW[side]) {
+                    vagPenW[side]     = maxW;
+                    vagPenLocal[side] = bi;
+                }
+            }
+        }
+    }
     // Hand on a woman's groin / belly: fit the fingertips instead of the knuckles (the marks are from a female body).
     // The touched body is her own (a woman's own hand) or a female partner's when the baked contact is genital
     // (fingering / rubbing, user item 7: the knuckle offset from the pelvis bone sank the fingertips ~4-5 cm into
@@ -4787,6 +4873,10 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
         }
         touchFit[side] = selftouch::aim(h, body.contactRig.touch, qPelvisAnim[tl], touchWrist[side], mySceneSc,
                                         bodySc * bodyAct, bodyEnt);
+        // Smoothly yield exterior pubis/clitoris self_touch when authored fingers penetrate INSIDE the vaginal canal!
+        if (vagPenLocal[side] == tl) {
+            touchFit[side] *= (1.0f - vagPenW[side]);
+        }
         if (touchFit[side] < 1e-4f) {
             h.ok = false;
             continue;
@@ -4824,9 +4914,10 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
         return posBuf[ai][jointIdx];
     };
 
-    float qClavScene[2][4] = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}};
-    float qUArmScene[2][4] = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}};
-    float qFArmScene[2][4] = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}};
+    float qClavScene[2][4]     = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}};
+    float qUArmScene[2][4]     = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}};
+    float qFArmScene[2][4]     = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}};
+    float qHandTiltScene[2][4] = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}};
 
     // Post-clavicle-assist reference FK arm for Actor 0 (consumed by Fix #4 pole-deflected re-solve!)
     float shUsed[2][3], elFkShifted[2][3], haFkShifted[2][3];
@@ -4857,8 +4948,9 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
     // genital opening uses the exact anatomical anterior-inferior vulva cone on Pelvis (never masks buttocks!).
     auto queryBodiesSDFFor = [&](int selfLocal, const float pt[3], int genAct, bool allowGenital,
                                  int skipActA, int skipMaskA,
-                                 int skipActB, int skipMaskB, float outN[3]) -> float {
-        static constexpr float kSoftTau = 0.008f;
+                                 int skipActB, int skipMaskB, float outN[3],
+                                 float approachCorridorW = 0.0f) -> float {
+        static constexpr float kSoftTau = 0.012f;
         float bestD = 1e9f;
         float nSum[3] = {0.0f, 0.0f, 0.0f};
         float wSum = 0.0f;
@@ -4903,7 +4995,17 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                     sd = dLen - rArm;
                 } else if (useBodySurf && rbi >= 0 && b.contactRig.surface.segs[si].valid) {
                     sd = bodysurf::evalSegSDF(pt, si, posBuf[bi][seg.jA], qSegScene[bi][rbi],
-                                              b.contactRig.surface, bEntSc, nTmp, genHere && (si == 5));
+                                              b.contactRig.surface, bEntSc, nTmp, false);
+                    // Anatomical 3D vaginal canal cavity on Pelvis (5) AND overlapping medial edges of L/R_Thigh (12, 13):
+                    // strictly midline narrow cylinder — buttocks, outer hips, front thighs & belly stay 100% solid!
+                    const float canalClr = 0.038f * bEntSc;
+                    if (genHere && !b.penis.isMale && (si == 5 || si == 12 || si == 13) && sd < canalClr) {
+                        const float wCanal = bodysurf::evalVaginalCanalWeight(
+                            pt, posBuf[bi][SLOT_PELVIS], qSegScene[bi][5], bEntSc, approachCorridorW);
+                        if (wCanal > 1e-4f) {
+                            sd += wCanal * (canalClr - sd);
+                        }
+                    }
                 } else if (si == 0) {
                     sd = capsuleSDF(pt, posBuf[bi][SLOT_HEAD], posBuf[bi][CJOINT_HEAD_TOP], 0.095f * bEntSc, nTmp);
                 } else {
@@ -5063,6 +5165,8 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                 float desPalm[3];
                 for (int d = 0; d < 3; ++d) desPalm[d] = gA[d] + c.t * (gB[d] - gA[d]) + c.pOff[d] * sceneSc;
                 // Adapt contact radially from reconstructed Skyrim body surface R_src to live GTA NPC GM_* surface R_GTA
+                const bool isVagPen = (ai == 0 && vagPenW[side] > 1e-4f && c.local == vagPenLocal[side] &&
+                                       (c.segIdx == 5 || c.segIdx == 4 || c.segIdx == 12 || c.segIdx == 13));
                 if (ai == 0 && bakedSurf[side][k].ok) {
                     const int8_t rbi = kSegToRotBuf[c.segIdx];
                     if (rbi >= 0) {
@@ -5070,7 +5174,8 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                         const float tgtSc    = (tgt.sceneScale > 0.25f) ? tgt.sceneScale : sceneSc;
                         const float tgtAct   = (tgt.actorScale > 0.25f) ? tgt.actorScale : 1.0f;
                         const bool  isST     = touchHand[side].ok && isTouch(c, side);
-                        const float atten    = isST ? std::clamp(1.0f - touchFit[side], 0.0f, 1.0f) : 1.0f;
+                        float atten          = isST ? std::clamp(1.0f - touchFit[side], 0.0f, 1.0f) : 1.0f;
+                        if (isVagPen) atten *= (1.0f - vagPenW[side]);
                         float surfShift[3];
                         if (bodysurf::computeGtaShift(bakedSurf[side][k], c.segIdx, tgt.contactRig.surface,
                                                       qSegScene[c.local][rbi], tgt.entityScale,
@@ -5078,6 +5183,23 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                             for (int d = 0; d < 3; ++d) desPalm[d] += surfShift[d];
                         }
                     }
+                }
+                // For authored internal vaginal penetration, align Skyrim's 3BA Pussy02 entrance (0, -0.012, -0.060)
+                // smoothly to GTA VI's exact anatomical kVaginalSite (0, +0.022, -0.066) so depth matches 1:1 on naked & bikini peds!
+                if (isVagPen) {
+                    const ActorPoseSlot& tgt = st->actors[actorMap[c.local]];
+                    const float tgtEnt = (tgt.entityScale > 0.25f) ? tgt.entityScale : 1.0f;
+                    const float tgtSc  = (tgt.sceneScale > 0.25f) ? tgt.sceneScale : sceneSc;
+                    const float tgtAct = (tgt.actorScale > 0.25f) ? tgt.actorScale : 1.0f;
+                    const float skyB   = tgtSc * tgtAct;
+                    const float vulvLoc[3] = {
+                        0.0f,
+                        kVaginalSite.point[1] * tgtEnt - (-0.012f * skyB),
+                        kVaginalSite.point[2] * tgtEnt - (-0.060f * skyB),
+                    };
+                    float vulvScene[3];
+                    math::qrot(qSegScene[c.local][5], vulvLoc, vulvScene);
+                    for (int d = 0; d < 3; ++d) desPalm[d] += vagPenW[side] * vulvScene[d];
                 }
                 if (ai == 0 && touchHand[side].ok && isTouch(c, side)) {
                     for (int d = 0; d < 3; ++d) desPalm[d] += touchFit[side] * (touchWrist[side][d] + gtaPalmOff[d] - desPalm[d]);
@@ -5245,19 +5367,28 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                 float cEl[3], cHa[3];
                 std::memcpy(cEl, ikElbow[bi][ps], 12);
                 std::memcpy(cHa, ikHand[bi][ps],  12);
-                const float rUAp = pb.contactRig.surface.segs[6 + ps].valid
-                    ? std::clamp(pb.contactRig.surface.segs[6 + ps].c[0] * Sb, 0.034f, 0.068f) : (0.044f * Sb);
-                const float rFAp = pb.contactRig.surface.segs[8 + ps].valid
-                    ? std::clamp(pb.contactRig.surface.segs[8 + ps].c[0] * Sb, 0.026f, 0.055f) : (0.80f * rUAp);
+                auto evalArmRp = [&](int segI, float u, float defR, float lo, float hi, float distalCap) -> float {
+                    const bodysurf::SegFit& sf = pb.contactRig.surface.segs[segI];
+                    float r = sf.valid
+                        ? std::clamp((sf.c[0] + sf.c[1] * (std::clamp(u, 0.05f, 0.95f) - 0.5f)) * Sb, lo * Sb, hi * Sb)
+                        : (defR * Sb);
+                    if (distalCap > 0.0f) {
+                        const float td = math::smoothstep(0.65f, 1.00f, u);
+                        r += td * (distalCap - r);
+                    }
+                    return r;
+                };
                 for (int it = 0; it < 3; ++it) {
                     float pEl[3] = {0, 0, 0}, pHa[3] = {0, 0, 0};
                     for (int mode = 0; mode < 2; ++mode) {
                         const float* sA = (mode == 0) ? pShP : cEl;
                         const float* sB = (mode == 0) ? cEl  : cHa;
-                        const float rad = (mode == 0) ? rUAp : rFAp;
                         float maxP = 0.0f, worstU = 0.5f, nBest[3] = {0, 0, 1};
                         for (int si = 0; si < 5; ++si) {
-                            const float u = 0.20f + 0.18f * static_cast<float>(si);
+                            const float u = (mode == 0) ? (0.20f + 0.18f * static_cast<float>(si))
+                                                        : (0.14f + 0.175f * static_cast<float>(si));
+                            const float rad = (mode == 0) ? evalArmRp(6 + ps, u, 0.044f, 0.028f, 0.068f, 0.0f)
+                                                          : evalArmRp(8 + ps, u, 0.034f, 0.020f, 0.055f, 0.016f * Sb);
                             const float pt[3] = {sA[0]+u*(sB[0]-sA[0]), sA[1]+u*(sB[1]-sA[1]), sA[2]+u*(sB[2]-sA[2])};
                             const int selfSk = (mode == 0 && u < 0.45f) ? ((1 << 3) | (1 << 4)) : 0;
                             float nT[3];
@@ -5270,8 +5401,8 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                                 const float em = mag / std::max(0.35f, worstU);
                                 for (int d = 0; d < 3; ++d) pEl[d] += nBest[d] * em;
                             } else {
-                                const float wEl = (1.0f - 0.55f * worstU) / std::max(0.30f, 1.0f - worstU);
-                                const float wHa = 0.65f * worstU;
+                                const float wHa = 0.60f * math::smoothstep(0.35f, 0.85f, worstU);
+                                const float wEl = std::clamp((1.0f - worstU * wHa) / std::max(0.28f, 1.0f - worstU), 0.0f, 1.85f);
                                 for (int d = 0; d < 3; ++d) { pEl[d] += nBest[d] * (mag * wEl); pHa[d] += nBest[d] * (mag * wHa); }
                             }
                         }
@@ -5329,8 +5460,9 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
 
         auto queryBodiesSDF = [&](const float pt[3], int genAct, bool allowGenital,
                                   int skipActA, int skipMaskA,
-                                  int skipActB, int skipMaskB, float outN[3]) -> float {
-            return queryBodiesSDFFor(0, pt, genAct, allowGenital, skipActA, skipMaskA, skipActB, skipMaskB, outN);
+                                  int skipActB, int skipMaskB, float outN[3],
+                                  float approachCorridorW = 0.0f) -> float {
+            return queryBodiesSDFFor(0, pt, genAct, allowGenital, skipActA, skipMaskA, skipActB, skipMaskB, outN, approachCorridorW);
         };
 
         // Precompute yaw quaternions for scene <-> local-char conversion (used by 7c and step 8)
@@ -5359,23 +5491,29 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
             const float* pElFk0 = posBuf[0][jEl];
             const float* pHaFk0 = posBuf[0][jHa];
 
-            // Measure Actor 0's own arm thickness from its live bodysurf::Rig when available
+            // Tapered arm cross-section radius from Actor 0's live bodysurf::Rig (distal forearm tapers to wrist thickness!)
             const int uaSegIdx = 6 + side;
             const int faSegIdx = 8 + side;
-            const float rUA = (me.contactRig.surface.segs[uaSegIdx].valid)
-                                  ? std::clamp(me.contactRig.surface.segs[uaSegIdx].c[0] * S0, 0.034f, 0.068f)
-                                  : (0.044f * S0);
-            const float rFA = (me.contactRig.surface.segs[faSegIdx].valid)
-                                  ? std::clamp(me.contactRig.surface.segs[faSegIdx].c[0] * S0, 0.026f, 0.055f)
-                                  : (0.80f * rUA);
-            const float rKnuck = 0.012f * S0;
-            const float rWrist = 0.016f * S0;
-            const float rPalm  = 0.015f * S0;
+            const float rKnuck     = 0.009f * S0;
+            const float rThumbBase = 0.005f * S0;  // SKEL_L/R_Finger00 sits ~15-19 mm palmar inside soft thenar pad
+            const float rWrist     = 0.013f * S0;
+            const float rPalm      = 0.010f * S0;
+            auto evalMyArmR = [&](int segI, float u, float defR, float lo, float hi, float distalCap) -> float {
+                const bodysurf::SegFit& sf = me.contactRig.surface.segs[segI];
+                float r = sf.valid
+                    ? std::clamp((sf.c[0] + sf.c[1] * (std::clamp(u, 0.05f, 0.95f) - 0.5f)) * S0, lo * S0, hi * S0)
+                    : (defR * S0);
+                if (distalCap > 0.0f) {
+                    const float td = math::smoothstep(0.65f, 1.00f, u);
+                    r += td * (distalCap - r);
+                }
+                return r;
+            };
 
             const float touchHold = touchHand[side].ok ? std::clamp(touchW[side] * touchFit[side], 0.0f, 1.0f) : 0.0f;
 
-            // Identify intentional genital target & specific held partner arm (only the held side, never both arms!)
-            int genitalLocal = touchHand[side].ok ? touchLocal[side] : -1;
+            // Identify intentional genital target (baked CF_GENITAL on Pelvis/LowerTorso/Thighs OR geometric vaginal penetration)
+            int genitalLocal = (vagPenW[side] > 0.25f) ? vagPenLocal[side] : (touchHand[side].ok ? touchLocal[side] : -1);
             int heldArmLocal = -1;
             int heldArmMask  = 0;
             bool hasBakedOnSide = false;
@@ -5383,7 +5521,8 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                 const BakedCand& c = baked[0][side][k];
                 if (c.w > 0.25f) {
                     hasBakedOnSide = true;
-                    if ((c.flags & contacts::CF_GENITAL) != 0 && (c.segIdx == 5 || c.segIdx == 4) && genitalLocal < 0) {
+                    if ((c.flags & contacts::CF_GENITAL) != 0 &&
+                        (c.segIdx == 5 || c.segIdx == 4 || c.segIdx == 12 || c.segIdx == 13) && genitalLocal < 0) {
                         genitalLocal = c.local;
                     }
                     if (kPartnerSegs[c.segIdx].isArm || c.segIdx == 6 || c.segIdx == 7) {
@@ -5393,7 +5532,8 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                     }
                 }
             }
-            const bool hasGenital = (genitalLocal >= 0);
+            const bool  hasGenital    = (genitalLocal >= 0);
+            const float vagCorridorW  = (hasGenital && genitalLocal == vagPenLocal[side]) ? vagPenW[side] : 0.0f;
 
             float curSh[3], curEl[3], curHa[3], curElFk[3], curHaFk[3];
             std::memcpy(curSh,   shUsed[side],      12);
@@ -5404,6 +5544,50 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
             const float origHa[3] = {curHa[0], curHa[1], curHa[2]};
             const float maxTotalHaPush = (hasBakedOnSide ? 0.135f : 0.155f) * S0;
             constexpr float kMaxClavAvoidRad = 18.0f * (3.14159265358979323846f / 180.0f);
+            constexpr float kMaxHandTiltRad  = 38.0f * (3.14159265358979323846f / 180.0f);
+            const float     vagHold          = std::clamp(vagCorridorW, 0.0f, 1.0f);
+
+            // Anatomical wrist surface compliance state: smoothly rotates the palm flat onto curved skin around `curHa`
+            // (<= 38 deg) BEFORE translating the wrist outward, eliminating rigid-prosthetic 6-14 cm palm hover gaps!
+            float qHandCur[4];
+            std::memcpy(qHandCur, qHandScene[0][side], 16);
+            auto applyHandTilt = [&](const float omega[3], float maxStepRad) -> float {
+                const float ang = math::vlen(omega);
+                if (!(ang > 1e-4f) || !std::isfinite(ang)) return 0.0f;
+                const float curAng = 2.0f * std::acos(std::clamp(std::fabs(qHandTiltScene[side][3]), 0.0f, 1.0f));
+                const float remCap = std::max(0.0f, kMaxHandTiltRad - curAng);
+                const float step   = std::min({ang, maxStepRad, remCap});
+                if (step <= 1e-5f) return 0.0f;
+                const float invA = 1.0f / ang;
+                const float ax[3] = {omega[0] * invA, omega[1] * invA, omega[2] * invA};
+                float qStep[4], qCand[4];
+                qmath::fromAxisAngle(ax, step, qStep);
+                math::qmul(qStep, qHandTiltScene[side], qCand);
+                qmath::normalize(qCand);
+                const float candAng = 2.0f * std::acos(std::clamp(std::fabs(qCand[3]), 0.0f, 1.0f));
+                if (candAng > kMaxHandTiltRad && candAng > 1e-4f) {
+                    const float idQ[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                    qmath::slerp(idQ, qCand, kMaxHandTiltRad / candAng, qHandTiltScene[side]);
+                    qmath::normalize(qHandTiltScene[side]);
+                } else {
+                    std::memcpy(qHandTiltScene[side], qCand, 16);
+                }
+                math::qmul(qHandTiltScene[side], qHandScene[0][side], qHandCur);
+                qmath::normalize(qHandCur);
+                return step;
+            };
+            // Biomechanical palm-pivot compensation: rotating a tilted hand flat around a floating wrist swings the
+            // palm center outward off the skin. When the wrist itself has ample free clearance above skin, pull the
+            // wrist gently inward by the outward palm-center swing (never closer than rWrist + 12 mm) so the palm
+            // stays planted flush on curved hips/waist/thighs while the fingers lay flat!
+            auto palmCenterOffset = [&](const float qH[4], float outOff[3]) {
+                outOff[0] = outOff[1] = outOff[2] = 0.0f;
+                for (int f = 1; f < 5; ++f) {
+                    float bRot[3];
+                    math::qrot(qH, handRig.base[side][f], bRot);
+                    for (int d = 0; d < 3; ++d) outOff[d] += (0.55f * 0.25f) * bRot[d] * S0;
+                }
+            };
 
             auto applyClavShift = [&](const float pushDir[3], float pushAmt) -> bool {
                 if (!(pushAmt > 0.002f)) return false;
@@ -5442,8 +5626,6 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                     for (int d = 0; d < 3; ++d) pEl[d] *= sc;
                 }
                 float newTgtHa[3] = {curHa[0] + pushHa[0], curHa[1] + pushHa[1], curHa[2] + pushHa[2]};
-                // Universal floor-plane respect: never let avoidance shove an above-floor wrist underground (Z < floorHaZ);
-                // uses authored FK wrist Z (pHaFk0[2]) BEFORE Step 5 so neither Step 5 nor 7b/7c can bury a hand in the floor!
                 const float floorHaZ = std::min(pHaFk0[2], 0.052f * S0);
                 if (newTgtHa[2] < floorHaZ) {
                     const float blockedZ = floorHaZ - newTgtHa[2];
@@ -5487,8 +5669,9 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                 float pushEl[3] = {0.0f, 0.0f, 0.0f};
                 float pushHa[3] = {0.0f, 0.0f, 0.0f};
                 bool  clavMoved = false;
+                bool  handTilted = false;
 
-                // 1) UpperArm [curSh -> curEl]: coherent soft-accumulated push across 7 samples (smooth softmax refN!)
+                // 1) UpperArm [curSh -> curEl]: tapered cross-section + smooth softmax refN
                 {
                     float sPen[7] = {}, sU[7] = {}, sN[7][3] = {};
                     float maxPen = 0.0f;
@@ -5501,7 +5684,8 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                             curSh[2] + u * (curEl[2] - curSh[2]),
                         };
                         const int selfSkipUA = (u < 0.45f) ? ((1 << 3) | (1 << 4)) : 0;
-                        const float pen = rUA - queryBodiesSDF(pt, -1, false, 0, selfSkipUA, heldArmLocal, heldArmMask, sN[si]);
+                        const float rU = evalMyArmR(uaSegIdx, u, 0.044f, 0.028f, 0.068f, 0.0f);
+                        const float pen = rU - queryBodiesSDF(pt, -1, false, 0, selfSkipUA, heldArmLocal, heldArmMask, sN[si]);
                         sPen[si] = pen;
                         if (pen > maxPen) maxPen = pen;
                     }
@@ -5534,20 +5718,22 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                     }
                 }
 
-                // 2) Forearm [curEl -> curHa]: coherent anti-cancellation push across 7 samples (smooth softmax refN!)
+                // 2) Forearm [curEl -> curHa]: tapered radius to wrist + exact partition-of-unity lever split!
                 {
                     float sPen[7] = {}, sU[7] = {}, sN[7][3] = {};
                     float maxPen = 0.0f;
                     for (int si = 0; si < 7; ++si) {
-                        const float u = 0.12f + (0.83f / 6.0f) * static_cast<float>(si);
+                        const float u = 0.12f + (0.73f / 6.0f) * static_cast<float>(si);  // [0.12 .. 0.85]
                         sU[si] = u;
                         const float pt[3] = {
                             curEl[0] + u * (curHa[0] - curEl[0]),
                             curEl[1] + u * (curHa[1] - curEl[1]),
                             curEl[2] + u * (curHa[2] - curEl[2]),
                         };
-                        const float pen = rFA - queryBodiesSDF(pt, genitalLocal, hasGenital && (u > 0.65f),
-                                                               -1, 0, heldArmLocal, heldArmMask, sN[si]);
+                        const float rF = evalMyArmR(faSegIdx, u, 0.034f, 0.020f, 0.055f, rWrist);
+                        const bool allowFaGen = hasGenital && (u > 0.45f || vagCorridorW > 0.25f);
+                        const float pen = rF - queryBodiesSDF(pt, genitalLocal, allowFaGen,
+                                                              -1, 0, heldArmLocal, heldArmMask, sN[si], vagCorridorW);
                         sPen[si] = pen;
                         if (pen > maxPen) maxPen = pen;
                     }
@@ -5574,11 +5760,16 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                             const float mag = maxPen * math::smoothstep(0.002f, 0.012f, maxPen);
                             const float shHa[3] = {curHa[0] - curSh[0], curHa[1] - curSh[1], curHa[2] - curSh[2]};
                             const float reachFrac = math::vlen(shHa) / std::max(0.05f, L1 + L2);
-                            const float tautW = math::smoothstep(0.84f, 0.96f, reachFrac);
+                            // Only let taut-arm reach yield a seated wrist when nearly locked (>92%) AND deep penetration (>14 mm)
+                            const float tautW = math::smoothstep(0.92f, 0.99f, reachFrac)
+                                              * math::smoothstep(0.014f * S0, 0.028f * S0, maxPen);
                             const float wSh = std::max(0.0f, 0.55f - worstU) * 0.85f;
                             if (wSh > 0.05f && applyClavShift(nSum, mag * wSh)) clavMoved = true;
-                            const float wEl = (1.0f - 0.55f * worstU) / std::max(0.30f, 1.0f - worstU);
-                            const float wHa = std::max(0.65f * worstU, 0.85f * tautW) * (1.0f - touchHold);
+                            const float wHaBase = hasBakedOnSide
+                                                      ? (0.55f * math::smoothstep(0.45f, 0.88f, worstU))
+                                                      : (0.75f * worstU);
+                            const float wHa = std::max(wHaBase, 0.70f * tautW) * (1.0f - touchHold) * (1.0f - vagHold);
+                            const float wEl = std::clamp((1.0f - worstU * wHa) / std::max(0.28f, 1.0f - worstU), 0.0f, 1.85f);
                             for (int d = 0; d < 3; ++d) {
                                 pushEl[d] += nSum[d] * (mag * wEl);
                                 pushHa[d] += nSum[d] * (mag * wHa);
@@ -5587,58 +5778,145 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                     }
                 }
 
-                // 3) Wrist + Palm Center + Knuckles P0[0..4] clearance: pushes out of ALL bodies AND non-held partner forearms!
-                //    Never masks non-held partner forearms -> hand targeting a lower arm cannot slice through an upper arm!
-                if (handRig.handOk[side] && touchHold < 0.5f) {
-                    float maxPen = 0.0f, wSum = 0.0f, nSum[3] = {0.0f, 0.0f, 0.0f};
-                    auto accumPt = [&](const float pt[3], float rad) {
-                        float nTmp[3];
-                        const float pen = rad - queryBodiesSDF(pt, genitalLocal, hasGenital, -1, 0, -1, 0, nTmp);
-                        if (pen > 0.002f) {
-                            const float w = pen * math::smoothstep(0.002f, 0.010f, pen);
-                            if (pen > maxPen) maxPen = pen;
-                            wSum += w;
-                            nSum[0] += w * nTmp[0]; nSum[1] += w * nTmp[1]; nSum[2] += w * nTmp[2];
-                        }
-                    };
-                    accumPt(curHa, rWrist);
+                // 3) Wrist + Palm Center + Knuckles P0[0..4] clearance with C1-smooth Anatomical Wrist Surface Compliance:
+                //    When the wrist itself is outside skin while angled knuckles dive into skin, smoothly pitch the palm
+                //    flat onto the skin around curHa (<= 38 deg, roll-damped) BEFORE translating the wrist outward!
+                //    Attenuated smoothly by (1 - vagHold) during active internal vaginal penetration so outer digits never eject the hand.
+                if (handRig.handOk[side] && touchHold < 0.5f && vagHold < 0.999f) {
+                    const float freeScale = 1.0f - vagHold;
+                    float nWr[3];
+                    const float sdWr    = queryBodiesSDF(curHa, genitalLocal, hasGenital, -1, 0, -1, 0, nWr, vagCorridorW);
+                    const float penWr   = rWrist - sdWr;
+                    const float wrFreeW = math::smoothstep(0.000f, 0.010f * S0, sdWr);
+
                     float knuckAvg[3] = {0.0f, 0.0f, 0.0f};
+                    float p0All[5][3];
                     for (int f = 0; f < 5; ++f) {
                         float bRot[3];
-                        math::qrot(qHandScene[0][side], handRig.base[side][f], bRot);
-                        const float p0[3] = {
-                            curHa[0] + bRot[0] * S0,
-                            curHa[1] + bRot[1] * S0,
-                            curHa[2] + bRot[2] * S0,
-                        };
-                        accumPt(p0, rKnuck);
-                        if (f > 0) for (int d = 0; d < 3; ++d) knuckAvg[d] += 0.25f * p0[d];
+                        math::qrot(qHandCur, handRig.base[side][f], bRot);
+                        for (int d = 0; d < 3; ++d) p0All[f][d] = curHa[d] + bRot[d] * S0;
+                        if (f > 0) for (int d = 0; d < 3; ++d) knuckAvg[d] += 0.25f * p0All[f][d];
                     }
+                    float palmBack[3] = {bodysurf::kSkyHandBackDir[side][0], bodysurf::kSkyHandBackDir[side][1], bodysurf::kSkyHandBackDir[side][2]};
+                    math::qrot(qHandCur, palmBack, palmBack);
+                    const bool hasPBack = math::vnorm(palmBack);
+                    float palmFwd[3] = {knuckAvg[0] - curHa[0], knuckAvg[1] - curHa[1], knuckAvg[2] - curHa[2]};
+                    if (hasPBack) {
+                        const float dpb = math::vdot(palmFwd, palmBack);
+                        for (int d = 0; d < 3; ++d) palmFwd[d] -= dpb * palmBack[d];
+                    }
+                    const bool hasPFwd = math::vnorm(palmFwd);
+
+                    float maxKPen = 0.0f, kWSum = 0.0f, kNSum[3] = {0.0f, 0.0f, 0.0f}, kTorq[3] = {0.0f, 0.0f, 0.0f};
+                    auto accumDistal = [&](const float pt[3], float rad) {
+                        float nTmp[3];
+                        const float pen = rad - queryBodiesSDF(pt, genitalLocal, hasGenital, -1, 0, -1, 0, nTmp, vagCorridorW);
+                        if (pen > 0.002f) {
+                            const float ramp = math::smoothstep(0.002f, 0.010f, pen);
+                            const float w    = pen * ramp;
+                            if (pen > maxKPen) maxKPen = pen;
+                            kWSum += w;
+                            kNSum[0] += w * nTmp[0]; kNSum[1] += w * nTmp[1]; kNSum[2] += w * nTmp[2];
+                            const float rv[3] = {pt[0] - curHa[0], pt[1] - curHa[1], pt[2] - curHa[2]};
+                            float ax[3];
+                            math::vcross(rv, nTmp, ax);
+                            const float axLen = math::vlen(ax);
+                            if (axLen > 0.020f * S0) {
+                                const float angNeed = std::min(0.40f, pen / axLen) * ramp;
+                                const float invAx   = 1.0f / axLen;
+                                float om[3] = {angNeed * ax[0] * invAx, angNeed * ax[1] * invAx, angNeed * ax[2] * invAx};
+                                if (hasPFwd) {
+                                    const float rollC = math::vdot(om, palmFwd);
+                                    for (int d = 0; d < 3; ++d) om[d] -= 0.45f * rollC * palmFwd[d];
+                                }
+                                if (hasPBack) {
+                                    const float yawC = math::vdot(om, palmBack);
+                                    for (int d = 0; d < 3; ++d) om[d] -= 0.85f * yawC * palmBack[d];
+                                }
+                                kTorq[0] += w * om[0]; kTorq[1] += w * om[1]; kTorq[2] += w * om[2];
+                            }
+                        }
+                    };
+                    for (int f = 0; f < 5; ++f) accumDistal(p0All[f], (f == 0) ? rThumbBase : rKnuck);
                     const float palmMid[3] = {
                         0.5f * (curHa[0] + knuckAvg[0]),
                         0.5f * (curHa[1] + knuckAvg[1]),
                         0.5f * (curHa[2] + knuckAvg[2]),
                     };
-                    accumPt(palmMid, rPalm);
+                    accumDistal(palmMid, rPalm);
 
+                    float tiltUsedFrac = 0.0f;
+                    float palmPivotIn[3] = {0.0f, 0.0f, 0.0f};
+                    if (wrFreeW > 1e-3f && maxKPen > 0.002f && kWSum > 1e-6f) {
+                        const float invKW = 1.0f / kWSum;
+                        const float scT   = invKW * wrFreeW * freeScale;
+                        const float om[3] = {kTorq[0] * scT, kTorq[1] * scT, kTorq[2] * scT};
+                        const float reqAng = math::vlen(om);
+                        const float curAngBefore = 2.0f * std::acos(std::clamp(std::fabs(qHandTiltScene[side][3]), 0.0f, 1.0f));
+                        const float remBefore    = std::max(0.0f, kMaxHandTiltRad - curAngBefore);
+                        float pOffPre[3];
+                        palmCenterOffset(qHandCur, pOffPre);
+                        const float didAng = applyHandTilt(om, 0.42f);
+                        if (didAng > 1e-4f) {
+                            handTilted = true;
+                            const float wrExtra = sdWr - (rWrist + 0.012f * S0);
+                            if (wrExtra > 0.002f * S0) {
+                                float pOffPost[3];
+                                palmCenterOffset(qHandCur, pOffPost);
+                                const float dP[3] = {pOffPost[0] - pOffPre[0], pOffPost[1] - pOffPre[1], pOffPost[2] - pOffPre[2]};
+                                const float outSwing = math::vdot(dP, nWr);
+                                if (outSwing > 0.0005f) {
+                                    const float wIn = math::smoothstep(0.002f * S0, 0.018f * S0, wrExtra);
+                                    const float pull = std::min(outSwing, wrExtra * 0.70f) * wIn * freeScale;
+                                    for (int d = 0; d < 3; ++d) palmPivotIn[d] = -nWr[d] * pull;
+                                }
+                            }
+                        }
+                        const float tiltAbsorb  = (reqAng > 1e-4f) ? std::clamp(didAng / reqAng, 0.0f, 1.0f) : 0.0f;
+                        const float capHeadroom = (iter < 3) ? math::smoothstep(0.0f, 0.08f, remBefore - didAng) : 0.0f;
+                        tiltUsedFrac = std::max(tiltAbsorb, capHeadroom) * wrFreeW;
+                    }
+
+                    // Translate wrist out smoothly for wrist penetration PLUS any distal residual unabsorbed by wrist tilt
+                    const float distPushW = 1.0f - tiltUsedFrac;
+                    float maxPen = 0.0f, wSum = 0.0f, nSum[3] = {0.0f, 0.0f, 0.0f};
+                    if (penWr > 0.002f) {
+                        const float w = penWr * math::smoothstep(0.002f, 0.010f, penWr);
+                        maxPen = penWr;
+                        wSum += w;
+                        nSum[0] += w * nWr[0]; nSum[1] += w * nWr[1]; nSum[2] += w * nWr[2];
+                    }
+                    if (distPushW > 1e-3f && maxKPen > 0.002f && kWSum > 1e-6f) {
+                        const float effKPen = maxKPen * distPushW;
+                        if (effKPen > maxPen) maxPen = effKPen;
+                        wSum += kWSum * distPushW;
+                        nSum[0] += kNSum[0] * distPushW;
+                        nSum[1] += kNSum[1] * distPushW;
+                        nSum[2] += kNSum[2] * distPushW;
+                    }
                     if (maxPen > 0.002f && wSum > 1e-6f && math::vnorm(nSum)) {
-                        const float mag = maxPen * math::smoothstep(0.002f, 0.010f, maxPen);
+                        const float mag = freeScale * maxPen * math::smoothstep(0.002f, 0.010f, maxPen);
                         for (int d = 0; d < 3; ++d) pushHa[d] += nSum[d] * mag;
+                    } else if (math::vlen(palmPivotIn) > 0.0005f) {
+                        for (int d = 0; d < 3; ++d) pushHa[d] += palmPivotIn[d];
                     }
                 }
 
                 const float nh = math::vlen(pushHa);
                 const float ne = math::vlen(pushEl);
-                if (!clavMoved && nh < 0.0005f && ne < 0.0005f) break;
-                commitArmPush(pushEl, pushHa);
+                if (!clavMoved && !handTilted && nh < 0.0005f && ne < 0.0005f) break;
+                if (nh >= 0.0005f || ne >= 0.0005f) {
+                    commitArmPush(pushEl, pushHa);
+                }
             }
 
-            // 7c. Universal 1-DOF Finger Adaptation + 4-Pass Post-Uncurl Residual Normal Wrist-Lift:
-            //     - Female groin touch (self_touch): preserve fingertip aiming on vulva/pubis.
+            // 7c. Universal 1-DOF Finger Adaptation + Wrist Surface Compliance + Minimal Residual Normal Wrist-Lift:
+            //     - Female exterior groin touch (self_touch): preserve fingertip aiming on vulva/pubis.
             //     - All other hands: pure 1-DOF sagittal un-curling + gentle dorsal drape (ZERO sideways wobble!).
-            //       If any finger STILL penetrates (steep palm burial into buttock/thigh/back/forearm), smoothly lift
-            //       the wrist along the exact outward skin normal (+ clavicle assist if near reach limit) for up to
-            //       4 passes so the hand rests cleanly ON TOP of the skin with relaxed natural fingers!
+            //       If any finger STILL penetrates after uncurling:
+            //         1) FIRST conform the wrist rotation `qHandTiltScene` (<= 38 deg) around `curHa` when wrist is near/outside
+            //            skin so the palm lays flush on curved hips/waist/thighs with 0 mm hover gap!
+            //         2) ONLY lift the wrist along the outward skin normal for any tiny remaining residual!
             if (touchHand[side].ok) {
                 float v[3], wrist[3], qSelfF[5][4];
                 for (int f = 0; f < 5; ++f) {
@@ -5669,18 +5947,55 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                     }
                 }
                 auto fingerQuery = [&](const float pt[3], float outN[3]) -> float {
-                    return queryBodiesSDF(pt, genitalLocal, hasGenital, -1, 0, -1, 0, outN);
+                    return queryBodiesSDF(pt, genitalLocal, hasGenital, -1, 0, -1, 0, outN, vagCorridorW);
                 };
                 float qFingerScene[5][3][4];
-                for (int fPass = 0; fPass < 4; ++fPass) {
+                for (int fPass = 0; fPass < 5; ++fPass) {
                     float resPen = 0.0f;
                     float resN[3] = {0.0f, 0.0f, 1.0f};
+                    float resTorq[3] = {0.0f, 0.0f, 0.0f};
                     bodysurf::uncurlFingers(
-                        side, ikHand[0][side], qHandScene[0][side],
+                        side, ikHand[0][side], qHandCur,
                         handRig.base[side], handRig.seg[side],
-                        qAnimScene, S0, fingerQuery, qFingerScene, &resPen, resN);
-                    if (fPass < 3 && resPen > 0.001f && touchHold < 0.5f) {
-                        const float liftMag = (resPen - 0.0005f) * math::smoothstep(0.001f, 0.005f, resPen);
+                        qAnimScene, S0, fingerQuery, qFingerScene,
+                        &resPen, resN, qHandScene[0][side], resTorq);
+                    if (fPass < 4 && resPen > 0.001f && touchHold < 0.5f && vagHold < 0.999f) {
+                        // First smoothly conform wrist pitch around curHa when wrist is outside skin!
+                        const float freeScale = 1.0f - vagHold;
+                        float nWrTmp[3];
+                        const float sdWr    = fingerQuery(curHa, nWrTmp);
+                        const float wrFreeW = math::smoothstep(0.000f, 0.010f * S0, sdWr);
+                        float tiltUsedFrac  = 0.0f;
+                        float palmPivotIn[3] = {0.0f, 0.0f, 0.0f};
+                        if (wrFreeW > 1e-3f) {
+                            const float scT = wrFreeW * freeScale;
+                            const float om[3] = {resTorq[0] * scT, resTorq[1] * scT, resTorq[2] * scT};
+                            const float reqAng = math::vlen(om);
+                            const float curAngBefore = 2.0f * std::acos(std::clamp(std::fabs(qHandTiltScene[side][3]), 0.0f, 1.0f));
+                            const float remBefore    = std::max(0.0f, kMaxHandTiltRad - curAngBefore);
+                            float pOffPre[3];
+                            palmCenterOffset(qHandCur, pOffPre);
+                            const float didAng = applyHandTilt(om, 0.42f);
+                            if (didAng > 1e-4f) {
+                                const float wrExtra = sdWr - (rWrist + 0.012f * S0);
+                                if (wrExtra > 0.002f * S0) {
+                                    float pOffPost[3];
+                                    palmCenterOffset(qHandCur, pOffPost);
+                                    const float dP[3] = {pOffPost[0] - pOffPre[0], pOffPost[1] - pOffPre[1], pOffPost[2] - pOffPre[2]};
+                                    const float outSwing = math::vdot(dP, nWrTmp);
+                                    if (outSwing > 0.0005f) {
+                                        const float wIn  = math::smoothstep(0.002f * S0, 0.018f * S0, wrExtra);
+                                        const float pull = std::min(outSwing, wrExtra * 0.70f) * wIn * freeScale;
+                                        for (int d = 0; d < 3; ++d) palmPivotIn[d] = -nWrTmp[d] * pull;
+                                    }
+                                }
+                            }
+                            const float tiltAbsorb  = (reqAng > 1e-4f) ? std::clamp(didAng / reqAng, 0.0f, 1.0f) : 0.0f;
+                            const float capHeadroom = (fPass < 3) ? math::smoothstep(0.0f, 0.08f, remBefore - didAng) : 0.0f;
+                            tiltUsedFrac = std::max(tiltAbsorb, capHeadroom) * wrFreeW;
+                        }
+                        const float remW = (1.0f - tiltUsedFrac) * freeScale;
+                        const float liftMag = remW * (resPen - 0.0005f) * math::smoothstep(0.001f, 0.005f, resPen);
                         if (liftMag > 0.0005f) {
                             const float shHa[3] = {curHa[0] - curSh[0], curHa[1] - curSh[1], curHa[2] - curSh[2]};
                             if (math::vlen(shHa) > 0.85f * (L1 + L2)) {
@@ -5691,6 +6006,12 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
                             commitArmPush(zEl, liftHa);
                             continue;
                         }
+                        if (math::vlen(palmPivotIn) > 0.0005f) {
+                            const float zEl[3] = {0.0f, 0.0f, 0.0f};
+                            commitArmPush(zEl, palmPivotIn);
+                            continue;
+                        }
+                        if (tiltUsedFrac > 0.05f) continue;
                     }
                     break;
                 }
@@ -5742,9 +6063,10 @@ __declspec(noinline) inline void solveActorContactIK(const ActivePoseState* st,
     };
 
     for (int side = 0; side < 2; ++side) {
-        toLocalCharQ(qClavScene[side], qIkClav[side]);
-        toLocalCharQ(qUArmScene[side], qIkUArm[side]);
-        toLocalCharQ(qFArmScene[side], qIkFArm[side]);
+        toLocalCharQ(qClavScene[side],     qIkClav[side]);
+        toLocalCharQ(qUArmScene[side],     qIkUArm[side]);
+        toLocalCharQ(qFArmScene[side],     qIkFArm[side]);
+        toLocalCharQ(qHandTiltScene[side], qIkHand[side]);
     }
 }
 
@@ -5764,6 +6086,7 @@ struct alignas(64) ContactIkCache {
     float                 qClav[2][4] = {};
     float                 qUArm[2][4] = {};
     float                 qFArm[2][4] = {};
+    float                 qHand[2][4] = {};
     float                 qFinger[2][5][3][4] = {};
 };
 inline ContactIkCache g_ikCache[kMaxActors];
@@ -5799,6 +6122,7 @@ inline void solveActorContactIKCached(const ActivePoseState* st,
                                       float qIkClav[2][4],
                                       float qIkUArm[2][4],
                                       float qIkFArm[2][4],
+                                      float qIkHand[2][4],
                                       float qIkFinger[2][5][3][4]) {
     if (!g_enableContactIK.load(std::memory_order_relaxed) ||
         !st || actorIdx < 0 || actorIdx >= st->actorCount || actorIdx >= kMaxActors ||
@@ -5808,6 +6132,7 @@ inline void solveActorContactIKCached(const ActivePoseState* st,
             qIkClav[s][0] = 0.0f; qIkClav[s][1] = 0.0f; qIkClav[s][2] = 0.0f; qIkClav[s][3] = 1.0f;
             qIkUArm[s][0] = 0.0f; qIkUArm[s][1] = 0.0f; qIkUArm[s][2] = 0.0f; qIkUArm[s][3] = 1.0f;
             qIkFArm[s][0] = 0.0f; qIkFArm[s][1] = 0.0f; qIkFArm[s][2] = 0.0f; qIkFArm[s][3] = 1.0f;
+            qIkHand[s][0] = 0.0f; qIkHand[s][1] = 0.0f; qIkHand[s][2] = 0.0f; qIkHand[s][3] = 1.0f;
         }
         return;
     }
@@ -5828,7 +6153,7 @@ inline void solveActorContactIKCached(const ActivePoseState* st,
     ContactIkCache& cache = g_ikCache[actorIdx];
     bool   havePrev = false;
     double prevSec  = -1.0;
-    float  prevClav[2][4], prevUArm[2][4], prevFArm[2][4], prevFinger[2][5][3][4];
+    float  prevClav[2][4], prevUArm[2][4], prevFArm[2][4], prevHand[2][4], prevFinger[2][5][3][4];
 
     const uint32_t s1 = cache.seq.load(std::memory_order_acquire);
     if ((s1 & 1u) == 0u && s1 != 0u) {
@@ -5837,12 +6162,13 @@ inline void solveActorContactIKCached(const ActivePoseState* st,
                                 cache.actorCount == nActors &&
                                 cache.bodyMode == curBodyMode);
         const bool exactHit  = sameScene && (cache.publishGen == pubGen && cache.timeBucket == timeBucket);
-        float c[2][4], u[2][4], f[2][4], g[2][5][3][4];
+        float c[2][4], u[2][4], f[2][4], h[2][4], g[2][5][3][4];
         const double lSec = cache.lastSec;
         const bool   hSm  = cache.hasSmooth;
         std::memcpy(c, cache.qClav, sizeof(c));
         std::memcpy(u, cache.qUArm, sizeof(u));
         std::memcpy(f, cache.qFArm, sizeof(f));
+        std::memcpy(h, cache.qHand, sizeof(h));
         std::memcpy(g, cache.qFinger, sizeof(g));
         std::atomic_thread_fence(std::memory_order_acquire);
         if (cache.seq.load(std::memory_order_relaxed) == s1) {
@@ -5850,6 +6176,7 @@ inline void solveActorContactIKCached(const ActivePoseState* st,
                 std::memcpy(qIkClav, c, sizeof(c));
                 std::memcpy(qIkUArm, u, sizeof(u));
                 std::memcpy(qIkFArm, f, sizeof(f));
+                std::memcpy(qIkHand, h, sizeof(h));
                 std::memcpy(qIkFinger, g, sizeof(g));
                 return;
             }
@@ -5859,26 +6186,55 @@ inline void solveActorContactIKCached(const ActivePoseState* st,
                 std::memcpy(prevClav, c, sizeof(c));
                 std::memcpy(prevUArm, u, sizeof(u));
                 std::memcpy(prevFArm, f, sizeof(f));
+                std::memcpy(prevHand, h, sizeof(h));
                 std::memcpy(prevFinger, g, sizeof(g));
             }
         }
     }
 
-    solveActorContactIK(st, actorIdx, nowSec, myPose, qIkClav, qIkUArm, qIkFArm, qIkFinger);
+    solveActorContactIK(st, actorIdx, nowSec, myPose, qIkClav, qIkUArm, qIkFArm, qIkHand, qIkFinger);
 
     if (havePrev) {
         const float dt = static_cast<float>(std::clamp(nowSec - prevSec, 0.001, 0.25));
-        constexpr float kTauArm     = 0.045f;   // 45 ms responsive exponential smoothing
-        constexpr float kRateArm    = 3.14159f; // 180 deg/s (~3 deg/frame @ 60 FPS) anti-jump cap
-        constexpr float kTauFinger  = 0.055f;   // 55 ms smooth finger adaptation
-        constexpr float kRateFinger = 3.84000f; // 220 deg/s (~3.6 deg/frame @ 60 FPS) anti-snap cap
+        constexpr float kTauArm     = 0.020f;    // 20 ms responsive smoothing (zero 2 Hz thrust lag)
+        constexpr float kRateClav   = 4.18879f;  // 240 deg/s clavicle anti-jump cap
+        constexpr float kRateUArm   = 6.28319f;  // 360 deg/s upper-arm anti-jump cap
+        constexpr float kRateFArm   = 10.47198f; // 600 deg/s forearm cap (matches ~2x two-bone elbow ratio)
+        constexpr float kTauHand    = 0.055f;    // 55 ms smooth anatomical wrist compliance
+        constexpr float kRateHand   = 1.83260f;  // 105 deg/s (~1.75 deg/frame @ 60 FPS) anti-snap cap
+        constexpr float kTauFinger  = 0.060f;    // 60 ms smooth finger adaptation
+        constexpr float kRateFinger = 2.09440f;  // 120 deg/s (~2.0 deg/frame @ 60 FPS) relative finger cap
+        const float tArmExp = 1.0f - std::exp(-dt / kTauArm);
+        auto armFrac = [&](const float qPrev[4], const float qNew[4], float maxRate) -> float {
+            const float dot = std::clamp(std::fabs(qPrev[0] * qNew[0] + qPrev[1] * qNew[1] +
+                                                   qPrev[2] * qNew[2] + qPrev[3] * qNew[3]), 0.0f, 1.0f);
+            const float ang = 2.0f * std::acos(dot);
+            return (ang > 1e-4f) ? std::min(tArmExp, (maxRate * dt) / ang) : 1.0f;
+        };
         for (int s = 0; s < 2; ++s) {
-            dampContactIkQuat(prevClav[s], qIkClav[s], dt, kTauArm, kRateArm, qIkClav[s]);
-            dampContactIkQuat(prevUArm[s], qIkUArm[s], dt, kTauArm, kRateArm, qIkUArm[s]);
-            dampContactIkQuat(prevFArm[s], qIkFArm[s], dt, kTauArm, kRateArm, qIkFArm[s]);
+            float rawHandInv[4], prevHandInv[4];
+            math::qconj(qIkHand[s],  rawHandInv);
+            math::qconj(prevHand[s], prevHandInv);
+            const float tArm = std::min({armFrac(prevClav[s], qIkClav[s], kRateClav),
+                                         armFrac(prevUArm[s], qIkUArm[s], kRateUArm),
+                                         armFrac(prevFArm[s], qIkFArm[s], kRateFArm)});
+            qmath::slerp(prevClav[s], qIkClav[s], tArm, qIkClav[s]);
+            qmath::slerp(prevUArm[s], qIkUArm[s], tArm, qIkUArm[s]);
+            qmath::slerp(prevFArm[s], qIkFArm[s], tArm, qIkFArm[s]);
+            qmath::normalize(qIkClav[s]);
+            qmath::normalize(qIkUArm[s]);
+            qmath::normalize(qIkFArm[s]);
+            dampContactIkQuat(prevHand[s], qIkHand[s], dt, kTauHand, kRateHand, qIkHand[s]);
             for (int f = 0; f < 5; ++f) {
                 for (int j = 0; j < 3; ++j) {
-                    dampContactIkQuat(prevFinger[s][f][j], qIkFinger[s][f][j], dt, kTauFinger, kRateFinger, qIkFinger[s][f][j]);
+                    float prevRel[4], rawRel[4], dampRel[4];
+                    math::qmul(prevHandInv, prevFinger[s][f][j], prevRel);
+                    qmath::normalize(prevRel);
+                    math::qmul(rawHandInv, qIkFinger[s][f][j], rawRel);
+                    qmath::normalize(rawRel);
+                    dampContactIkQuat(prevRel, rawRel, dt, kTauFinger, kRateFinger, dampRel);
+                    math::qmul(qIkHand[s], dampRel, qIkFinger[s][f][j]);
+                    qmath::normalize(qIkFinger[s][f][j]);
                 }
             }
         }
@@ -5898,6 +6254,7 @@ inline void solveActorContactIKCached(const ActivePoseState* st,
         std::memcpy(cache.qClav, qIkClav, sizeof(cache.qClav));
         std::memcpy(cache.qUArm, qIkUArm, sizeof(cache.qUArm));
         std::memcpy(cache.qFArm, qIkFArm, sizeof(cache.qFArm));
+        std::memcpy(cache.qHand, qIkHand, sizeof(cache.qHand));
         std::memcpy(cache.qFinger, qIkFinger, sizeof(cache.qFinger));
         cache.seq.store(exp + 2u, std::memory_order_release);
     }
@@ -5994,6 +6351,7 @@ __declspec(noinline) inline int applyRetargetedBonesPass(const ActorPoseSlot& ac
                                                          const float qIkClav[2][4],
                                                          const float qIkUArm[2][4],
                                                          const float qIkFArm[2][4],
+                                                         const float qIkHand[2][4],
                                                          const float qIkFinger[2][5][3][4],
                                                          const float qSpRootObj[4],
                                                          bool wroteSpRoot,
@@ -6053,6 +6411,8 @@ __declspec(noinline) inline int applyRetargetedBonesPass(const ActorPoseSlot& ac
             else if (e.oanimSlotA == SLOT_R_UPPERARM) qIk = qIkUArm[1];
             else if (e.oanimSlotA == SLOT_L_FOREARM)  qIk = qIkFArm[0];
             else if (e.oanimSlotA == SLOT_R_FOREARM)  qIk = qIkFArm[1];
+            else if (e.oanimSlotA == SLOT_L_HAND)     qIk = qIkHand[0];
+            else if (e.oanimSlotA == SLOT_R_HAND)     qIk = qIkHand[1];
             else if (e.oanimSlotA >= SLOT_L_THUMB0 && e.oanimSlotA <= SLOT_R_PINKY2) {
                 const int fi = e.oanimSlotA - SLOT_L_THUMB0;  // 2 hands x 5 fingers x 3 joints
                 qIk = qIkFinger[fi / 15][(fi % 15) / 3][fi % 3];
@@ -6220,8 +6580,8 @@ inline void applyPoseToActor(const ActivePoseState* state,
     SampledPose pose{};
     sampleActorPoseAt(actor, nowSec, pose);
 
-    float qIkClav[2][4], qIkUArm[2][4], qIkFArm[2][4], qIkFinger[2][5][3][4];
-    solveActorContactIKCached(state, actorIdx, nowSec, pose, qIkClav, qIkUArm, qIkFArm, qIkFinger);
+    float qIkClav[2][4], qIkUArm[2][4], qIkFArm[2][4], qIkHand[2][4], qIkFinger[2][5][3][4];
+    solveActorContactIKCached(state, actorIdx, nowSec, pose, qIkClav, qIkUArm, qIkFArm, qIkHand, qIkFinger);
     if (!diag::off(diag::kIk)) {
         if (g_enableContactIK.load(std::memory_order_relaxed)) {
             applyBodyIKPoseOnly(state, actorIdx, nowSec, pose);
@@ -6380,7 +6740,7 @@ inline void applyPoseToActor(const ActivePoseState* state,
 
     // 2. Retarget all mapped bones in topological order (noinline keeps curObjQ off stack during Contact IK!)
     const int authoredQCount = applyRetargetedBonesPass(
-        actor, actorIdx, pose, qIkClav, qIkUArm, qIkFArm, qIkFinger,
+        actor, actorIdx, pose, qIkClav, qIkUArm, qIkFArm, qIkHand, qIkFinger,
         qSpRootObj, wroteSpRoot, buf, n, syncFrame, frame, map, fs);
 
     if (syncFrame && actorIdx == 1) {

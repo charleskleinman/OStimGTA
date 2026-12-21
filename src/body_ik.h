@@ -558,7 +558,11 @@ inline void samplePhase(const ActorPoseSlot& a, double nowSec, bool prev, Contac
 inline void reconstructInScene(const ActorPoseSlot& a, const ContactPose& pose, float o[kContactJointCount][3]) {
     const float inv    = (a.sceneScale > 0.25f) ? (1.0f / a.sceneScale) : 1.0f;
     const float off[3] = {a.sceneLocalOff[0] * inv, a.sceneLocalOff[1] * inv, a.sceneLocalOff[2] * inv};
-    reconstructSkyrimPose(pose, a.actorScale, off, a.sceneLocalYawRad, o);
+    const float piv[2] = {
+        a.useEntityRootPos ? a.entityRootChar[0] * inv : 0.0f,
+        a.useEntityRootPos ? a.entityRootChar[1] * inv : 0.0f,
+    };
+    reconstructSkyrimPose(pose, a.actorScale, off, a.sceneLocalYawRad, o, piv);
 }
 
 // Source clearance of a sole to partner B's body, measured as in addFootTargets().
@@ -654,7 +658,11 @@ __declspec(noinline) inline void solvePhase(const ActivePoseState* st, int actor
     auto reconstruct = [](const ActorPoseSlot& a, const auto& pose, float o[kContactJointCount][3]) {
         const float inv    = (a.sceneScale > 0.25f) ? (1.0f / a.sceneScale) : 1.0f;
         const float off[3] = {a.sceneLocalOff[0] * inv, a.sceneLocalOff[1] * inv, a.sceneLocalOff[2] * inv};
-        reconstructSkyrimPose(pose, a.actorScale, off, a.sceneLocalYawRad, o);
+        const float piv[2] = {
+            a.useEntityRootPos ? a.entityRootChar[0] * inv : 0.0f,
+            a.useEntityRootPos ? a.entityRootChar[1] * inv : 0.0f,
+        };
+        reconstructSkyrimPose(pose, a.actorScale, off, a.sceneLocalYawRad, o, piv);
     };
     reconstruct(me, myPose, sky);
     evalGtaContactFK(me, myPose, gta);
