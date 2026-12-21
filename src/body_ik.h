@@ -352,15 +352,23 @@ struct FootGoal {
 // up against a partner meets his shoulder and arm first; measured 2026-12-18: torso-only capsules saw 3 mm).
 static constexpr int kLegAvoidCaps = kAvoidCapsPerPartner + 4;
 inline void buildLegAvoidCapsules(const float j[kContactJointCount][3], float posScale, float bodyScale,
-                                  AvoidCapsule out[kLegAvoidCaps]) {
-    buildPartnerAvoidCapsules(j, posScale, bodyScale, out);
+                                  AvoidCapsule out[kLegAvoidCaps],
+                                  const bodysurf::Rig* surf = nullptr, float entScale = 1.0f) {
+    buildPartnerAvoidCapsules(j, posScale, bodyScale, out, surf, entScale);
+    const float S = (entScale > 0.25f) ? entScale : 1.0f;
     const int   seg[4][2] = {{SLOT_L_UPPERARM, SLOT_L_FOREARM}, {SLOT_R_UPPERARM, SLOT_R_FOREARM},
                              {SLOT_L_FOREARM, SLOT_L_HAND},     {SLOT_R_FOREARM, SLOT_R_HAND}};
     const float rad[4]    = {0.060f, 0.060f, 0.045f, 0.045f};
+    const int   sIdx[4]   = {6, 7, 8, 9};
     for (int i = 0; i < 4; ++i) {
         AvoidCapsule& c = out[kAvoidCapsPerPartner + i];
         for (int d = 0; d < 3; ++d) { c.a[d] = j[seg[i][0]][d] * posScale; c.b[d] = j[seg[i][1]][d] * posScale; }
-        c.r = rad[i] * bodyScale;
+        float r = rad[i] * bodyScale;
+        if (surf && surf->segs[sIdx[i]].valid) {
+            const int fam = bodysurf::kSegToFam[sIdx[i]];
+            if (fam >= 0) r = std::clamp(surf->segs[sIdx[i]].c[0], bodysurf::kFamClamp[fam][0], bodysurf::kFamClamp[fam][1]) * S;
+        }
+        c.r = r;
     }
 }
 
@@ -376,9 +384,15 @@ inline void atomicMax(std::atomic<int>& a, int v) {
 
 inline void addLegAvoid(const float sky[kContactJointCount][3], const float gta[kContactJointCount][3], float k,
                         float myBodySc, int side, const AvoidCapsule capsS[kLegAvoidCaps],
-                        const AvoidCapsule capsG[kLegAvoidCaps], FootGoal& f) {
+                        const AvoidCapsule capsG[kLegAvoidCaps], FootGoal& f,
+                        const bodysurf::Rig* mySurf = nullptr, float myEntSc = 1.0f) {
     const int   jTh = side ? SLOT_R_THIGH : SLOT_L_THIGH;
-    const float rLeg = 0.055f * myBodySc;
+    const int   cSeg = side ? 15 : 14;
+    const float S = (myEntSc > 0.25f) ? myEntSc : 1.0f;
+    float rLeg = 0.055f * myBodySc;
+    if (mySurf && mySurf->segs[cSeg].valid) {
+        rLeg = std::clamp(mySurf->segs[cSeg].c[0], bodysurf::kFamClamp[9][0], bodysurf::kFamClamp[9][1]) * S;
+    }
     float kneeS[3], ankS[3];
     for (int c = 0; c < 3; ++c) { kneeS[c] = sky[jTh + 1][c] * k; ankS[c] = sky[jTh + 2][c] * k; }
     for (int ci = 0; ci < kLegAvoidCaps; ++ci) {
@@ -714,10 +728,10 @@ __declspec(noinline) inline void solvePhase(const ActivePoseState* st, int actor
             AvoidCapsule capsS[kLegAvoidCaps], capsG[kLegAvoidCaps];
             const float bodyScP = k * ((a.actorScale > 0.25f) ? a.actorScale : 1.0f) * ((a.alignScale > 0.25f) ? a.alignScale : 1.0f);
             buildLegAvoidCapsules(skyP, k, bodyScP, capsS);
-            buildLegAvoidCapsules(gtaP, 1.0f, bodyScP, capsG);
+            buildLegAvoidCapsules(gtaP, 1.0f, bodyScP, capsG, &a.contactRig.surface, a.entityScale);
             const float myBodySc = k * mySc * ((me.alignScale > 0.25f) ? me.alignScale : 1.0f);
             for (int s = 0; s < 2; ++s) {
-                addLegAvoid(sky, gta, k, myBodySc, s, capsS, capsG, foot[s]);
+                addLegAvoid(sky, gta, k, myBodySc, s, capsS, capsG, foot[s], &me.contactRig.surface, me.entityScale);
                 addFootTargets(skyP, gtaP, k, foot[s]);
                 floorZ = std::min(floorZ, skyP[s ? SLOT_R_TOE0 : SLOT_L_TOE0][2]);
             }
@@ -1055,6 +1069,18 @@ __declspec(noinline) inline void solveHandShift(const ActivePoseState* st, int a
 }
 
 }  // namespace bodyik
+
+// Head/neck + leg pose-only entry point (runs BEFORE solveActorContactIK so hand targets, 7b avoidance, and 7c
+// finger un-curling all operate directly on the exact final post-BodyIK head/chest/thigh/calf geometry!).
+inline void applyBodyIKPoseOnly(const ActivePoseState* st, int actorIdx, double nowSec, SampledPose& pose) {
+    const uint32_t mode = bodyIkMode();
+    if (mode == 0u || !st || actorIdx < 0 || actorIdx >= std::min(st->actorCount, kMaxActors)) return;
+    const ActorPoseSlot& me = st->actors[actorIdx];
+    if (!me.active || !me.clip || !me.contactRig.valid) return;
+    BodyIkDeltas d;
+    solveActorBodyIKCached(st, actorIdx, nowSec, mode, pose, d);
+    d.applyTo(pose);
+}
 
 // Entry point for applyPoseToActor(): corrects the sampled pose and re-aims the arms solved by the hand contact IK.
 inline void applyBodyIK(const ActivePoseState* st, int actorIdx, double nowSec, SampledPose& pose,
