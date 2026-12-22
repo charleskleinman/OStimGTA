@@ -209,20 +209,40 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
         float* dst = reinterpret_cast<float*>(buf + static_cast<size_t>(rig.slot) * 48);
         BodyPhysNodeState& ns = st.nodes[i];
 
-        if (sameFrame && ns.hasCached) {
+        auto writePhysicsDelta = [&]() {
             if (rig.isAdditive) {
                 dst[4] += ns.lastLocalT[0];
                 dst[5] += ns.lastLocalT[1];
                 dst[6] += ns.lastLocalT[2];
             } else {
+                // Compose additively onto dst[0..6] (already freshly written by lockSoftTissueBones / scrotum rig
+                // with this ped's morphed rest pose + helper offsets) so body morphs are never overwritten!
+                float qBase[4];
+                if (std::isfinite(dst[0] + dst[1] + dst[2] + dst[3])) {
+                    qBase[0] = dst[0]; qBase[1] = dst[1]; qBase[2] = dst[2]; qBase[3] = dst[3];
+                } else {
+                    qBase[0] = rig.bindLocalQ[0]; qBase[1] = rig.bindLocalQ[1];
+                    qBase[2] = rig.bindLocalQ[2]; qBase[3] = rig.bindLocalQ[3];
+                }
+                qmath::normalize(qBase);
                 float qOut[4];
-                math::qmul(rig.bindLocalQ, ns.lastLocalQ, qOut);
+                math::qmul(qBase, ns.lastLocalQ, qOut);
                 qmath::normalize(qOut);
                 dst[0] = qOut[0]; dst[1] = qOut[1]; dst[2] = qOut[2]; dst[3] = qOut[3];
-                dst[4] = rig.bindLocalT[0] + ns.lastLocalT[0];
-                dst[5] = rig.bindLocalT[1] + ns.lastLocalT[1];
-                dst[6] = rig.bindLocalT[2] + ns.lastLocalT[2];
+                if (std::isfinite(dst[4] + dst[5] + dst[6])) {
+                    dst[4] += ns.lastLocalT[0];
+                    dst[5] += ns.lastLocalT[1];
+                    dst[6] += ns.lastLocalT[2];
+                } else {
+                    dst[4] = rig.bindLocalT[0] + ns.lastLocalT[0];
+                    dst[5] = rig.bindLocalT[1] + ns.lastLocalT[1];
+                    dst[6] = rig.bindLocalT[2] + ns.lastLocalT[2];
+                }
             }
+        };
+
+        if (sameFrame && ns.hasCached) {
+            writePhysicsDelta();
             anyModified = true;
             continue;
         }
@@ -362,19 +382,7 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
         }
         ns.hasCached = true;
 
-        if (rig.isAdditive) {
-            dst[4] += ns.lastLocalT[0];
-            dst[5] += ns.lastLocalT[1];
-            dst[6] += ns.lastLocalT[2];
-        } else {
-            float qOut[4];
-            math::qmul(rig.bindLocalQ, ns.lastLocalQ, qOut);
-            qmath::normalize(qOut);
-            dst[0] = qOut[0]; dst[1] = qOut[1]; dst[2] = qOut[2]; dst[3] = qOut[3];
-            dst[4] = rig.bindLocalT[0] + ns.lastLocalT[0];
-            dst[5] = rig.bindLocalT[1] + ns.lastLocalT[1];
-            dst[6] = rig.bindLocalT[2] + ns.lastLocalT[2];
-        }
+        writePhysicsDelta();
         anyModified = true;
     }
 

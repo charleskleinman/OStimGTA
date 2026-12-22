@@ -1620,6 +1620,92 @@ namespace helper_rules {
 #include "helper_rules.inc"
 }
 
+inline std::atomic<uint32_t> g_helperRuleApplied{0}, g_helperRuleClamped{0}, g_helperFrameWrites{0};
+
+// Rotation-from-bind log vector of a local rotation (own frame), as _pose_rec/fit_rules.py computes it.
+inline bool relLog(const float defQ[4], const float q[4], float out[3]) {
+    if (!std::isfinite(q[0] + q[1] + q[2] + q[3])) return false;
+    float inv[4], r[4];
+    math::qconj(defQ, inv);
+    math::qmul(inv, q, r);
+    if (r[3] < 0.0f) { r[0] = -r[0]; r[1] = -r[1]; r[2] = -r[2]; r[3] = -r[3]; }
+    const float sn = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    const float k  = sn > 1e-8f ? 2.0f * std::atan2(sn, r[3]) / sn : 2.0f;
+    out[0] = r[0] * k; out[1] = r[1] * k; out[2] = r[2] * k;
+    return true;
+}
+
+// Evaluates ONLY the pose-driven delta of learned rule `ri` relative to bind pose (x = 0),
+// stripping out the static constant intercept W[j*nf + 0] (which encodes Lucia's static body shape).
+// Output: outQ = local rotation delta (identity at x=0), outT = local translation delta (0 at x=0).
+inline bool evalHelperRuleDelta(int ri, const float drvLog[][3], const bool drvOk[],
+                                float outQ[4], float outT[3], bool countClamp = true) {
+    const helper_rules::HelperRule& R = helper_rules::kHelperRules[ri];
+    float x[6];
+    int   m = 0;
+    for (int j = 0; j < 2; ++j) {
+        const int d = R.drv[j];
+        if (d < 0) continue;
+        if (d >= helper_rules::kHelperDriverCount || !drvOk[d]) return false;
+        for (int c = 0; c < 3; ++c, ++m) {
+            const float v  = drvLog[d][c];
+            const float cl = std::clamp(v, R.lo[m], R.hi[m]);
+            if (countClamp && cl != v) g_helperRuleClamped.fetch_add(1u, std::memory_order_relaxed);
+            x[m] = cl;
+        }
+    }
+    float f[28];
+    int   nf = 0;
+    f[nf++] = 1.0f;
+    for (int i = 0; i < m; ++i) f[nf++] = x[i];
+    for (int i = 0; i < m; ++i)
+        for (int j = i; j < m; ++j) f[nf++] = x[i] * x[j];
+    const float* W = helper_rules::kHelperCoefs + R.coefOff;
+    float o[6], o0[6];
+    for (int j = 0; j < 6; ++j) {
+        o0[j] = W[j * nf];
+        float acc = o0[j];
+        for (int i = 1; i < nf; ++i) acc += f[i] * W[j * nf + i];
+        o[j] = acc;
+    }
+    // Bound both o(x) and o(0) by the recorded limits (+20%) before differencing so extreme
+    // poses stay safe while x == 0 yields an exact zero delta (preserving any ped's own body shape).
+    auto clampVec3 = [](float v[3], float maxLen) {
+        const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (len > maxLen && len > 0.0f) {
+            const float k = maxLen / len;
+            v[0] *= k; v[1] *= k; v[2] *= k;
+        }
+    };
+    clampVec3(o,      R.maxRot);
+    clampVec3(o + 3,  R.maxT);
+    clampVec3(o0,     R.maxRot);
+    clampVec3(o0 + 3, R.maxT);
+    if (!std::isfinite(o[0] + o[1] + o[2] + o[3] + o[4] + o[5] +
+                       o0[0] + o0[1] + o0[2] + o0[3] + o0[4] + o0[5])) {
+        return false;
+    }
+    auto expRot = [](const float r[3], float q[4]) {
+        const float ang = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+        if (ang > 1e-7f) {
+            const float sn = std::sin(0.5f * ang) / ang;
+            q[0] = r[0] * sn; q[1] = r[1] * sn; q[2] = r[2] * sn; q[3] = std::cos(0.5f * ang);
+        } else {
+            q[0] = 0.0f; q[1] = 0.0f; q[2] = 0.0f; q[3] = 1.0f;
+        }
+    };
+    float q0[4], q1[4], q0Inv[4];
+    expRot(o0, q0);
+    expRot(o,  q1);
+    math::qconj(q0, q0Inv);
+    math::qmul(q0Inv, q1, outQ);
+    qmath::normalize(outQ);
+    outT[0] = o[3] - o0[3];
+    outT[1] = o[4] - o0[4];
+    outT[2] = o[5] - o0[5];
+    return true;
+}
+
 struct ActorPoseSlot {
     bool      active           = false;
     uintptr_t skelObj          = 0;
@@ -1778,18 +1864,20 @@ struct ActorPoseSlot {
     float     aimPelvBindToChar[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // SKEL_Pelvis world rot * this = character axes in world
 
     // Soft-tissue & garment-morph bones (SEC_*, BM_*, MH_*, RB_*, GM_* — excluding penis/scrotum):
-    //   - SEC_*/BM_*/MH_*/RB_* (isGarment=0): lock rot+trans to bind pose + EMA damp scale (tau=0.40s)
-    //   - GM_* (isGarment=1): EMA damp runtime rot+trans+scale (tau=0.40s) to preserve sleeve/fit offsets!
+    //   - SEC_*/BM_*/MH_*/RB_* (isGarment=0): hold this ped's captured morphed rest rot+trans (+ zero-intercept
+    //     pose delta for female helper rules) + EMA damp scale (tau=0.40s)
+    //   - GM_* (isGarment=1): EMA damp runtime rot+trans+scale (tau=0.40s) (+ zero-intercept pose delta on female)
     static constexpr int kMaxSoftBones = 600;
     int16_t   softBoneCount                    = 0;
     int16_t   softBoneSlot[kMaxSoftBones]      = {};
     int16_t   softBoneRule[kMaxSoftBones]      = {};
-    int16_t   softBoneIdx[kMaxSoftBones]       = {};  // global bone index (frame map)  // index into helper_rules::kHelperRules, -1 = pin to bind
+    int16_t   softBoneIdx[kMaxSoftBones]       = {};  // global bone index (frame map)
+    uint32_t  softBoneHash[kMaxSoftBones]      = {};  // JOAAT bone name hash (for preserving rest shape across rebinds)
     int16_t   helperDrvSlot[helper_rules::kHelperDriverCount] = {};
     float     helperDrvDefQ[helper_rules::kHelperDriverCount][4] = {};
     uint8_t   softBoneIsGarment[kMaxSoftBones] = {};
-    float     softBoneDefQ[kMaxSoftBones][4]   = {};
-    float     softBoneDefT[kMaxSoftBones][3]   = {};
+    float     softBoneDefQ[kMaxSoftBones][4]   = {};  // pose-neutral morphed rest local rot (fallback: crSkeletonData defRot)
+    float     softBoneDefT[kMaxSoftBones][3]   = {};  // pose-neutral morphed rest local trans (fallback: crSkeletonData defTrans)
 
     BodyPhysicsRig bodyPhys{};
 };
@@ -1969,7 +2057,8 @@ inline void measureErectShaft(PenisRig& p) {
     p.chordOffsetDeg = 0.5f * (d0 + d1);
 }
 
-inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* outBasis = nullptr) {
+inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* outBasis = nullptr,
+                              const ActorPoseSlot* prevSamePed = nullptr) {
     new (&outSlot) ActorPoseSlot();  // In-place reset avoids 8.5 KB temporary on script fiber stack
     SkelView sv{};
     if (!openSkeleton(ped, sv)) return false;
@@ -2854,13 +2943,25 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
         qmath::normalize(outSlot.aimPelvBindToChar);
     }
 
-    // 6b. Driver bones of the learned helper rules
+    // 6b. Driver bones of the learned helper rules (+ live bind-time driver rotations to strip
+    //     any idle/sitting pose delta when capturing this ped's morphed rest shape from sv.buf).
+    float bindDrvLog[helper_rules::kHelperDriverCount][3] = {};
+    bool  bindDrvOk[helper_rules::kHelperDriverCount]     = {};
     for (int d = 0; d < helper_rules::kHelperDriverCount; ++d) {
         outSlot.helperDrvSlot[d] = -1;
         const int bi = findBone(helper_rules::kHelperDrivers[d]);
         if (bi < 0 || allBones[bi].slotIndex < 0 || allBones[bi].slotIndex >= sv.n) continue;
         outSlot.helperDrvSlot[d] = static_cast<int16_t>(allBones[bi].slotIndex);
         std::memcpy(outSlot.helperDrvDefQ[d], allBones[bi].defRot, 16);
+        float rawQ[4] = {};
+        if (hooks::guardedPeek(sv.buf + static_cast<size_t>(allBones[bi].slotIndex) * 48, rawQ, sizeof(rawQ)) &&
+            std::isfinite(rawQ[0] + rawQ[1] + rawQ[2] + rawQ[3])) {
+            const float l2 = rawQ[0] * rawQ[0] + rawQ[1] * rawQ[1] + rawQ[2] * rawQ[2] + rawQ[3] * rawQ[3];
+            if (l2 > 0.25f && l2 < 4.0f) {
+                qmath::normalize(rawQ);
+                bindDrvOk[d] = relLog(allBones[bi].defRot, rawQ, bindDrvLog[d]);
+            }
+        }
     }
 
     // 7. Soft-tissue & garment-morph bones: ONLY SEC_*, BM_*, MH_*, RB_*, GM_* (excluding penis/scrotum).
@@ -2900,13 +3001,84 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
         const int k = outSlot.softBoneCount++;
         outSlot.softBoneSlot[k]      = static_cast<int16_t>(b.slotIndex);
         outSlot.softBoneIdx[k]       = static_cast<int16_t>(b.globalIndex);
+        outSlot.softBoneHash[k]      = b.nameJoaat;
         outSlot.softBoneRule[k]      = -1;
         for (int r = 0; r < helper_rules::kHelperRuleCount; ++r) {
             if (lo == helper_rules::kHelperRules[r].bone) { outSlot.softBoneRule[k] = static_cast<int16_t>(r); break; }
         }
         outSlot.softBoneIsGarment[k] = isGm ? 1 : 0;
-        std::memcpy(outSlot.softBoneDefQ[k], b.defRot, 16);
-        std::memcpy(outSlot.softBoneDefT[k], b.defTrans, 12);
+
+        // Default fallback: unmorphed crSkeletonData bind pose.
+        float restQ[4] = {b.defRot[0], b.defRot[1], b.defRot[2], b.defRot[3]};
+        float restT[3] = {b.defTrans[0], b.defTrans[1], b.defTrans[2]};
+
+        if (!isGm) {
+            // Preserve the clean pre-scene body shape across mid-scene rebinds (stage switches / MetaPed rebuilds).
+            bool reusedPrev = false;
+            if (prevSamePed != nullptr && b.nameJoaat != 0) {
+                const int prevCnt = std::min<int>(prevSamePed->softBoneCount, ActorPoseSlot::kMaxSoftBones);
+                for (int pk = 0; pk < prevCnt; ++pk) {
+                    if (!prevSamePed->softBoneIsGarment[pk] && prevSamePed->softBoneHash[pk] == b.nameJoaat) {
+                        std::memcpy(restQ, prevSamePed->softBoneDefQ[pk], 16);
+                        std::memcpy(restT, prevSamePed->softBoneDefT[pk], 12);
+                        reusedPrev = true;
+                        break;
+                    }
+                }
+            }
+            if (!reusedPrev) {
+                // Capture this ped's live morphed local rot+trans (MetaPed archetype + Kerosene morphs)
+                // directly from sv.buf before OStim poses the skeleton.
+                float liveSlot[12] = {};
+                if (hooks::guardedPeek(sv.buf + static_cast<size_t>(b.slotIndex) * 48, liveSlot, sizeof(liveSlot)) &&
+                    std::isfinite(liveSlot[0] + liveSlot[1] + liveSlot[2] + liveSlot[3] +
+                                  liveSlot[4] + liveSlot[5] + liveSlot[6])) {
+                    const float qLenSq = liveSlot[0] * liveSlot[0] + liveSlot[1] * liveSlot[1] +
+                                         liveSlot[2] * liveSlot[2] + liveSlot[3] * liveSlot[3];
+                    const float dtx = liveSlot[4] - b.defTrans[0];
+                    const float dty = liveSlot[5] - b.defTrans[1];
+                    const float dtz = liveSlot[6] - b.defTrans[2];
+                    const float dtSq = dtx * dtx + dty * dty + dtz * dtz;
+                    constexpr float kMaxMorphTrans = 0.25f;
+                    if (qLenSq > 0.25f && qLenSq < 4.0f && dtSq <= kMaxMorphTrans * kMaxMorphTrans) {
+                        float liveQ[4] = {liveSlot[0], liveSlot[1], liveSlot[2], liveSlot[3]};
+                        qmath::normalize(liveQ);
+                        float liveT[3] = {liveSlot[4], liveSlot[5], liveSlot[6]};
+
+                        const int r = outSlot.penis.isMale ? -1 : outSlot.softBoneRule[k];
+                        float dQBind[4], dTBind[3];
+                        if (r >= 0 && r < helper_rules::kHelperRuleCount &&
+                            evalHelperRuleDelta(r, bindDrvLog, bindDrvOk, dQBind, dTBind, /*countClamp=*/false)) {
+                            float dQInv[4], candQ[4];
+                            math::qconj(dQBind, dQInv);
+                            math::qmul(liveQ, dQInv, candQ);
+                            qmath::normalize(candQ);
+                            const float candT[3] = {
+                                liveT[0] - dTBind[0],
+                                liveT[1] - dTBind[1],
+                                liveT[2] - dTBind[2]
+                            };
+                            const float cx = candT[0] - b.defTrans[0];
+                            const float cy = candT[1] - b.defTrans[1];
+                            const float cz = candT[2] - b.defTrans[2];
+                            if (cx * cx + cy * cy + cz * cz <= kMaxMorphTrans * kMaxMorphTrans) {
+                                std::memcpy(restQ, candQ, 16);
+                                std::memcpy(restT, candT, 12);
+                            } else {
+                                std::memcpy(restQ, liveQ, 16);
+                                std::memcpy(restT, liveT, 12);
+                            }
+                        } else {
+                            std::memcpy(restQ, liveQ, 16);
+                            std::memcpy(restT, liveT, 12);
+                        }
+                    }
+                }
+            }
+        }
+
+        std::memcpy(outSlot.softBoneDefQ[k], restQ, 16);
+        std::memcpy(outSlot.softBoneDefT[k], restT, 12);
     }
 
     // 8. Soft-tissue body physics rig (breasts, glutes, belly, scrotum)
@@ -2936,14 +3108,24 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
         }
         nr.isAdditive = additive ? 1 : 0;
         std::memcpy(nr.bindParentObjQ, pb.bindObjRot, 16);
-        std::memcpy(nr.bindLocalQ, b.defRot, 16);
-        std::memcpy(nr.bindLocalT, b.defTrans, 12);
+        // Use this ped's captured morphed rest pose (if tracked in softBoneSlot) rather than raw bind pose.
+        const float* baseQ = b.defRot;
+        const float* baseT = b.defTrans;
+        for (int sk = 0; sk < outSlot.softBoneCount; ++sk) {
+            if (outSlot.softBoneSlot[sk] == nr.slot) {
+                baseQ = outSlot.softBoneDefQ[sk];
+                baseT = outSlot.softBoneDefT[sk];
+                break;
+            }
+        }
+        std::memcpy(nr.bindLocalQ, baseQ, 16);
+        std::memcpy(nr.bindLocalT, baseT, 12);
         const float locCom[3] = {comX, comY, comZ};
         float rotCom[3];
-        math::qrot(b.defRot, locCom, rotCom);
-        nr.comParentLocal[0] = b.defTrans[0] + rotCom[0];
-        nr.comParentLocal[1] = b.defTrans[1] + rotCom[1];
-        nr.comParentLocal[2] = b.defTrans[2] + rotCom[2];
+        math::qrot(baseQ, locCom, rotCom);
+        nr.comParentLocal[0] = baseT[0] + rotCom[0];
+        nr.comParentLocal[1] = baseT[1] + rotCom[1];
+        nr.comParentLocal[2] = baseT[2] + rotCom[2];
         nr.active = 1;
         outSlot.bodyPhys.anyActive = true;
     };
@@ -3126,67 +3308,16 @@ inline void distributeForearmTwist(const ActorPoseSlot& actor, uintptr_t buf, in
     }
 }
 
-inline std::atomic<uint32_t> g_helperRuleApplied{0}, g_helperRuleClamped{0}, g_helperFrameWrites{0};
-
-// Rotation-from-bind log vector of a local rotation (own frame), as _pose_rec/fit_rules.py computes it.
-inline bool relLog(const float defQ[4], const float q[4], float out[3]) {
-    if (!std::isfinite(q[0] + q[1] + q[2] + q[3])) return false;
-    float inv[4], r[4];
-    math::qconj(defQ, inv);
-    math::qmul(inv, q, r);
-    if (r[3] < 0.0f) { r[0] = -r[0]; r[1] = -r[1]; r[2] = -r[2]; r[3] = -r[3]; }
-    const float sn = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
-    const float k  = sn > 1e-8f ? 2.0f * std::atan2(sn, r[3]) / sn : 2.0f;
-    out[0] = r[0] * k; out[1] = r[1] * k; out[2] = r[2] * k;
-    return true;
-}
-
-// Evaluates learned rule `ri` on the drivers' log vectors and writes the helper's local rotation + translation.
-inline bool applyHelperRule(int ri, const float drvLog[][3], const bool drvOk[], const float defQ[4],
-                            const float defT[3], float* dst) {
-    const helper_rules::HelperRule& R = helper_rules::kHelperRules[ri];
-    float x[6];
-    int   m = 0;
-    for (int j = 0; j < 2; ++j) {
-        const int d = R.drv[j];
-        if (d < 0) continue;
-        if (d >= helper_rules::kHelperDriverCount || !drvOk[d]) return false;
-        for (int c = 0; c < 3; ++c, ++m) {
-            const float v = drvLog[d][c];
-            const float cl = std::clamp(v, R.lo[m], R.hi[m]);
-            if (cl != v) g_helperRuleClamped.fetch_add(1u, std::memory_order_relaxed);
-            x[m] = cl;
-        }
-    }
-    float f[28];
-    int   nf = 0;
-    f[nf++] = 1.0f;
-    for (int i = 0; i < m; ++i) f[nf++] = x[i];
-    for (int i = 0; i < m; ++i)
-        for (int j = i; j < m; ++j) f[nf++] = x[i] * x[j];
-    const float* W = helper_rules::kHelperCoefs + R.coefOff;
-    float o[6];
-    for (int j = 0; j < 6; ++j) {
-        float acc = 0.0f;
-        for (int i = 0; i < nf; ++i) acc += f[i] * W[j * nf + i];
-        o[j] = acc;
-    }
-    // Bounded by what the game itself was seen doing (+20%).
-    float ang = std::sqrt(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]);
-    if (ang > R.maxRot && ang > 0.0f) { const float k = R.maxRot / ang; o[0] *= k; o[1] *= k; o[2] *= k; ang = R.maxRot; }
-    const float tl = std::sqrt(o[3] * o[3] + o[4] * o[4] + o[5] * o[5]);
-    if (tl > R.maxT && tl > 0.0f) { const float k = R.maxT / tl; o[3] *= k; o[4] *= k; o[5] *= k; }
-    if (!std::isfinite(ang + o[3] + o[4] + o[5])) return false;
-    float e[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    if (ang > 1e-7f) {
-        const float sn = std::sin(0.5f * ang) / ang;
-        e[0] = o[0] * sn; e[1] = o[1] * sn; e[2] = o[2] * sn; e[3] = std::cos(0.5f * ang);
-    }
+// Applies the zero-intercept pose delta of learned rule `ri` on top of this ped's morphed rest pose (restQ, restT).
+inline bool applyHelperRule(int ri, const float drvLog[][3], const bool drvOk[], const float restQ[4],
+                            const float restT[3], float* dst) {
+    float dQ[4], dT[3];
+    if (!evalHelperRuleDelta(ri, drvLog, drvOk, dQ, dT)) return false;
     float q[4];
-    math::qmul(defQ, e, q);
+    math::qmul(restQ, dQ, q);
     qmath::normalize(q);
     dst[0] = q[0]; dst[1] = q[1]; dst[2] = q[2]; dst[3] = q[3];
-    dst[4] = defT[0] + o[3]; dst[5] = defT[1] + o[4]; dst[6] = defT[2] + o[5];
+    dst[4] = restT[0] + dT[0]; dst[5] = restT[1] + dT[1]; dst[6] = restT[2] + dT[2];
     return true;
 }
 
@@ -3274,12 +3405,11 @@ inline void lockSoftTissueBones(const ActorPoseSlot& actor,
             }
         } frameOut{toFrame, frame, map, actor.softBoneIdx[k], actor.totalBones, fs, dst};
 
-        // Rules were learned on a female body (Lucia): on men the belly/pelvis offsets bulge (2026-12-18).
+        // Rules were learned on a female body (Lucia): keep male helper bones at their own captured morphed rest pose.
         const int rule = actor.penis.isMale ? -1 : actor.softBoneRule[k];
-        if (rule >= 0 && rule < helper_rules::kHelperRuleCount &&
-            applyHelperRule(rule, drvLog, drvOk, actor.softBoneDefQ[k], actor.softBoneDefT[k], dst)) {
-            g_helperRuleApplied.fetch_add(1u, std::memory_order_relaxed);
-        } else if (actor.softBoneIsGarment[k]) {
+        if (actor.softBoneIsGarment[k]) {
+            // Garment-fit bones (GM_*): EMA-damp live runtime rot+trans so clothing fit tracks undress/redress,
+            // then layer ONLY the zero-intercept pose delta on top (never stamping Lucia's static garment offsets).
             if (dm && std::isfinite(dst[0] + dst[1] + dst[2] + dst[3] + dst[4] + dst[5] + dst[6])) {
                 if (fresh) {
                     dm->qFilt[k][0] = dst[0]; dm->qFilt[k][1] = dst[1];
@@ -3302,10 +3432,18 @@ inline void lockSoftTissueBones(const ActorPoseSlot& actor,
                     dm->tFilt[k][1] += alpha * (dst[5] - dm->tFilt[k][1]);
                     dm->tFilt[k][2] += alpha * (dst[6] - dm->tFilt[k][2]);
                 }
-                dst[0] = dm->qFilt[k][0]; dst[1] = dm->qFilt[k][1];
-                dst[2] = dm->qFilt[k][2]; dst[3] = dm->qFilt[k][3];
-                dst[4] = dm->tFilt[k][0]; dst[5] = dm->tFilt[k][1]; dst[6] = dm->tFilt[k][2];
+                if (rule >= 0 && rule < helper_rules::kHelperRuleCount &&
+                    applyHelperRule(rule, drvLog, drvOk, dm->qFilt[k], dm->tFilt[k], dst)) {
+                    g_helperRuleApplied.fetch_add(1u, std::memory_order_relaxed);
+                } else {
+                    dst[0] = dm->qFilt[k][0]; dst[1] = dm->qFilt[k][1];
+                    dst[2] = dm->qFilt[k][2]; dst[3] = dm->qFilt[k][3];
+                    dst[4] = dm->tFilt[k][0]; dst[5] = dm->tFilt[k][1]; dst[6] = dm->tFilt[k][2];
+                }
             }
+        } else if (rule >= 0 && rule < helper_rules::kHelperRuleCount &&
+                   applyHelperRule(rule, drvLog, drvOk, actor.softBoneDefQ[k], actor.softBoneDefT[k], dst)) {
+            g_helperRuleApplied.fetch_add(1u, std::memory_order_relaxed);
         } else {
             dst[0] = actor.softBoneDefQ[k][0];
             dst[1] = actor.softBoneDefQ[k][1];
@@ -6829,9 +6967,11 @@ public:
 
         if (needBind) {
             CalibratedBasis basis{};
-            if (!bindActorSkeleton(ped, ma.pose, &basis)) {
+            const ActorPoseSlot* prevSlot = samePed ? &ma.pose : nullptr;
+            if (!bindActorSkeleton(ped, scratchPose_, &basis, prevSlot)) {
                 return false;
             }
+            ma.pose = scratchPose_;
             if (samePed) {
                 ma.pose.facial           = savedFacial;
                 ma.pose.entityScale      = savedEntityScale;
@@ -7058,7 +7198,7 @@ public:
                 const int8_t             sceneSlot        = ma.pose.sceneSlot;
                 const int8_t             prevSceneSlot    = ma.pose.prevSceneSlot;
 
-                if (!bindActorSkeleton(ma.ped, scratchPose_)) continue;
+                if (!bindActorSkeleton(ma.ped, scratchPose_, nullptr, &ma.pose)) continue;
                 scratchPose_.clip             = ma.clip.get();
                 scratchPose_.prevClip         = ma.prevClip ? ma.prevClip.get() : nullptr;
                 scratchPose_.anchorQpcSec     = anchorQpcSec;

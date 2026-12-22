@@ -2124,10 +2124,12 @@ struct SavedPieceKey {
 };
 
 struct SavedWardrobe {
-    uint32_t                   keyGender = 0;      // MetaPed DB table slot (0 = human male & female, 1 = non-human)
-    bool                       isFemale  = false;  // Biological sex from !nat::isPedMale(ped)
-    std::vector<SavedPieceKey> removedItems;
-    std::vector<uint32_t>      addedAnatomyCats;
+    uint32_t                        keyGender     = 0;      // MetaPed DB table slot (0 = human male & female, 1 = non-human)
+    bool                            isFemale      = false;  // Biological sex from !nat::isPedMale(ped)
+    std::vector<SavedPieceKey>      removedItems;
+    std::vector<uint32_t>           addedAnatomyCats;
+    bool                            hasSavedExprs = false;  // Live CrExpressions body morphs captured before MetaPed mutation
+    std::vector<SavedCharacterExpr> savedExprs;
 };
 
 namespace metaped_detail {
@@ -2368,6 +2370,9 @@ inline int undressPed(Ped ped, uint32_t skyrimSlotMask, bool fullStrip, bool app
     SavedWardrobe& saved = g_savedWardrobes[mapKey];
     saved.keyGender = keyGender;
     saved.isFemale  = isFemale;
+    if (!saved.hasSavedExprs && readAllExprs(ped, saved.savedExprs)) {
+        saved.hasSavedExprs = true;
+    }
     const size_t addedBefore = saved.addedAnatomyCats.size();
 
     int strippedCount = 0;
@@ -2404,6 +2409,16 @@ inline int undressPed(Ped ped, uint32_t skyrimSlotMask, bool fullStrip, bool app
                                 wantAnatomyEquip && stripLower,
                                 saved.keyGender, saved.addedAnatomyCats,
                                 femApp, maleApp);
+        }
+    }
+
+    // MetaPed composite rebuild can reset live CrExpressions body morphs (e.g. Kerosene / NPC shapes):
+    // restore any drifted channels once the rebuild settles.
+    if ((strippedCount > 0 || needAnatomyPass) && saved.hasSavedExprs && !saved.savedExprs.empty() &&
+        nat::doesEntityExist(ped)) {
+        waitPedReadyToRender(ped, 600);
+        if (nat::doesEntityExist(ped)) {
+            applySavedExprs(ped, saved.savedExprs, /*resetFat=*/false, /*onlyIfChanged=*/true);
         }
     }
 
@@ -2470,6 +2485,9 @@ inline bool applyPedAppearanceLive(Ped ped, bool isFemale, bool isPlayer,
     SavedWardrobe& saved = g_savedWardrobes[mapKey];
     saved.keyGender = keyGender;
     saved.isFemale  = isFemale;
+    if (!saved.hasSavedExprs && readAllExprs(ped, saved.savedExprs)) {
+        saved.hasSavedExprs = true;
+    }
 
     static constexpr uint32_t kFemAnatomyCats[6] = {
         kCatFemaleNipples, kCatAreolaA, kCatAreolaB,
@@ -2511,6 +2529,13 @@ inline bool applyPedAppearanceLive(Ped ped, bool isFemale, bool isPlayer,
                         isFemale, true,
                         saved.keyGender, saved.addedAnatomyCats,
                         &femClamped, &maleClamped);
+
+    if (saved.hasSavedExprs && !saved.savedExprs.empty() && nat::doesEntityExist(ped)) {
+        waitPedReadyToRender(ped, 600);
+        if (nat::doesEntityExist(ped)) {
+            applySavedExprs(ped, saved.savedExprs, /*resetFat=*/false, /*onlyIfChanged=*/true);
+        }
+    }
 
     {
         char logBuf[256];
@@ -2594,6 +2619,14 @@ inline int redressPed(Ped ped) {
             }
         }
         if (ok) ++restored;
+    }
+
+    if ((removedAnatomy || restored > 0) && saved.hasSavedExprs && !saved.savedExprs.empty() &&
+        nat::doesEntityExist(ped)) {
+        waitPedReadyToRender(ped, 600);
+        if (nat::doesEntityExist(ped)) {
+            applySavedExprs(ped, saved.savedExprs, /*resetFat=*/false, /*onlyIfChanged=*/true);
+        }
     }
 
     {
