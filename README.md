@@ -1,4 +1,4 @@
-# OStimGTA v2.0.0 — OStim Standalone for Grand Theft Auto VI (1.0.2.1)
+# OStimGTA v2.1.0 — OStim Standalone for Grand Theft Auto VI (1.0.2.1)
 
 **OStimGTA** is a plugin for **Grand Theft Auto VI (Xbox Series build `1.0.2.1` under VODKA / Larp / VIctory / Darner)** that brings the **OStim Standalone** animation framework into GTA VI — complete with smooth real-time character animations, realistic body contact, expressive faces, 3D audio, undressing & anatomy customization, saved actors, FreeCam, and a full in-game interface.
 
@@ -34,9 +34,9 @@
 
 ## Installation
 
-> **Upgrading from v1.5.x:** Older installers are no longer supported — download the new `OStimGTA_v2.0.0.zip` and run the new `OStimGTA_Installer.exe`. Click **Install / Update** to update `OStimGTA.asi` and automatically generate contact data for your already-installed packs **without losing or re-downloading them**. (Only check *"Re-convert from scratch"* or import new packs if you want to rebuild your pack library.)
+> **Upgrading from v1.5.x:** Older installers are no longer supported — download the new `OStimGTA_v2.1.0.zip` and run the new `OStimGTA_Installer.exe`. Click **Install / Update** to update `OStimGTA.asi` and automatically generate contact data for your already-installed packs **without losing or re-downloading them**. (Only check *"Re-convert from scratch"* or import new packs if you want to rebuild your pack library.)
 
-1. Extract `OStimGTA_v2.0.0.zip` to any folder.
+1. Extract `OStimGTA_v2.1.0.zip` to any folder.
 2. Run **`OStimGTA_Installer.exe`**.
 3. Confirm the auto-detected `mods\` folder (usually `%LOCALAPPDATA%\VODKA\mods`) and keep **"Install / update OStimGTA.asi"** checked.
 4. Click **Install / Update** to install the plugin and base OStimNG pack. To add more animation packs, paste any GitHub pack link or pick a local `.zip` / `.7z` archive in the importer at the top of the window.
@@ -81,7 +81,7 @@ See [NOTICE.md](NOTICE.md) for full third-party licenses and credits:
 
 ## Краткое описание на русском
 
-**OStimGTA v2.0.0** — плагин для **GTA VI (Xbox Series `1.0.2.1` под VODKA / Larp / VIctory / Darner)**, добавляющий систему сцен **OStim Standalone** с плавными анимациями, естественными касаниями, живой мимикой, 3D-звуком, раздеванием, настройкой внешности, сохранением актёров, свободной камерой и полным внутриигровым меню.
+**OStimGTA v2.1.0** — плагин для **GTA VI (Xbox Series `1.0.2.1` под VODKA / Larp / VIctory / Darner)**, добавляющий систему сцен **OStim Standalone** с плавными анимациями, естественными касаниями, живой мимикой, 3D-звуком, раздеванием, настройкой внешности, сохранением актёров, свободной камерой и полным внутриигровым меню.
 
 ### Основные возможности
 - **Сцены 1P, 2P и 3P+ и универсальный импорт паков:** встроенная база OStimNG и возможность подключить любой пак анимаций OStim Standalone по ссылке на GitHub или из локального `.zip`/`.7z` архива. Поддержка переходов, скоростей, авто-режима и мебели.
@@ -95,9 +95,9 @@ See [NOTICE.md](NOTICE.md) for full third-party licenses and credits:
 - **Строго 18+:** несовершеннолетние, животные и мёртвые NPC автоматически исключаются.
 
 ### Установка и обновление
-> **Обновление с v1.5.x:** старые лаунчеры больше не поддерживаются — скачайте новый `OStimGTA_v2.0.0.zip` и запустите новый `OStimGTA_Installer.exe`. Нажмите **«Установить / Обновить»**: установщик обновит `OStimGTA.asi` и автоматически рассчитает карту касаний для ваших уже установленных паков **без их удаления и повторного скачивания**.
+> **Обновление с v1.5.x:** старые лаунчеры больше не поддерживаются — скачайте новый `OStimGTA_v2.1.0.zip` и запустите новый `OStimGTA_Installer.exe`. Нажмите **«Установить / Обновить»**: установщик обновит `OStimGTA.asi` и автоматически рассчитает карту касаний для ваших уже установленных паков **без их удаления и повторного скачивания**.
 
-1. Распакуйте `OStimGTA_v2.0.0.zip` в любую папку и запустите **`OStimGTA_Installer.exe`**.
+1. Распакуйте `OStimGTA_v2.1.0.zip` в любую папку и запустите **`OStimGTA_Installer.exe`**.
 2. Проверьте папку модов (обычно `%LOCALAPPDATA%\VODKA\mods`) и оставьте галочку **«Установить / обновить OStimGTA.asi»**.
 3. Нажмите **«Установить / Обновить»** — установщик поставит плагин и базу OStimNG. Дополнительные паки можно добавить в любое время через импортёр в верхней части окна (по ссылке на GitHub или из `.zip`/`.7z`).
 4. Запустите GTA VI.
@@ -105,6 +105,12 @@ See [NOTICE.md](NOTICE.md) for full third-party licenses and credits:
 ---
 
 ## Changelog
+
+### v2.1.0
+- **Real-Time 3D Body Physics:** Added a framerate-independent 3D spring-damper and relative-gravity soft-tissue physics solver for breasts (`SEC_L/R_Full_Breast`), glutes (`MH_L/R_Butt`), belly (`BM_Stomach` / `BM_Stomach_low`), and male scrotum (`MH_C_Scrotum`). Automatically adapts to live body morph scales, preserves sculpted standing posture while responding naturally to bending/supine gravity and thrust inertia, and adds **Body physics** / **Body physics strength** controls to Settings → General (`enableBodyPhysics`, `bodyPhysicsStrength`).
+
+### v2.1.0 (RU)
+- **Реалистичная 3D-физика тел:** добавлен независимый от FPS пружинно-демпферный солвер физики мягких тканей с относительной гравитацией для груди (`SEC_L/R_Full_Breast`), ягодиц (`MH_L/R_Butt`), живота (`BM_Stomach` / `BM_Stomach_low`) и мошонки (`MH_C_Scrotum`). Автоматически подстраивается под морфы тела, сохраняет естественную форму стоя и реагирует на наклон/позу лёжа и инерцию движений. В Настройки → Общие добавлены пункты **«Физика тел»** и **«Сила физики тел»** (`enableBodyPhysics`, `bodyPhysicsStrength`).
 
 ### v2.0.0
 - **Redesigned Installer & Universal Pack Importer:** Completely reworked pack loading interface — paste any GitHub repository link or pick any local `.zip` / `.7z` OStim Standalone archive to import and convert automatically. Existing v1.5.x packs are preserved on update while automatically generating contact maps. *(Old installers are no longer supported — download the new v2.0.0 installer.)*

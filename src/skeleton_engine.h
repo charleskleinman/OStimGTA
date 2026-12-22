@@ -628,6 +628,7 @@ inline double qpcSeconds() {
 }  // namespace ostim::skel
 
 #include "self_touch.h"  // fingertips of the own hand on the own skin
+#include "body_physics.h"  // 3D spring-damper + relative-gravity soft-tissue body physics
 
 namespace ostim::skel {
 
@@ -1789,6 +1790,8 @@ struct ActorPoseSlot {
     uint8_t   softBoneIsGarment[kMaxSoftBones] = {};
     float     softBoneDefQ[kMaxSoftBones][4]   = {};
     float     softBoneDefT[kMaxSoftBones][3]   = {};
+
+    BodyPhysicsRig bodyPhys{};
 };
 static_assert(std::is_trivially_destructible_v<ActorPoseSlot>,
               "ActorPoseSlot must be trivially destructible for in-place reset");
@@ -2905,6 +2908,52 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
         std::memcpy(outSlot.softBoneDefQ[k], b.defRot, 16);
         std::memcpy(outSlot.softBoneDefT[k], b.defTrans, 12);
     }
+
+    // 8. Soft-tissue body physics rig (breasts, glutes, belly, scrotum)
+    outSlot.bodyPhys = BodyPhysicsRig{};
+    auto bindPhysNode = [&](int nodeIdx, const char* primary, const char* fallback, const char* scaleBone,
+                            float comX, float comY, float comZ, bool additive) {
+        const int bi = findBone(primary, fallback);
+        if (bi < 0) return;
+        const BoneInfo& b = allBones[bi];
+        if (b.slotIndex < 0 || b.slotIndex >= sv.n) return;
+        int pi = b.parentIndex;
+        while (pi >= 0 && pi < static_cast<int>(allBones.size()) &&
+               (allBones[pi].slotIndex < 0 || allBones[pi].slotIndex >= sv.n)) {
+            pi = allBones[pi].parentIndex;
+        }
+        if (pi < 0 || pi >= static_cast<int>(allBones.size())) return;
+        const BoneInfo& pb = allBones[pi];
+        BodyPhysNodeRig& nr = outSlot.bodyPhys.nodes[nodeIdx];
+        nr.slot       = static_cast<int16_t>(b.slotIndex);
+        nr.parentSlot = static_cast<int16_t>(pb.slotIndex);
+        nr.scaleSlot  = -1;
+        if (scaleBone) {
+            const int si = findBone(scaleBone);
+            if (si >= 0 && allBones[si].slotIndex >= 0 && allBones[si].slotIndex < sv.n) {
+                nr.scaleSlot = static_cast<int16_t>(allBones[si].slotIndex);
+            }
+        }
+        nr.isAdditive = additive ? 1 : 0;
+        std::memcpy(nr.bindParentObjQ, pb.bindObjRot, 16);
+        std::memcpy(nr.bindLocalQ, b.defRot, 16);
+        std::memcpy(nr.bindLocalT, b.defTrans, 12);
+        const float locCom[3] = {comX, comY, comZ};
+        float rotCom[3];
+        math::qrot(b.defRot, locCom, rotCom);
+        nr.comParentLocal[0] = b.defTrans[0] + rotCom[0];
+        nr.comParentLocal[1] = b.defTrans[1] + rotCom[1];
+        nr.comParentLocal[2] = b.defTrans[2] + rotCom[2];
+        nr.active = 1;
+        outSlot.bodyPhys.anyActive = true;
+    };
+    bindPhysNode(kPhysBreastL,  "sec_l_full_breast", "bm_l_breast", "bm_l_breast", 0.0f,  0.074f, 0.0f, false);
+    bindPhysNode(kPhysBreastR,  "sec_r_full_breast", "bm_r_breast", "bm_r_breast", 0.0f,  0.074f, 0.0f, false);
+    bindPhysNode(kPhysButtL,    "mh_l_butt",         nullptr,       "bm_l_butt",   0.0f, -0.060f, 0.0f, false);
+    bindPhysNode(kPhysButtR,    "mh_r_butt",         nullptr,       "bm_r_butt",   0.0f, -0.060f, 0.0f, false);
+    bindPhysNode(kPhysBellyMid, "bm_stomach",        nullptr,       "bm_stomach",  0.0f,  0.045f, 0.0f, true);
+    bindPhysNode(kPhysBellyLow, "bm_stomach_low",    nullptr,       "bm_stomach",  0.0f,  0.045f, 0.0f, true);
+    bindPhysNode(kPhysScrotum,  "mh_c_scrotum",      nullptr,       nullptr,       0.0f,  0.0f,   0.0f, false);
 
     outSlot.active = (outSlot.boneCount > 0);
     return outSlot.active;
@@ -5869,6 +5918,12 @@ inline void applyPoseToActor(const ActivePoseState* state,
 
     // 4. Recompute all object-space transforms from the modified local pose buffer
     guardedSkelUpdate(skelObj);
+
+    // 4a-phys. Apply real-time 3D spring-damper + relative-gravity body physics (breasts, glutes, belly, scrotum)
+    //          using the freshly computed parent object-space transforms, then propagate to child bones/palette.
+    if (applyBodyPhysics(actor, actorIdx, skelObj, buf, n, nowSec)) {
+        guardedSkelUpdate(skelObj);
+    }
 
     // 4a. Publish this actor's COMPLETED post-guardedSkelUpdate world mouth & palm centers
     //     into g_actorContactCache (seqlock) so partners never read a mid-pose skeleton!

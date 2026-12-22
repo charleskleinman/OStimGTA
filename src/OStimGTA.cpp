@@ -1,4 +1,4 @@
-// src/OStimGTA.cpp — OStimGTA.asi (v2.0.0) for Grand Theft Auto VI (1.0.2.1 / VODKA / ViceHook)
+// src/OStimGTA.cpp — OStimGTA.asi (v2.1.0) for Grand Theft Auto VI (1.0.2.1 / VODKA / ViceHook)
 //
 // Architecture:
 //   - Fiber 1 (scriptMain): Config/Graph/Audio/Alignment loading, OStimThread simulation,
@@ -1791,6 +1791,8 @@ static void applyAllConfigToEngines() {
     skel::g_useContactTracks.store(g_cfg.useContactTracks, std::memory_order_relaxed);
     skel::g_enableHeadIK.store(g_cfg.enableHeadIK, std::memory_order_relaxed);
     skel::g_enableLegIK.store(g_cfg.enableLegIK, std::memory_order_relaxed);
+    skel::g_enableBodyPhysics.store(g_cfg.enableBodyPhysics, std::memory_order_relaxed);
+    skel::g_bodyPhysicsStrength.store(std::clamp(g_cfg.bodyPhysicsStrength, 0.0f, 2.0f), std::memory_order_relaxed);
 }
 
 // ============================================================================
@@ -2046,6 +2048,8 @@ static void processUiCommands() {
                 g_cfg.useContactTracks            = p.useContactTracks;
                 g_cfg.enableHeadIK                = p.enableHeadIK;
                 g_cfg.enableLegIK                 = p.enableLegIK;
+                g_cfg.enableBodyPhysics           = p.enableBodyPhysics;
+                g_cfg.bodyPhysicsStrength         = std::clamp(p.bodyPhysicsStrength, 0.0f, 2.0f);
                 g_cfg.npcSearchRadius             = std::clamp(p.npcSearchRadius, 4.0f, 40.0f);
                 g_cfg.furnitureSearchRadius       = std::clamp(p.furnitureSearchRadius, 2.0f, 20.0f);
                 g_cfg.autoUseFurniture            = p.autoUseFurniture;
@@ -3006,7 +3010,7 @@ static void scriptMain() {
     applyAllConfigToEngines();
 
     const auto& ls = g_graph.loadStats();
-    logf("OStimGTA v2.0.0 initialized: ver=%u base=0x%llX engineOk=%d kbFilter=%d dataDir='%s' "
+    logf("OStimGTA v2.1.0 initialized: ver=%u base=0x%llX engineOk=%d kbFilter=%d dataDir='%s' "
          "scenes=%zu(playable=%zu) actions=%zu anims=%zu(manifest=%zu disk=%zu missing=%zu) trans=%zu audio=%d(%zu wavs)",
          getGameVersion(),
          static_cast<unsigned long long>(gameBase),

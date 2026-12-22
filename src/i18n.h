@@ -405,6 +405,8 @@ enum class Str : uint16_t {
     SetContactIK,
     SetHeadIK,
     SetLegIK,
+    SetBodyPhysics,
+    SetBodyPhysStrength,
     SetNpcSearchRadius,
     SetFurnSearchRadius,
     SetAutoUseFurniture,
@@ -1243,6 +1245,10 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     {"Head & neck IK", "IK tête et cou", "Kopf- & Nacken-IK", "IK testa e collo", "IK de cabeza y cuello", "IK de cabeça e pescoço", "IK głowy i szyi", "ИК головы и шеи", "머리·목 IK", "頭・首IK", "头颈IK", "頭頸IK"},
     /* SetLegIK */
     {"Planted feet IK", "IK des pieds au sol", "Fuß-Boden-IK", "IK piedi a terra", "IK de pies apoyados", "IK de pés apoiados", "IK stóp na podłożu", "ИК опорных ног", "발 고정 IK", "接地足IK", "脚部着地IK", "腳部著地IK"},
+    /* SetBodyPhysics */
+    {"Body physics", "Physique du corps", "Körperphysik", "Fisica del corpo", "Física corporal", "Física corporal", "Fizyka ciała", "Физика тел", "바디 물리", "ボディ物理", "身体物理", "身體物理"},
+    /* SetBodyPhysStrength */
+    {"Body physics strength", "Intensité physique corps", "Körperphysik-Stärke", "Intensità fisica corpo", "Intensidad física corp.", "Intensidade física corp.", "Siła fizyki ciała", "Сила физики тел", "바디 물리 강도", "ボディ物理の強さ", "身体物理强度", "身體物理強度"},
     /* SetNpcSearchRadius */
     {"NPC search radius", "Rayon recherche PNJ", "NPC-Suchradius", "Raggio ricerca NPC", "Radio búsqueda NPC", "Raio de busca NPC", "Promień szukania NPC", "Радиус поиска NPC", "NPC 검색 반경", "NPC検索半径", "NPC搜索半径", "NPC搜尋半徑"},
     /* SetFurnSearchRadius */

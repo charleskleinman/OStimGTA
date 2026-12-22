@@ -989,6 +989,8 @@ private:
             {Str::SetContactIK,        SettingKind::Bool,        &OStimConfig::enableContactIK,         nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetHeadIK,           SettingKind::Bool,        &OStimConfig::enableHeadIK,            nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetLegIK,            SettingKind::Bool,        &OStimConfig::enableLegIK,             nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetBodyPhysics,      SettingKind::Bool,        &OStimConfig::enableBodyPhysics,       nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetBodyPhysStrength, SettingKind::FloatMult,   nullptr, &OStimConfig::bodyPhysicsStrength,     0.0f,  2.0f, 0.1f},
             {Str::SetNpcSearchRadius,  SettingKind::FloatMeters, nullptr, &OStimConfig::npcSearchRadius,         4.0f, 40.0f, 2.0f},
             {Str::SetFurnSearchRadius, SettingKind::FloatMeters, nullptr, &OStimConfig::furnitureSearchRadius,   2.0f, 20.0f, 1.0f},
             {Str::SetAutoUseFurniture, SettingKind::Bool,        &OStimConfig::autoUseFurniture,        nullptr, 0.0f, 0.0f, 0.0f},
