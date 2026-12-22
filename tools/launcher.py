@@ -675,9 +675,30 @@ def get_app_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def to_long_path(path: str) -> str:
+    """Add the \\\\?\\ prefix so Windows accepts paths over 259 characters even when the
+    LongPathsEnabled registry setting is off (its default). No-op on other systems."""
+    if os.name != "nt":
+        return path
+    path = os.path.abspath(path)
+    if path.startswith("\\\\?\\"):
+        return path
+    if path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + path[2:]
+    return "\\\\?\\" + path
+
+
+def display_path(path: str) -> str:
+    """Undo to_long_path() for text shown to the user."""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    return path[4:] if path.startswith("\\\\?\\") else path
+
+
 def get_cache_root() -> str:
+    # Packs nest deeply (some unpack to 270+ characters), so everything under the cache uses long paths.
     local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(local_app, "OStimGTA_Installer", "cache")
+    return to_long_path(os.path.join(local_app, "OStimGTA_Installer", "cache"))
 
 
 def detect_default_mods_dir() -> str:
@@ -2183,7 +2204,7 @@ class OStimLauncherApp:
             return
         if not messagebox.askyesno(
             self.tr("confirm_clear_title"),
-            self.tr("confirm_clear_body", path=self.cache_root),
+            self.tr("confirm_clear_body", path=display_path(self.cache_root)),
         ):
             return
         try:
@@ -2330,7 +2351,7 @@ class OStimLauncherApp:
 
         # Extract archive
         extract_target = os.path.join(dest_dir, item.extract_subdir) if item.extract_subdir else dest_dir
-        self._emit("log", f"[Extract] {os.path.basename(archive_path)} -> {extract_target}")
+        self._emit("log", f"[Extract] {os.path.basename(archive_path)} -> {display_path(extract_target)}")
         p_ext_start = p_start + (p_end - p_start) * 0.75
 
         def on_ext(cur: int, tot: int) -> None:
