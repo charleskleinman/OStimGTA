@@ -1869,7 +1869,8 @@ struct ActorPoseSlot {
     ContactRigCache    contactRig{};
     // Hip frame used as the receiver side of the penetration aim
     int16_t   aimHipBoneIdx[2]    = {-1, -1};                  // SKEL_L_Thigh, SKEL_R_Thigh
-    float     aimPelvBindToChar[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // SKEL_Pelvis world rot * this = character axes in world
+    float     aimPelvBindToChar[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // SKEL_Pelvis world rot * this = character axes
+    float     headBindToChar[4]    = {0.0f, 0.0f, 0.0f, 1.0f}; // SKEL_Head world rot * this = character axes (R,F,U) in world
 
     // Soft-tissue & garment-morph bones (SEC_*, BM_*, MH_*, RB_*, GM_* — excluding penis/scrotum):
     //   - SEC_*/BM_*/MH_*/RB_* (isGarment=0): hold this ped's captured morphed rest rot+trans (+ zero-intercept
@@ -2947,7 +2948,7 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
     outSlot.penis.isMale   = nat::isPedMale(ped);
     measureErectShaft(outSlot.penis);
 
-    // 6b. Hip frame for the penetration aim (receiver side)
+    // 6b. Hip & head frames (rig-agnostic bind-to-character rotation deltas)
     if (const int iPelv = findBone("skel_pelvis"); iPelv >= 0) {
         outSlot.aimHipBoneIdx[0] = static_cast<int16_t>(findBone("skel_l_thigh"));
         outSlot.aimHipBoneIdx[1] = static_cast<int16_t>(findBone("skel_r_thigh"));
@@ -2955,6 +2956,12 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
         math::qconj(allBones[iPelv].bindObjRot, qBindInv);
         math::qmul(qBindInv, basis.qBasis, outSlot.aimPelvBindToChar);
         qmath::normalize(outSlot.aimPelvBindToChar);
+    }
+    if (outSlot.headBoneIdx >= 0) {
+        float qBindInv[4];
+        math::qconj(allBones[outSlot.headBoneIdx].bindObjRot, qBindInv);
+        math::qmul(qBindInv, basis.qBasis, outSlot.headBindToChar);
+        qmath::normalize(outSlot.headBindToChar);
     }
 
     // 6b. Driver bones of the learned helper rules (+ live bind-time driver rotations to strip
@@ -5357,6 +5364,9 @@ struct alignas(64) ActorContactCache {
     float     mouthPos[3] = {0.0f, 0.0f, 0.0f};
     float     headFwdW[3] = {0.0f, 1.0f, 0.0f};
     float     lipUpW[3]   = {0.0f, 0.0f, 1.0f};
+    float     eyePos[3]   = {0.0f, 0.0f, 0.0f};         // exact SKEL_Head-derived eyeball midpoint (no lip/jaw tilt)
+    float     eyeFwdW[3]  = {0.0f, 1.0f, 0.0f};         // exact neutral gaze forward (+Y of SKEL_Head)
+    float     eyeUpW[3]   = {0.0f, 0.0f, 1.0f};         // exact neutral gaze up (+X of SKEL_Head)
     float     lPalmPos[3] = {0.0f, 0.0f, 0.0f};
     float     rPalmPos[3] = {0.0f, 0.0f, 0.0f};
     float     minBodyZ    = 1e9f;
@@ -5367,6 +5377,7 @@ struct alignas(64) ActorContactCache {
     uint8_t   hasMouth    = 0;
     uint8_t   hasFaceFwd  = 0;
     uint8_t   hasLipUp    = 0;
+    uint8_t   hasEyePose  = 0;
     uint8_t   hasLPalm    = 0;
     uint8_t   hasRPalm    = 0;
     uint8_t   hasMinBodyZ = 0;
@@ -6199,22 +6210,51 @@ inline void applyPoseToActor(const ActivePoseState* state,
             }
         }
 
-        if (gotM || gotLP || gotRP || gotMinZ || gotHips) {
+        // Exact rig-true neutral eye-gaze frame directly from SKEL_Head * headBindToChar (R=+X, F=+Y, U=+Z).
+        // Avoids the ~13-22 deg downward pitch bias caused by projecting against (LipUpper - LipLower).
+        float ePos[3] = {}, eFwd[3] = {0.0f, 1.0f, 0.0f}, eUp[3] = {0.0f, 0.0f, 1.0f};
+        bool  gotEyePose = false;
+        if (actor.headBoneIdx >= 0) {
+            float pHd[3] = {}, qHd[4] = {}, headCharQ[4] = {};
+            if (guardedWorldPos(skelObj, actor.headBoneIdx, pHd) &&
+                guardedWorldRot(skelObj, actor.headBoneIdx, qHd)) {
+                math::qmul(qHd, actor.headBindToChar, headCharQ);
+                qmath::normalize(headCharQ);
+                const float axFwd[3] = {0.0f, 1.0f, 0.0f};
+                const float axUp[3]  = {0.0f, 0.0f, 1.0f};
+                math::qrot(headCharQ, axFwd, eFwd);
+                math::qrot(headCharQ, axUp,  eUp);
+                if (math::vnorm(eFwd) && math::vnorm(eUp)) {
+                    for (int k = 0; k < 3; ++k) {
+                        ePos[k] = pHd[k] + eUp[k] * 0.0476f + eFwd[k] * 0.0702f;
+                    }
+                    gotEyePose = true;
+                }
+            }
+        }
+
+        if (gotM || gotEyePose || gotLP || gotRP || gotMinZ || gotHips) {
             ActorContactCache& cc = g_actorContactCache[actorIdx];
             const uint32_t s = cc.seq.load(std::memory_order_relaxed);
             cc.seq.store((s + 1u) | 1u, std::memory_order_release);
             cc.skelObj     = skelObj;
             cc.updatedSec  = nowSec;
-            cc.hasMouth    = gotM     ? 1 : 0;
-            cc.hasFaceFwd  = gotFwd   ? 1 : 0;
-            cc.hasLipUp    = gotLipUp ? 1 : 0;
-            cc.hasLPalm    = gotLP    ? 1 : 0;
-            cc.hasRPalm    = gotRP    ? 1 : 0;
-            cc.hasMinBodyZ = gotMinZ  ? 1 : 0;
-            cc.hasHips     = gotHips  ? 1 : 0;
-            if (gotM)     std::memcpy(cc.mouthPos, mPos, 12);
-            if (gotM)     std::memcpy(cc.headFwdW, hFwd, 12);
-            if (gotLipUp) std::memcpy(cc.lipUpW,   lUp,  12);
+            cc.hasMouth    = gotM       ? 1 : 0;
+            cc.hasFaceFwd  = gotFwd     ? 1 : 0;
+            cc.hasLipUp    = gotLipUp   ? 1 : 0;
+            cc.hasEyePose  = gotEyePose ? 1 : 0;
+            cc.hasLPalm    = gotLP      ? 1 : 0;
+            cc.hasRPalm    = gotRP      ? 1 : 0;
+            cc.hasMinBodyZ = gotMinZ    ? 1 : 0;
+            cc.hasHips     = gotHips    ? 1 : 0;
+            if (gotM)       std::memcpy(cc.mouthPos, mPos, 12);
+            if (gotM)       std::memcpy(cc.headFwdW, hFwd, 12);
+            if (gotLipUp)   std::memcpy(cc.lipUpW,   lUp,  12);
+            if (gotEyePose) {
+                std::memcpy(cc.eyePos,  ePos, 12);
+                std::memcpy(cc.eyeFwdW, eFwd, 12);
+                std::memcpy(cc.eyeUpW,  eUp,  12);
+            }
             if (gotLP)   std::memcpy(cc.lPalmPos, lpPos, 12);
             if (gotRP)   std::memcpy(cc.rPalmPos, rpPos, 12);
             if (gotMinZ) cc.minBodyZ = minZ;
@@ -7377,14 +7417,21 @@ public:
         for (int att = 0; att < 3; ++att) {
             const uint32_t s0 = cc.seq.load(std::memory_order_acquire);
             if ((s0 & 1u) != 0u) continue;
-            if (cc.skelObj != skelObj || !cc.hasMouth) return false;
+            if (cc.skelObj != skelObj || (!cc.hasEyePose && !cc.hasMouth)) return false;
             float m[3], f[3], u[3], h[3];
-            std::memcpy(m, cc.mouthPos, 12);
-            std::memcpy(f, cc.headFwdW, 12);
-            std::memcpy(u, cc.lipUpW, 12);
+            const uint8_t hasEye = cc.hasEyePose;
+            if (hasEye) {
+                std::memcpy(m, cc.eyePos,  12);
+                std::memcpy(f, cc.eyeFwdW, 12);
+                std::memcpy(u, cc.eyeUpW,  12);
+            } else {
+                std::memcpy(m, cc.mouthPos, 12);
+                std::memcpy(f, cc.headFwdW, 12);
+                std::memcpy(u, cc.lipUpW,   12);
+            }
             std::memcpy(h, cc.hipMidPos, 12);
-            const uint8_t hasF = cc.hasFaceFwd;
-            const uint8_t hasU = cc.hasLipUp;
+            const uint8_t hasF = hasEye ? 1 : cc.hasFaceFwd;
+            const uint8_t hasU = hasEye ? 1 : cc.hasLipUp;
             const uint8_t hasH = cc.hasHips;
             const double ts    = cc.updatedSec;
             std::atomic_thread_fence(std::memory_order_acquire);
@@ -7397,8 +7444,12 @@ public:
             if (!hasU || !math::vnorm(u)) {
                 u[0] = 0.0f; u[1] = 0.0f; u[2] = 1.0f;
             }
-            // Eye bridge sits ~6.2 cm above mouth center along face-up axis
-            outEyePos  = Vector3{m[0] + u[0] * 0.062f, m[1] + u[1] * 0.062f, m[2] + u[2] * 0.062f};
+            if (hasEye) {
+                outEyePos = Vector3{m[0], m[1], m[2]};
+            } else {
+                // Fallback: eye bridge sits ~6.2 cm above mouth center along face-up axis
+                outEyePos = Vector3{m[0] + u[0] * 0.062f, m[1] + u[1] * 0.062f, m[2] + u[2] * 0.062f};
+            }
             outFaceFwd = Vector3{f[0], f[1], f[2]};
             outFaceUp  = Vector3{u[0], u[1], u[2]};
             if (outHipPos) {

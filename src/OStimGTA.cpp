@@ -1163,10 +1163,10 @@ static ThreadCallbacks makeThreadCallbacks() {
         const bool isOralReceiver  = (act && act->isReceivingOral);
         float targetOralJawExtra   = 0.0f;
 
+        face_driver::FaceMood mood = face_driver::FaceMood::Slow;
+        float oralOpen = 0.0f;
         if (wantFaceEngine) {
             face_driver::setEnabled(true);
-            face_driver::FaceMood mood = face_driver::FaceMood::Slow;
-            float oralOpen = 0.0f;
 
             if ((act && act->isClimaxing) || exprLow == "climax" || exprLow == "orgasm") {
                 mood = face_driver::FaceMood::Climax;
@@ -1187,13 +1187,6 @@ static ThreadCallbacks makeThreadCallbacks() {
             } else {
                 mood = face_driver::FaceMood::Slow;
             }
-
-            const uintptr_t skelObj = g_skelMgr.getActorSkelObj(ped);
-            face_driver::updateActor(actorIdx, skelObj, act->isFemale, mood, oralOpen,
-                                     excitement * 0.01f, speed, g_cfg.facialIntensity, exprLayer,
-                                     act->climaxStartMs, g_thread.climaxDurationSec(),
-                                     act->afterglowStartMs, g_thread.afterglowDurationSec(),
-                                     act->stamina, g_cfg.enableClimaxAhegao);
         } else {
             if (!g_cfg.useNativeMood) {
                 face_driver::setEnabled(false);
@@ -1218,19 +1211,30 @@ static ThreadCallbacks makeThreadCallbacks() {
                 float bestScore = 1e30f;
                 float bestPitch = 0.0f, bestYaw = 0.0f;
                 bool  foundTarget = false;
+                const bool isPovMode = (g_cineCam.mode() == CineMode::FirstPersonPOV);
+                const int  povIdx    = isPovMode ? g_cineCam.povActorIdx() : -1;
+                const Vector3 povCamPos = isPovMode ? nat::getFinalRenderedCamCoord() : Vector3{};
                 for (int pi = 0; pi < static_cast<int>(actors.size()); ++pi) {
                     if (pi == actorIdx) continue;
                     Vector3 pEye{}, pFwd{}, pUp{};
                     if (!g_skelMgr.getActorFacePoseWorld(actors[static_cast<size_t>(pi)].ped, pEye, pFwd, pUp)) continue;
-                    const float tP[3] = {pEye.x, pEye.y, pEye.z};
+                    // In First-Person POV, aim at the live POV camera for the POV actor so eye contact
+                    // hits the viewer's lens directly despite the +11.5cm near-plane clearance offset.
+                    const Vector3 tgtEye = (isPovMode && pi == povIdx) ? povCamPos : pEye;
+                    const float tP[3] = {tgtEye.x, tgtEye.y, tgtEye.z};
                     float ecPitch = 0.0f, ecYaw = 0.0f;
                     if (!face_driver::computeAutoEyeContact(hP, hF, hU, tP, ecPitch, ecYaw)) continue;
-                    const float dx = pEye.x - myEye.x;
-                    const float dy = pEye.y - myEye.y;
-                    const float dz = pEye.z - myEye.z;
-                    const float d2 = dx * dx + dy * dy + dz * dz;
-                    // Slight priority bonus for Actor 0 (player) in 3P+ scenes when multiple partners are in view
-                    const float score = (pi == 0) ? (d2 * 0.55f) : d2;
+                    const float dx = tgtEye.x - myEye.x;
+                    const float dy = tgtEye.y - myEye.y;
+                    const float dz = tgtEye.z - myEye.z;
+                    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    const float fwdDot = (dist > 1e-4f)
+                                             ? ((dx * myFwd.x + dy * myFwd.y + dz * myFwd.z) / dist)
+                                             : 0.0f;
+                    // Prefer partners directly in front of the face (high fwdDot) over side-by-side partners,
+                    // with strong priority for Actor 0 (or the active POV actor) in 3P+ scenes.
+                    const bool isPrimary = (isPovMode ? (pi == povIdx) : (pi == 0));
+                    const float score = (1.5f - std::clamp(fwdDot, 0.0f, 1.0f)) * dist * (isPrimary ? 0.35f : 1.0f);
                     if (score < bestScore) {
                         bestScore   = score;
                         bestPitch   = ecPitch;
@@ -1262,12 +1266,24 @@ static ThreadCallbacks makeThreadCallbacks() {
             targetOralJawExtra, exprLayer,
             act ? act->isFemale : true, g_cfg.enableClimaxAhegao,
             act ? act->stamina : 1.0f, climaxProg01);
+        const bool eyeGazeActive = eyeGazeLocked || (act && act->isClimaxing && g_cfg.enableClimaxAhegao);
+        if (wantFaceEngine && actorIdx >= 0 && act) {
+            // Forward resolved smooth eyePitch/eyeYaw (Auto-Eye Contact / scene gaze / climax eye-roll)
+            // directly into FaceEngine's native kDofEyeLookL/R (0x1DD10849 / 0x64495675) Vec2 DOFs!
+            const uintptr_t skelObj = g_skelMgr.getActorSkelObj(ped);
+            face_driver::updateActor(actorIdx, skelObj, act->isFemale, mood, oralOpen,
+                                     excitement * 0.01f, speed, g_cfg.facialIntensity, exprLayer,
+                                     act->climaxStartMs, g_thread.climaxDurationSec(),
+                                     act->afterglowStartMs, g_thread.afterglowDurationSec(),
+                                     act->stamina, g_cfg.enableClimaxAhegao,
+                                     fp.eyeYaw, fp.eyePitch, eyeGazeActive);
+        }
         g_skelMgr.setActorFacial(ped, fp.jawOpen, fp.eyePitch, fp.eyeYaw, fp.blink, fp.brow,
                                  fp.tongueOut, fp.moodDrivesJaw, fp.oralJawExtra,
                                  isOralGiverExpr, isOralReceiver, ptMode, act && act->isKissing,
                                  excitement * 0.01f, act ? act->stamina : 1.0f,
                                  act && act->isClimaxing, act && act->isAfterglow,
-                                 eyeGazeLocked);
+                                 eyeGazeActive);
     };
 
     cb.onPlaySound = [](const std::string& category, Vector3 pos, bool isFemale) {

@@ -31,7 +31,10 @@ namespace face_driver {
 static constexpr int      kMaxActors              = 8;  // must equal skel::kMaxActors (asserted in OStimGTA.cpp)
 static constexpr uint32_t kTrackFacialTranslation = 0x364D3BDBu;  // joaat("facialtranslation")
 static constexpr uint32_t kTrackGenericControl    = 0x2DEEFADDu;  // joaat("genericcontrol")
+static constexpr uint32_t kTrackBoneRotation      = 0x98E1750Cu;  // crFrame bone rotation quaternion (fmt 0)
 static constexpr uint32_t kDofJawVec2             = 0xFFA72C3Eu;  // Vec2 [x, y], negative Y opens jaw
+static constexpr uint32_t kDofEyeLookL            = 0x1DD10849u;  // Vec2 [yaw(+left), pitch(+up)] left eye gaze
+static constexpr uint32_t kDofEyeLookR            = 0x64495675u;  // Vec2 [yaw(+left), pitch(+up)] right eye gaze
 static constexpr uint32_t kFaceEnableControls[2]  = {0xFA019324u, 0x37FA9CFDu};
 static constexpr float    kStageBlendMs           = 450.0f;
 static constexpr float    kPi                     = 3.14159265358979323846f;
@@ -219,6 +222,9 @@ struct ActorFaceParams {
     float     afterglowDurationSec = 7.5f;
     float     stamina01            = 1.0f;
     bool      ahegaoEnabled        = true;
+    float     eyeYaw               = 0.0f;  // -1..1 (+left)
+    float     eyePitch             = 0.0f;  // -1..1 (+up)
+    bool      eyeGazeActive        = false; // true when Auto-Eye Contact, scene gaze, or climax eye-roll owns eyes
     ExprLayer exprPrev{};
     ExprLayer exprCur{};
     uint64_t  exprMs               = 0;
@@ -391,11 +397,12 @@ inline bool computeAutoEyeContact(const float headPos[3],
     const float wDist = 1.0f - smoothstep01((dist - 1.80f) / 1.00f);
     const float w     = wFov * wDist;
 
-    constexpr float kMaxEyeRad = 0.56f;  // ~32 deg natural eyeball glance
+    constexpr float kMaxEyeYawRad   = 0.77f;  // calibrated to GTA VI kDofEyeLookL/R (0.334 -> 0.256 rad)
+    constexpr float kMaxEyePitchRad = 0.51f;  // calibrated to GTA VI kDofEyeLookL/R (0.055 -> 0.028 rad)
     const float yawRad   = std::atan2(leftDot, fwdDot);
     const float pitchRad = std::atan2(upDot, std::sqrt(fwdDot * fwdDot + leftDot * leftDot));
-    outYaw   = std::clamp(yawRad / kMaxEyeRad, -1.0f, 1.0f) * w;
-    outPitch = std::clamp(pitchRad / kMaxEyeRad, -0.90f, 1.0f) * w;
+    outYaw   = std::clamp(yawRad / kMaxEyeYawRad, -0.95f, 0.95f) * w;
+    outPitch = std::clamp(pitchRad / kMaxEyePitchRad, -0.85f, 0.95f) * w;
     return w > 0.01f;
 }
 
@@ -801,7 +808,12 @@ inline bool isValidUserPtr(uintptr_t p) {
 }
 
 // Pure-C SEH inner writer (ZERO C++ destructors inside __try!).
-inline uint32_t writeDofsToFrame(uintptr_t frameProxy, const FacePose& pose, float enableWeight) {
+inline uint32_t writeDofsToFrame(uintptr_t frameProxy,
+                                 const FacePose& pose,
+                                 float enableWeight,
+                                 bool writeEyeGaze = false,
+                                 float eyeYaw = 0.0f,
+                                 float eyePitch = 0.0f) {
     const uintptr_t crFrame = *reinterpret_cast<const uintptr_t*>(frameProxy + 0x20);
     if (!isValidUserPtr(crFrame)) return 0;
 
@@ -836,6 +848,23 @@ inline uint32_t writeDofsToFrame(uintptr_t frameProxy, const FacePose& pose, flo
         } else if (e->format == 4) {
             std::memcpy(dst, &jy, sizeof(float));
             ++written;
+        }
+    }
+
+    // 2b) Native Rockstar FaceEngine Eye Gaze Vec2 DOFs (0x1DD10849 Left, 0x64495675 Right, format 3: [yaw(+right), pitch(+up)])
+    //     Directly drives FB_L_Eyeball / FB_R_Eyeball + natural eyelid follow inside crExpressions::ProcessAll!
+    if (writeEyeGaze || enableWeight < 0.01f) {
+        const float ey = (enableWeight < 0.01f) ? 0.0f : -std::clamp(eyeYaw,   -0.95f, 0.95f);
+        const float ep = (enableWeight < 0.01f) ? 0.0f :  std::clamp(eyePitch, -0.85f, 0.95f);
+        const float eyeVec2[2] = {ey, ep};
+        const uint32_t eyeIds[2] = {kDofEyeLookL, kDofEyeLookR};
+        for (int k = 0; k < 2; ++k) {
+            const CrFrameDofEntry* e = findDof(entries, numEntries, kTrackFacialTranslation, eyeIds[k]);
+            if (e && e->format == 3) {
+                float* dst = reinterpret_cast<float*>(dofValues + static_cast<size_t>(e->dwordOffset) * 4u);
+                std::memcpy(dst, eyeVec2, sizeof(eyeVec2));
+                ++written;
+            }
         }
     }
 
@@ -899,7 +928,7 @@ inline void dispatchExprProcessAll(uintptr_t frameProxy) {
 
         const uint64_t nowMs = GetTickCount64();
         const FacePose pose  = evaluateActorPose(slot, snap, nowMs);
-        const uint32_t dofs  = writeDofsToFrame(frameProxy, pose, 1.0f);
+        const uint32_t dofs  = writeDofsToFrame(frameProxy, pose, 1.0f, snap.eyeGazeActive, snap.eyeYaw, snap.eyePitch);
         slot.hits.fetch_add(1, std::memory_order_relaxed);
         slot.lastDofs.store(dofs, std::memory_order_relaxed);
         return;
@@ -944,7 +973,10 @@ inline void updateActor(int actorIdx,
                         uint64_t afterglowStartMs = 0,
                         float afterglowDurationSec = 7.5f,
                         float stamina01 = 1.0f,
-                        bool ahegaoEnabled = true) {
+                        bool ahegaoEnabled = true,
+                        float eyeYaw = 0.0f,
+                        float eyePitch = 0.0f,
+                        bool eyeGazeActive = false) {
     if (actorIdx < 0 || actorIdx >= kMaxActors) return;
     ActorFaceSlot& slot = g_slots[actorIdx];
 
@@ -973,6 +1005,9 @@ inline void updateActor(int actorIdx,
     p.afterglowDurationSec = std::clamp(afterglowDurationSec, 1.5f, 20.0f);
     p.stamina01            = std::clamp(stamina01, 0.0f, 1.0f);
     p.ahegaoEnabled        = ahegaoEnabled;
+    p.eyeYaw               = std::clamp(eyeYaw, -1.0f, 1.0f);
+    p.eyePitch             = std::clamp(eyePitch, -1.0f, 1.0f);
+    p.eyeGazeActive        = eyeGazeActive;
 
     const ExprLayer newExpr = expr ? *expr : ExprLayer{};
     const float exprT = (nowMs >= p.exprMs) ? static_cast<float>(nowMs - p.exprMs) / kExprUpdateMs : 1.0f;
@@ -1201,8 +1236,13 @@ public:
         if (isOralBias) arousalLid *= 0.35f;  // oral look keeps the eyes more open / gazing up
         tgtBlink = std::max(tgtBlink, arousalLid);
 
-        // Blend Layer 3 gaze with expression eye bias
-        const float gw = std::clamp(chosen.gazeWeight * (1.0f - tgtBlink * 0.65f), 0.0f, 1.0f);
+        // Blend Layer 3 gaze with expression eye bias.
+        // When an explicit look / Auto-Eye Contact target is active, keep full gaze accuracy (1.0)
+        // instead of letting arousal half-lids attenuate eye tracking 25-50% short of the partner's eyes.
+        const bool hasDirectGaze = (std::fabs(clampedLookPitch) > 0.005f || std::fabs(clampedLookYaw) > 0.005f);
+        const float gw = hasDirectGaze
+                             ? 1.0f
+                             : std::clamp(chosen.gazeWeight * (1.0f - tgtBlink * 0.65f), 0.0f, 1.0f);
         float tgtEyePitch = std::clamp(chosen.eyePitch * (1.0f - gw) + clampedLookPitch * gw, -1.0f, 1.0f);
         float tgtEyeYaw   = std::clamp(chosen.eyeYaw * (1.0f - gw) + clampedLookYaw * gw, -1.0f, 1.0f);
         if (isOralBias && std::fabs(clampedLookPitch) < 0.02f) {
