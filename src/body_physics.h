@@ -30,6 +30,7 @@ namespace ostim::skel {
 
 inline std::atomic<bool>  g_enableBodyPhysics{true};
 inline std::atomic<float> g_bodyPhysicsStrength{1.0f};  // 0.0 .. 2.0 (default 1.0)
+inline std::atomic<bool>  g_enableBreathingAndSpasms{true};
 
 enum BodyPhysNode : int {
     kPhysBreastL   = 0,  // SEC_L_Full_Breast (fallback: BM_L_Breast)
@@ -70,8 +71,10 @@ struct BodyPhysNodeState {
 
 struct BodyPhysicsState {
     std::atomic<uintptr_t> skelObj{0};
-    double                 lastSec = 0.0;
-    bool                   init    = false;
+    double                 lastSec       = 0.0;
+    float                  breathPhase   = 0.0f;
+    float                  spasmPhase    = 0.0f;
+    bool                   init          = false;
     BodyPhysNodeState      nodes[kPhysNodeCount];
 };
 
@@ -166,6 +169,77 @@ inline NodeParams paramsForNode(int nodeIdx, bool isMale) {
     }
 }
 
+// Pure helper computing procedural breathing expansion & orgasm spasm velocity/displacement
+// for any soft-tissue node (0=BreastL, 1=BreastR, 2=ButtL, 3=ButtR, 4=BellyMid, 5=BellyLow, 6=Scrotum).
+struct VitalMotion {
+    float breathOutY = 0.0f;  // local outward (+Y) expansion (meters)
+    float breathUpX  = 0.0f;  // local upward (+X for breast/belly) lift (meters)
+    float spasmVelX  = 0.0f;  // parent-local velocity kick X (m/s)
+    float spasmVelY  = 0.0f;  // parent-local velocity kick Y (m/s)
+    float spasmVelZ  = 0.0f;  // parent-local velocity kick Z (m/s)
+};
+
+inline VitalMotion evalBreathingAndSpasm(int nodeIdx,
+                                         float breathPhase,
+                                         float spasmPhase,
+                                         float excitement01,
+                                         float stamina01,
+                                         bool isClimaxing,
+                                         bool isAfterglow,
+                                         float thrustImpulse) {
+    VitalMotion out{};
+    const float exc = std::clamp(excitement01, 0.0f, 1.0f);
+    const float fat = 1.0f - std::clamp(stamina01, 0.0f, 1.0f);
+
+    // Organic asymmetric breathing wave (inhale slightly quicker than exhale)
+    const float rawB = std::sin(breathPhase) + 0.18f * std::sin(2.0f * breathPhase - 0.6f);
+    const float bAmp = (0.35f + 0.65f * exc + 0.45f * fat) * (isAfterglow ? 1.25f : 1.0f);
+
+    if (nodeIdx == kPhysBellyMid || nodeIdx == kPhysBellyLow) {
+        const float bellyScale = (nodeIdx == kPhysBellyMid) ? 0.0052f : 0.0036f;
+        out.breathOutY = rawB * bellyScale * bAmp;
+        out.breathUpX  = rawB * (bellyScale * 0.25f) * bAmp;
+    } else if (nodeIdx == kPhysBreastL || nodeIdx == kPhysBreastR) {
+        // Subtle ribcage rise/fall coupled to breathing
+        out.breathOutY = rawB * 0.0030f * bAmp;
+        out.breathUpX  = rawB * 0.0038f * bAmp;
+    }
+
+    // Orgasm body tremors/shudders (multi-harmonic velocity impulses into spring mass)
+    if (isClimaxing || isAfterglow) {
+        const float sideSign = (nodeIdx == kPhysBreastR || nodeIdx == kPhysButtR) ? -1.0f : 1.0f;
+        const float env = isClimaxing ? 1.0f : 0.22f;
+        const float s1 = std::sin(spasmPhase);
+        const float s2 = std::sin(spasmPhase * 2.17f + sideSign * 0.8f);
+        const float pulse = (0.65f * s1 + 0.35f * s2) * env;
+        if (nodeIdx == kPhysBreastL || nodeIdx == kPhysBreastR) {
+            out.spasmVelX = pulse * 0.14f;
+            out.spasmVelY = pulse * 0.10f;
+            out.spasmVelZ = sideSign * s2 * 0.06f * env;
+        } else if (nodeIdx == kPhysButtL || nodeIdx == kPhysButtR) {
+            out.spasmVelX = pulse * 0.11f;
+            out.spasmVelY = -pulse * 0.09f;
+        } else if (nodeIdx == kPhysBellyMid || nodeIdx == kPhysBellyLow) {
+            out.spasmVelY = pulse * 0.08f;
+        }
+    }
+
+    // Coupled PPA deep-thrust impact impulse (transferred from penetrating partner into glutes/breasts/belly)
+    if (thrustImpulse > 0.01f) {
+        const float imp = std::clamp(thrustImpulse, 0.0f, 1.25f);
+        if (nodeIdx == kPhysButtL || nodeIdx == kPhysButtR) {
+            out.spasmVelY -= imp * 0.28f;  // outward shockwave (-Y is backward/outward on MH_Butt)
+            out.spasmVelX -= imp * 0.12f;
+        } else if (nodeIdx == kPhysBreastL || nodeIdx == kPhysBreastR) {
+            out.spasmVelX += imp * 0.22f;  // upward bounce
+            out.spasmVelY += imp * 0.14f;
+        } else if (nodeIdx == kPhysBellyMid || nodeIdx == kPhysBellyLow) {
+            out.spasmVelY += imp * 0.10f;
+        }
+    }
+    return out;
+}
+
 }  // namespace body_phys_detail
 
 // Runs on the pose thread right after the first guardedSkelUpdate(skelObj).
@@ -195,6 +269,31 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
     math::qrot(actor.qBasis, charDown, gWorldObj);
 
     const bool isMale = actor.penis.isMale;
+    const bool enableVitals = g_enableBreathingAndSpasms.load(std::memory_order_relaxed);
+    const float exc01       = std::clamp(actor.facial.excitement01, 0.0f, 1.0f);
+    const float stam01      = std::clamp(actor.facial.stamina01, 0.0f, 1.0f);
+    const bool  isClimax    = actor.facial.isClimaxing;
+    const bool  isAfterglow = actor.facial.isAfterglow;
+
+    // Consume any coupled PPA deep-thrust impact impulse once per unique frame
+    const float thrustImpulse = (!sameFrame && enableVitals) ? ostim::ppa::consumeThrustImpulse(actorIdx) : 0.0f;
+
+    if (fresh) {
+        st.breathPhase = static_cast<float>(actorIdx) * 1.37f;
+        st.spasmPhase  = static_cast<float>(actorIdx) * 2.11f;
+    } else if (dtTotal > 1e-5f && enableVitals) {
+        const float fatigue = 1.0f - stam01;
+        const float breathHz = isAfterglow ? (0.36f + 0.18f * fatigue)
+                             : isClimax    ? 1.15f
+                                           : (0.28f + 0.38f * exc01 + 0.20f * fatigue);
+        st.breathPhase += dtTotal * breathHz * 6.283185307f;
+        if (st.breathPhase > 628.31853f) st.breathPhase -= 628.31853f;
+
+        const float spasmHz = isClimax ? 3.85f : 2.10f;
+        st.spasmPhase += dtTotal * spasmHz * 6.283185307f;
+        if (st.spasmPhase > 628.31853f) st.spasmPhase -= 628.31853f;
+    }
+
     bool anyModified = false;
 
     for (int i = 0; i < kPhysNodeCount; ++i) {
@@ -301,6 +400,24 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
         math::qrot(parQ, gravOffLocal, gravOffObj);
         const float targetPos[3] = {comObj[0] + gravOffObj[0], comObj[1] + gravOffObj[1], comObj[2] + gravOffObj[2]};
 
+        // Procedural breathing offset + climax shudder / thrust impact velocity impulses
+        body_phys_detail::VitalMotion vm{};
+        if (enableVitals) {
+            vm = body_phys_detail::evalBreathingAndSpasm(
+                i, st.breathPhase, st.spasmPhase, exc01, stam01, isClimax, isAfterglow, thrustImpulse);
+            if (dtTotal > 1e-5f && (vm.spasmVelX != 0.0f || vm.spasmVelY != 0.0f || vm.spasmVelZ != 0.0f)) {
+                const float kickLocal[3] = {vm.spasmVelX, vm.spasmVelY, vm.spasmVelZ};
+                float kickObj[3];
+                math::qrot(parQ, kickLocal, kickObj);
+                const float kickGain = std::min(strength, 1.5f);
+                // Continuous spasms scale with dt; one-shot thrust impulse injects direct velocity step
+                const float kScale = (thrustImpulse > 0.01f) ? (0.45f * kickGain) : (dtTotal * 4.5f * kickGain);
+                ns.massVel[0] += kickObj[0] * kScale;
+                ns.massVel[1] += kickObj[1] * kScale;
+                ns.massVel[2] += kickObj[2] * kScale;
+            }
+        }
+
         // Teleport / stage-transition / first-frame guard.
         const float jumpDx = targetPos[0] - ns.massPos[0];
         const float jumpDy = targetPos[1] - ns.massPos[1];
@@ -360,8 +477,8 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
         if (!std::isfinite(dispLocal[0] + dispLocal[1] + dispLocal[2])) continue;
 
         const float limScale = std::min(1.35f, 0.75f + 0.25f * strength) * morphAmp;
-        const float dx = body_phys_detail::softClamp(dispLocal[0], p.minX * limScale, p.maxX * limScale);
-        const float dy = body_phys_detail::softClamp(dispLocal[1], p.minY * limScale, p.maxY * limScale);
+        const float dx = body_phys_detail::softClamp(dispLocal[0] + vm.breathUpX,  p.minX * limScale, p.maxX * limScale);
+        const float dy = body_phys_detail::softClamp(dispLocal[1] + vm.breathOutY, p.minY * limScale, p.maxY * limScale);
         const float dz = body_phys_detail::softClamp(dispLocal[2], p.minZ * limScale, p.maxZ * limScale);
 
         ns.lastLocalT[0] = dx * p.transShare;

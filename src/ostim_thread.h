@@ -76,6 +76,7 @@ struct ThreadCallbacks {
     std::function<bool(float& outMinZ)>                                            onQuerySceneMinBodyZ;
     std::function<void(Ped ped, const std::vector<SavedCharacterExpr>& exprs)>     onReapplyExprs;
     std::function<void(Ped ped)>                                                   onDeleteSpawnedPed;
+    std::function<void(float playbackSpeed)>                                       onSetPlaybackSpeed;
 };
 
 enum class AutoModeStage : uint8_t {
@@ -100,9 +101,15 @@ struct ThreadActorState {
     float       excitement    = 0.0f;
     float       maxExcitement = 100.0f;
     float       baseExcInc    = 0.0f;
-    int         climaxCount   = 0;
-    bool        isClimaxing   = false;
-    float       climaxTimer   = 0.0f;
+    int         climaxCount      = 0;
+    bool        isClimaxing      = false;
+    float       climaxTimer      = 0.0f;
+    uint64_t    climaxStartMs    = 0;
+    bool        isAfterglow      = false;
+    float       afterglowTimer   = 0.0f;
+    uint64_t    afterglowStartMs = 0;
+    float       stamina          = 1.0f;   // 1.0 = fresh, 0.15 = fatigued
+    bool        hasExplicitLook  = false;  // true when scene JSON explicitly sets lookUp/Down/Left/Right
 
     float            moanCooldown  = 2.0f;
     bool             undressed     = false;
@@ -160,6 +167,8 @@ struct ActorSnapshot {
     float       maxExcitement = 100.0f;
     int         climaxCount   = 0;
     bool        isClimaxing   = false;
+    bool        isAfterglow   = false;
+    float       stamina       = 1.0f;
     bool             undressed     = false;
     ActorAlign       align{};
     int              effectiveSosBend = 0;
@@ -245,6 +254,34 @@ public:
     AutoModeStage autoStage() const { return autoStage_; }
     int speedIndex() const { return speedIdx_; }
     int speedCount() const { return currentNode_ ? std::max(1, static_cast<int>(currentNode_->speeds.size())) : 1; }
+    float climaxDurationSec() const { return climaxDurationSec_; }
+    float afterglowDurationSec() const { return 7.5f; }
+    bool  edgingEnabled() const { return enableEdging_; }
+    int climaxingActorIndex() const {
+        for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+            if (actors_[static_cast<size_t>(i)].isClimaxing) return i;
+        }
+        return -1;
+    }
+    bool isAnyActorClimaxing() const { return climaxingActorIndex() >= 0; }
+    bool isAnyActorAfterglow() const {
+        for (const auto& a : actors_) {
+            if (a.isAfterglow) return true;
+        }
+        return false;
+    }
+    bool isCurrentSceneOral() const {
+        for (const auto& a : actors_) {
+            if (a.isGivingOral || a.isReceivingOral) return true;
+        }
+        return false;
+    }
+    bool isCurrentSceneKiss() const {
+        for (const auto& a : actors_) {
+            if (a.isKissing) return true;
+        }
+        return false;
+    }
     bool autoScaleActors() const { return autoScaleActors_; }
     void setAutoScaleActors(bool enabled) {
         if (autoScaleActors_ == enabled) return;
@@ -287,6 +324,9 @@ public:
         postOrgasmExcitement_        = std::clamp(cfg.postOrgasmExcitement, 0.0f, 80.0f);
         climaxDurationSec_           = std::clamp(cfg.climaxDurationSec, 1.0f, 20.0f);
         useAutoClimaxAnims_          = cfg.useAutoClimaxAnims;
+        enableAfterglow_             = cfg.enableAfterglow;
+        enableEdging_                = cfg.enableEdging;
+        enableClimaxSlowMo_          = cfg.enableClimaxSlowMo;
         endOnPlayerOrgasm_           = cfg.endOnPlayerOrgasm;
         endOnAllOrgasm_              = cfg.endOnAllOrgasm;
         autoSpeedControl_            = cfg.autoSpeedControl;
@@ -502,6 +542,10 @@ public:
 
         // 3. Advance scene & per-actor animation phase + fire timed annotations
         const float playSpeed = currentPlaybackSpeed();
+        if (cb_.onSetPlaybackSpeed && std::fabs(playSpeed - lastPushedPlaySpeed_) > 0.01f) {
+            lastPushedPlaySpeed_ = playSpeed;
+            cb_.onSetPlaybackSpeed(playSpeed);
+        }
         const float prevPhase = phaseSec_;
         phaseSec_ += dtSec * playSpeed;
 
@@ -706,10 +750,13 @@ public:
         ThreadActorState& a = actors_[static_cast<size_t>(actorIdx)];
         if (a.isClimaxing) return;
 
-        a.isClimaxing  = true;
-        a.climaxTimer  = climaxDurationSec_;
-        a.excitement   = 100.0f;
-        a.climaxCount += 1;
+        a.isClimaxing    = true;
+        a.climaxTimer    = climaxDurationSec_;
+        a.climaxStartMs  = GetTickCount64();
+        a.isAfterglow    = false;
+        a.afterglowTimer = 0.0f;
+        a.excitement     = 100.0f;
+        a.climaxCount   += 1;
 
         if (cb_.onPlaySound) {
             cb_.onPlaySound("climax", nat::getEntityCoords(a.ped), a.isFemale);
@@ -1148,6 +1195,10 @@ private:
     float                         postOrgasmExcitement_        = 15.0f;
     float                         climaxDurationSec_           = 5.0f;
     bool                          useAutoClimaxAnims_          = true;
+    bool                          enableAfterglow_             = true;
+    bool                          enableEdging_                = false;
+    bool                          enableClimaxSlowMo_          = false;
+    float                         lastPushedPlaySpeed_         = -1.0f;
     bool                          endOnPlayerOrgasm_           = false;
     bool                          endOnAllOrgasm_              = false;
     bool                          autoSpeedControl_            = true;
@@ -1302,7 +1353,27 @@ private:
     float currentPlaybackSpeed() const {
         if (!currentNode_ || currentNode_->speeds.empty()) return 1.0f;
         const int idx = std::clamp(speedIdx_, 0, static_cast<int>(currentNode_->speeds.size()) - 1);
-        return std::max(0.1f, currentNode_->speeds[static_cast<size_t>(idx)].playbackSpeed);
+        float base = std::max(0.1f, currentNode_->speeds[static_cast<size_t>(idx)].playbackSpeed);
+        if (enableClimaxSlowMo_ && climaxDurationSec_ > 0.25f) {
+            float strongestDilation = 1.0f;
+            for (const ThreadActorState& a : actors_) {
+                if (!a.isClimaxing) continue;
+                const float prog = std::clamp(1.0f - (a.climaxTimer / climaxDurationSec_), 0.0f, 1.0f);
+                // Smooth cinematic time-dilation: ease down to 0.56x over first 18%, hold through peak, ease back over last 35%
+                float w = 1.0f;
+                if (prog < 0.18f) {
+                    const float u = prog / 0.18f;
+                    w = u * u * (3.0f - 2.0f * u);
+                } else if (prog > 0.65f) {
+                    const float u = (1.0f - prog) / 0.35f;
+                    w = u * u * (3.0f - 2.0f * u);
+                }
+                const float mult = 1.0f - 0.44f * std::clamp(w, 0.0f, 1.0f);
+                if (mult < strongestDilation) strongestDilation = mult;
+            }
+            base = std::max(0.15f, base * strongestDilation);
+        }
+        return base;
     }
 
     float currentDisplaySpeed() const {
@@ -1813,9 +1884,11 @@ private:
                 a.roleMoan    = ad.moan;
                 a.roleTalk    = ad.talk;
                 a.roleMuffled = ad.muffled;
-                a.roleExpr    = ad.expressionOverride;
-                a.lookPitch   = std::clamp((ad.lookUp - ad.lookDown) / 90.0f, -1.0f, 1.0f);
-                a.lookYaw     = std::clamp((ad.lookLeft - ad.lookRight) / 90.0f, -1.0f, 1.0f);
+                a.roleExpr        = ad.expressionOverride;
+                a.lookPitch       = std::clamp((ad.lookUp - ad.lookDown) / 90.0f, -1.0f, 1.0f);
+                a.lookYaw         = std::clamp((ad.lookLeft - ad.lookRight) / 90.0f, -1.0f, 1.0f);
+                a.hasExplicitLook = (std::fabs(ad.lookUp - ad.lookDown) > 0.5f ||
+                                     std::fabs(ad.lookLeft - ad.lookRight) > 0.5f);
             }
         }
 
@@ -2341,6 +2414,7 @@ private:
 
             if (a.isClimaxing) {
                 a.climaxTimer -= dtSec;
+                a.stamina      = std::max(0.15f, a.stamina - 0.065f * dtSec);
                 if (a.climaxTimer <= 0.0f) {
                     a.isClimaxing = false;
                     a.climaxTimer = 0.0f;
@@ -2362,17 +2436,44 @@ private:
                             return;
                         }
                     }
+                    if (enableAfterglow_) {
+                        a.isAfterglow      = true;
+                        a.afterglowTimer   = 7.5f;
+                        a.afterglowStartMs = GetTickCount64();
+                    }
                 }
                 continue;
             }
 
+            if (a.isAfterglow) {
+                a.afterglowTimer -= dtSec;
+                a.stamina = std::min(1.0f, a.stamina + 0.048f * dtSec);
+                if (a.afterglowTimer <= 0.0f) {
+                    a.isAfterglow    = false;
+                    a.afterglowTimer = 0.0f;
+                }
+            }
+
+            // Actor stamina / fatigue dynamics: high-speed intense action drains stamina, slow/idle recovers
+            if (a.baseExcInc > 0.0f && dispSpeed >= 1.15f && !a.isAfterglow) {
+                const float drain = (0.011f + 0.014f * std::min(dispSpeed - 1.0f, 1.5f)) * dtSec;
+                a.stamina = std::max(0.15f, a.stamina - drain);
+            } else if (!a.isAfterglow) {
+                const float recov = (a.isIdlePose ? 0.040f : 0.016f) * dtSec;
+                a.stamina = std::min(1.0f, a.stamina + recov);
+            }
+
             if (a.baseExcInc > 0.0f) {
                 const float sexMult = a.isFemale ? femaleExcitementMult_ : maleExcitementMult_;
-                const float gain = a.baseExcInc * speedBoost * 1.6f * sexMult * dtSec;
-                if (a.excitement < a.maxExcitement) {
-                    a.excitement = std::min(a.maxExcitement, a.excitement + gain);
+                // Slight afterglow recovery damping for the first few seconds after orgasm
+                const float glowDamp = a.isAfterglow ? 0.45f : 1.0f;
+                const float gain = a.baseExcInc * speedBoost * 1.6f * sexMult * glowDamp * dtSec;
+                // Edging mode holds arousal right on the brink (96%) until manual climax (P) or edging disabled
+                const float effCap = enableEdging_ ? std::min(a.maxExcitement, 96.0f) : a.maxExcitement;
+                if (a.excitement < effCap) {
+                    a.excitement = std::min(effCap, a.excitement + gain);
                 }
-                if (a.excitement >= 100.0f) {
+                if (!enableEdging_ && a.excitement >= 100.0f) {
                     triggerClimax(i);
                     continue;
                 }
@@ -2386,8 +2487,9 @@ private:
                 a.moanCooldown -= dtSec;
                 if (a.moanCooldown <= 0.0f) {
                     const float arousalFactor = std::clamp(a.excitement / 100.0f, 0.0f, 1.0f);
+                    const float fatigueFactor = 0.88f + 0.16f * a.stamina;  // slightly breathier when tired
                     const float baseInterval  = std::max(1.1f, 5.2f - arousalFactor * 3.4f - dispSpeed * 0.35f);
-                    a.moanCooldown            = baseInterval * moanIntervalScale_ * rng::nextFloat(0.80f, 1.25f);
+                    a.moanCooldown            = baseInterval * fatigueFactor * moanIntervalScale_ * rng::nextFloat(0.80f, 1.25f);
 
                     if (cb_.onPlaySound) {
                         const std::string cat = a.roleMuffled ? "moan_muffled" : "moan";
@@ -2405,6 +2507,8 @@ private:
             std::string expr = "neutral";
             if (a.isClimaxing) {
                 expr = "climax";
+            } else if (a.isAfterglow && a.roleExpr.empty()) {
+                expr = "afterglow";
             } else if (!a.roleExpr.empty()) {
                 expr = a.roleExpr;
             } else if (!a.actionExpr.empty()) {
@@ -2581,6 +2685,8 @@ private:
             as.maxExcitement = a.maxExcitement;
             as.climaxCount   = a.climaxCount;
             as.isClimaxing   = a.isClimaxing;
+            as.isAfterglow   = a.isAfterglow;
+            as.stamina       = a.stamina;
             as.undressed     = a.undressed;
             if (align_ && currentNode_) {
                 as.align = align_->get(comboKey_, currentNode_->id, i);

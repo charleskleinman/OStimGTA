@@ -13,11 +13,13 @@
 
 - **1P, 2P & 3P+ Scenes with Universal Pack Importer:** Supports the base OStimNG scene library plus any OStim Standalone animation pack you add via GitHub link or local `.zip` / `.7z` archive — with transitions, speed tiers, Auto-Mode, pullout/climax, and furniture detection.
 - **Natural Contact & Movement:** Automatic alignment for kissing, oral, handjobs (including two-handed), and penetration; planted feet with leg collision avoidance; fingertip surface alignment for solo and partner touch; natural body deformations and hair floor collision.
-- **Expressive Faces & 3D Sound:** Full facial animation driven by OStim expression profiles and live scene intensity (up to 8 actors at once) paired with directional 3D audio.
+- **Expressive Faces, Orgasm Overhaul & Auto-Eye Contact:** Multi-phase climax animation arcs (onset surge, peak spasms with optional eye-roll, release, and post-orgasm afterglow), organic facial asymmetry, stamina-driven breathing, and automatic partner eye-contact tracking — paired with directional 3D audio.
+- **PPA (Procedural Penis Animations) & Body Physics:** Real-time 3D spring-damper inertia, gravity, smooth arousal-driven erection and afterglow softening, multi-segment spline flex, live penetration-depth/thrust-impact coupling into partner soft tissue, plus procedural chest/belly breathing and orgasm body tremors.
+- **Edging, Climax Slow-Mo & Stamina Pacing:** Optional edging hold at 96% excitement, smooth phase-preserving climax slow-motion, post-orgasm afterglow cooldown, and actor stamina/fatigue pacing.
 - **Appearance, Undressing & Anatomy Menu:** Built-in undressing/redressing, body anatomy customization with presets, and an automatic "Don't get dirty" option that keeps characters clean from ground dirt and smudges — **no `BodyDetails.asi` required**.
 - **Saved Characters (1:1):** Save any NPC you like with their exact look and drop them into any active or new scene.
 - **Smart Scene Search (`K`):** Search by words in any order, filter by category, pack, or scene stage (`First` / `Middle` / `Endings`), and expand multi-step scene sequences inline (`X`).
-- **FreeCam & Camera Controls:** Smooth FreeFly and Orbit FreeCam (`'`) with unrestricted downward pitch, mouse-wheel zoom in normal camera, and AFK idle camera suppression.
+- **Cinematic Camera Director, First-Person POV & FreeCam:** Automatic OStim-style Cinematic Director (`C`) with 6 scene-aware shot archetypes, automatic Orgasm Hero Close-Up cuts, wall-collision avoidance, handheld sway, and First-Person POV attached to any actor's eyes — alongside FreeFly/Orbit FreeCam (`'`), mouse-wheel zoom, and AFK idle camera suppression.
 - **12 UI Languages:** English, Russian, French, German, Italian, Spanish, Portuguese, Polish, Korean, Japanese, Simplified Chinese, and Traditional Chinese — auto-detected from GTA VI or selectable in-game.
 - **In-Game Settings & Keybind Remapping:** 6 settings tabs with live keybind remapping saved to `OStimGTA.ini`.
 - **Full Mod Compatibility:** Works alongside `Kerosene.asi`, `BodyDetails.asi`, `VISF`, `BBC Mods`, and other ViceHook plugins, and survives `Insert` hot-reload.
@@ -58,6 +60,7 @@
 | `;` *(RU `Ж`)* | Toggle **Scene Menu** |
 | `End` | End scene immediately |
 | `'` *(RU `Э`)* | Toggle **FreeCam** (`Tab` / `O` — FreeFly ↔ Orbit; `WASD` / `Space` `E` / `Ctrl` `Q`; `Z`/`X` or `[`/`]` — FOV) |
+| `C` *(RU `С`)* | Cycle **Cinematic Director → First-Person POV (per actor) → Off** (`Tab` / `O` — next cut / switch POV; `[`/`]` or wheel — FOV) |
 | **Mouse Wheel** | Zoom camera in / out |
 | `,` / `.` | Decrease / increase speed |
 | `/` | Open / close **Position Alignment & Angle Editor** |
@@ -105,6 +108,20 @@ See [NOTICE.md](NOTICE.md) for full third-party licenses and credits:
 ---
 
 ## Changelog
+
+### v2.2.0
+- **Facial & Orgasm Overhaul + Auto-Eye Contact:** Reworked climax expressions into a 3-phase physiological arc (Onset Surge → Multi-harmonic Spasm Peak with optional upward eye-roll/ahegao flutter → Release & Melt), added pre-climax edge tension ramp (`78–100%`), post-orgasm `Afterglow` mood (`7.5s`), organic L/R brow/eye/mouth asymmetry, stamina-driven breathing, and automatic partner eye-contact tracking whenever a scene does not specify a fixed gaze target.
+- **PPA (Procedural Penis Animations):** Added a real-time 3D spring-damper and relative-gravity shaft solver across all 6 penis segments (`MH_C_PenisBase..Tip`) with smooth arousal-driven erection and afterglow softening, live penetration depth and axial thrust velocity tracking, traveling base-to-tip climax arterial throbs, scrotum cremaster lift, and deep-thrust impact impulses coupled directly into the partner's soft-tissue `body_physics`.
+- **Procedural Breathing & Orgasm Body Tremors:** Extended `body_physics` with arousal/stamina-driven chest & belly breathing and full-body climax tremor micro-spasms.
+- **Edging Mode, Climax Slow-Motion & Stamina Pacing:** Added optional Edging hold at 96% excitement (with HUD `EDGE` badge), phase-preserving climax slow-motion (`0.56×` at peak without animation jumps), post-orgasm `AFTERGLOW` state, and actor stamina/fatigue pacing.
+- **Cinematic Camera Director & First-Person POV (`C`):** Added an OStim-style automatic camera director featuring 6 context-aware shot archetypes, automatic Orgasm Hero Close-Up cuts, front-3/4 face framing, world-only LOS wall collision pullback, and subtle handheld sway — plus First-Person POV attached to any actor's eyes with forward near-plane clearance, horizon-stabilized roll, and bounded mouse-look glance. All new options and the `C` keybind are configurable in-game across all 12 UI languages.
+
+### v2.2.0 (RU)
+- **Переработка мимики оргазма и авто-контакт глазами:** кульминация теперь проходит 3 физиологические фазы (нарастание → волнообразные спазмы с опциональным закатыванием глаз → расслабление и 7.5-секундное послевкусие `Afterglow`); добавлены нарастающее предкульминационное напряжение (`78–100%`), естественная асимметрия левой/правой половины лица, дыхание от усталости и автоматический зрительный контакт с партнёром, если в сцене не задан фиксированный взгляд.
+- **PPA (Procedural Penis Animations):** добавлен процедурный 3D пружинно-демпферный солвер для всех 6 сегментов (`MH_C_PenisBase..Tip`) с относительной гравитацией, плавной эрекцией от возбуждения и мягким спадом в `Afterglow`, отслеживанием глубины и скорости толчков, бегущей пульсацией во время оргазма, сокращением мошонки и передачей импульсов глубоких толчков в физику мягких тканей партнёра.
+- **Процедурное дыхание и судороги тела при оргазме:** физика тела дополнена дыханием груди и живота (зависит от возбуждения и выносливости) и дрожью тела во время кульминации.
+- **Эджинг, замедление оргазма и выносливость:** добавлены режим удержания возбуждения на 96% (`EDGE`), плавное замедление анимации на пике оргазма без рывков фазы, состояние `AFTERGLOW` и система выносливости актёров.
+- **Кинокамера-режиссёр и вид от 1-го лица (`C`):** добавлена автоматическая кинокамера с 6 типами планов, авто-переключением на крупный план лица при оргазме, обходом стен по LOS-лучам и лёгким дыханием камеры, а также режим вида из глаз любого актёра со стабилизацией горизонта и обзором мышью. Все настройки и клавиша `C` доступны в меню на всех 12 языках.
 
 ### v2.1.5
 - **Strand-Hair Head-Tilt Baldness Fix (enabled by default):** Fixes the bald-spot bug on loose/unpinned strand hair (`smh`) during bent-over, tilted, and inverted head poses — **while keeping full GPU hair physics (`smh_sim`) active**. Injects Frame-N `SKEL_Head`-locked anatomical cranium & occiput shield colliders, positively inflates head capsules with high crown friction and swept-motion damping (while strictly preserving floor collision spheres), and expands the FP16 quantization bounding box (`UpdateBBox`) so loose hanging strands never clamp against box walls. Toggleable in-game under **Settings → General → Hair baldness fix** (`enableHairBaldFix`).

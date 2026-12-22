@@ -162,6 +162,7 @@ struct ActorHudView {
     bool             isFemale    = false;
     float            excitement  = 0.0f;     // 0.0 .. 100.0
     bool             isClimaxing = false;
+    bool             isAfterglow = false;
     bool             isUndressed = false;
     FemaleAppearance femaleApp{};
     MaleAppearance   maleApp{};
@@ -223,21 +224,23 @@ struct KeyHintLabels {
     std::string alignMenu  = "/";
     std::string searchMenu = "K";
     std::string autoMode   = "L";
-    std::string pullout    = "P";
-    std::string toggleHud  = "-";
+    std::string pullout      = "P";
+    std::string toggleHud    = "-";
+    std::string cinematicCam = "C";
 
     static KeyHintLabels fromConfig(const OStimConfig& cfg) {
         KeyHintLabels k;
-        k.menuStart  = OStimConfig::vkToShortLabel(cfg.keyMenuStart);
-        k.endScene   = OStimConfig::vkToShortLabel(cfg.keyEndScene);
-        k.freeCam    = OStimConfig::vkToShortLabel(cfg.keyFreeCam);
-        k.speedDown  = OStimConfig::vkToShortLabel(cfg.keySpeedDown);
-        k.speedUp    = OStimConfig::vkToShortLabel(cfg.keySpeedUp);
-        k.alignMenu  = OStimConfig::vkToShortLabel(cfg.keyAlignMenu);
-        k.searchMenu = OStimConfig::vkToShortLabel(cfg.keySearchMenu);
-        k.autoMode   = OStimConfig::vkToShortLabel(cfg.keyAutoMode);
-        k.pullout    = OStimConfig::vkToShortLabel(cfg.keyPullout);
-        k.toggleHud  = OStimConfig::vkToShortLabel(cfg.keyToggleHud);
+        k.menuStart    = OStimConfig::vkToShortLabel(cfg.keyMenuStart);
+        k.endScene     = OStimConfig::vkToShortLabel(cfg.keyEndScene);
+        k.freeCam      = OStimConfig::vkToShortLabel(cfg.keyFreeCam);
+        k.speedDown    = OStimConfig::vkToShortLabel(cfg.keySpeedDown);
+        k.speedUp      = OStimConfig::vkToShortLabel(cfg.keySpeedUp);
+        k.alignMenu    = OStimConfig::vkToShortLabel(cfg.keyAlignMenu);
+        k.searchMenu   = OStimConfig::vkToShortLabel(cfg.keySearchMenu);
+        k.autoMode     = OStimConfig::vkToShortLabel(cfg.keyAutoMode);
+        k.pullout      = OStimConfig::vkToShortLabel(cfg.keyPullout);
+        k.toggleHud    = OStimConfig::vkToShortLabel(cfg.keyToggleHud);
+        k.cinematicCam = OStimConfig::vkToShortLabel(cfg.keyCinematicCam);
         return k;
     }
 };
@@ -264,6 +267,10 @@ struct UiViewState {
     float       speedMultiplier  = 1.0f;
     bool        autoModeActive   = false;
     bool        freeCamActive    = false;
+    int         cinematicCamMode = 0;   // 0=Off, 1=Director, 2=FirstPersonPOV
+    int         cinematicPovIdx  = 0;
+    std::string cinematicShotTag;
+    bool        edgingActive     = false;
     bool        actorsUndressed  = false;
     bool        hudVisible       = true;
 
@@ -339,6 +346,7 @@ enum class UiCommandType : uint8_t {
     TOGGLE_UNDRESS,
     SWAP_ROLES,
     TOGGLE_FREECAM,
+    TOGGLE_CINEMATIC_CAM,
     TOGGLE_AUTOMODE,
     TRIGGER_PULLOUT,
     SCAN_FURNITURE,
@@ -952,7 +960,7 @@ private:
     static constexpr float kAlignPosSteps[4] = {0.005f, 0.01f, 0.05f, 0.10f};
     static constexpr float kAlignRotSteps[4] = {1.0f,   5.0f,  15.0f, 30.0f};
     static constexpr float kAlignSclSteps[4] = {0.005f, 0.01f, 0.02f, 0.05f};
-    static constexpr int   kSceneQuickActionCount = 11;
+    static constexpr int   kSceneQuickActionCount = 14;
     static constexpr int   kSearchQueryCap        = 64;
     static constexpr int   kSearchQueryMaxLen     = kSearchQueryCap - 1;
     static constexpr int   kRenameBufCap          = 48;
@@ -993,6 +1001,9 @@ private:
             {Str::SetLegIK,            SettingKind::Bool,        &OStimConfig::enableLegIK,             nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetBodyPhysics,      SettingKind::Bool,        &OStimConfig::enableBodyPhysics,       nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetBodyPhysStrength, SettingKind::FloatMult,   nullptr, &OStimConfig::bodyPhysicsStrength,     0.0f,  2.0f, 0.1f},
+            {Str::SetPPA,              SettingKind::Bool,        &OStimConfig::enablePPA,               nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetPPAStrength,      SettingKind::FloatMult,   nullptr, &OStimConfig::ppaStrength,             0.0f,  2.0f, 0.1f},
+            {Str::SetBreathingSpasms,  SettingKind::Bool,        &OStimConfig::enableBreathingAndSpasms,nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetHairBaldFix,      SettingKind::Bool,        &OStimConfig::enableHairBaldFix,       nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetNpcSearchRadius,  SettingKind::FloatMeters, nullptr, &OStimConfig::npcSearchRadius,         4.0f, 40.0f, 2.0f},
             {Str::SetFurnSearchRadius, SettingKind::FloatMeters, nullptr, &OStimConfig::furnitureSearchRadius,   2.0f, 20.0f, 1.0f},
@@ -1015,6 +1026,10 @@ private:
             {Str::SetPostOrgasmExc,    SettingKind::FloatRawPct, nullptr, &OStimConfig::postOrgasmExcitement,    0.0f, 80.0f, 5.0f},
             {Str::SetClimaxDuration,   SettingKind::FloatSec,    nullptr, &OStimConfig::climaxDurationSec,       1.0f, 20.0f, 0.5f},
             {Str::SetAutoClimaxAnims,  SettingKind::Bool,        &OStimConfig::useAutoClimaxAnims,      nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetAfterglow,        SettingKind::Bool,        &OStimConfig::enableAfterglow,         nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetClimaxAhegao,     SettingKind::Bool,        &OStimConfig::enableClimaxAhegao,      nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetEdging,           SettingKind::Bool,        &OStimConfig::enableEdging,            nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetClimaxSlowMo,     SettingKind::Bool,        &OStimConfig::enableClimaxSlowMo,      nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetEndOnPlayerOrgasm,SettingKind::Bool,        &OStimConfig::endOnPlayerOrgasm,       nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetEndOnAllOrgasm,   SettingKind::Bool,        &OStimConfig::endOnAllOrgasm,          nullptr, 0.0f, 0.0f, 0.0f},
         };
@@ -1037,12 +1052,18 @@ private:
             {Str::SetEnableFacial,     SettingKind::Bool,        &OStimConfig::enableFacial,            nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetUseNativeMood,    SettingKind::Bool,        &OStimConfig::useNativeMood,           nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetFacialIntensity,  SettingKind::FloatPct,    nullptr, &OStimConfig::facialIntensity,         0.2f,  1.5f, 0.1f},
+            {Str::SetAutoEyeContact,   SettingKind::Bool,        &OStimConfig::enableAutoEyeContact,    nullptr, 0.0f, 0.0f, 0.0f},
         };
         static const SettingItemDesc kCameraHud[] = {
             {Str::SetFreeCamAutoStart, SettingKind::Bool,        &OStimConfig::freeCamAutoOnStart,      nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetFreeCamOrbit,     SettingKind::Bool,        &OStimConfig::freeCamStartOrbit,       nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetFreeCamSpeed,     SettingKind::FloatSpeed,  nullptr, &OStimConfig::freeCamSpeed,            0.5f, 15.0f, 0.5f},
             {Str::SetFreeCamFov,       SettingKind::FloatDeg,    nullptr, &OStimConfig::freeCamFov,             25.0f,100.0f, 5.0f},
+            {Str::SetCineAutoStart,    SettingKind::Bool,        &OStimConfig::cinematicAutoOnStart,    nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetCineCutInterval,  SettingKind::FloatSec,    nullptr, &OStimConfig::cinematicCutIntervalSec, 3.0f, 30.0f, 1.0f},
+            {Str::SetCineClimaxFocus,  SettingKind::Bool,        &OStimConfig::cinematicClimaxFocus,    nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetCineHandheld,     SettingKind::FloatPct,    nullptr, &OStimConfig::cinematicHandheld,       0.0f,  1.5f, 0.1f},
+            {Str::SetCineWallAvoid,    SettingKind::Bool,        &OStimConfig::cinematicWallAvoid,      nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetShowExcBars,      SettingKind::Bool,        &OStimConfig::showExcitementBars,      nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetMatchBarColor,    SettingKind::Bool,        &OStimConfig::matchBarColorToGender,   nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetShowKeyHints,     SettingKind::Bool,        &OStimConfig::showKeyHints,            nullptr, 0.0f, 0.0f, 0.0f},
@@ -1060,7 +1081,7 @@ private:
     }
 
     // ---- Rebindable keys (KEYBINDS_MENU) ----
-    static constexpr int kKeybindCount = 10;
+    static constexpr int kKeybindCount = 11;
     struct KeybindRow {
         i18n::Str            labelId;
         DWORD OStimConfig::* field;
@@ -1068,16 +1089,17 @@ private:
     static const KeybindRow* keybindRows() {
         using i18n::Str;
         static const KeybindRow rows[kKeybindCount] = {
-            {Str::KbMenuStart,  &OStimConfig::keyMenuStart},
-            {Str::KbEndScene,   &OStimConfig::keyEndScene},
-            {Str::KbFreeCam,    &OStimConfig::keyFreeCam},
-            {Str::KbSpeedDown,  &OStimConfig::keySpeedDown},
-            {Str::KbSpeedUp,    &OStimConfig::keySpeedUp},
-            {Str::KbAlignMenu,  &OStimConfig::keyAlignMenu},
-            {Str::KbSearchMenu, &OStimConfig::keySearchMenu},
-            {Str::KbAutoMode,   &OStimConfig::keyAutoMode},
-            {Str::KbPullout,    &OStimConfig::keyPullout},
-            {Str::KbToggleHud,  &OStimConfig::keyToggleHud},
+            {Str::KbMenuStart,    &OStimConfig::keyMenuStart},
+            {Str::KbEndScene,     &OStimConfig::keyEndScene},
+            {Str::KbFreeCam,      &OStimConfig::keyFreeCam},
+            {Str::KbCinematicCam, &OStimConfig::keyCinematicCam},
+            {Str::KbSpeedDown,    &OStimConfig::keySpeedDown},
+            {Str::KbSpeedUp,      &OStimConfig::keySpeedUp},
+            {Str::KbAlignMenu,    &OStimConfig::keyAlignMenu},
+            {Str::KbSearchMenu,   &OStimConfig::keySearchMenu},
+            {Str::KbAutoMode,     &OStimConfig::keyAutoMode},
+            {Str::KbPullout,      &OStimConfig::keyPullout},
+            {Str::KbToggleHud,    &OStimConfig::keyToggleHud},
         };
         return rows;
     }
@@ -1519,14 +1541,17 @@ private:
             case 2: setPanelLocked(UiPanel::APPEARANCE_MENU); break;
             case 3: setPanelLocked(UiPanel::ACTORS_MENU); break;
             case 5: pushCommand({UiCommandType::TOGGLE_FREECAM}); break;
-            case 6: setPanelLocked(UiPanel::ALIGN_MENU); break;
-            case 7: setPanelLocked(UiPanel::SEARCH_MENU); break;
-            case 8:
+            case 6: pushCommand({UiCommandType::TOGGLE_CINEMATIC_CAM}); break;
+            case 7: setPanelLocked(UiPanel::ALIGN_MENU); break;
+            case 8: setPanelLocked(UiPanel::SEARCH_MENU); break;
+            case 9:
                 pushCommand({UiCommandType::SCAN_FURNITURE});
                 setPanelLocked(UiPanel::FURNITURE_MENU);
                 break;
-            case 9: pushCommand({UiCommandType::TOGGLE_AUTOMODE}); break;
-            case 10:
+            case 10: pushCommand({UiCommandType::TOGGLE_AUTOMODE}); break;
+            case 11: setPanelLocked(UiPanel::SETTINGS_MENU); break;
+            case 12: setPanelLocked(UiPanel::KEYBINDS_MENU); break;
+            case 13:
                 pushCommand({UiCommandType::END_SCENE});
                 panel_ = UiPanel::NONE;
                 updateHighlightedActorLocked();
@@ -2412,7 +2437,7 @@ private:
                       std::max(1, st.actorCount), st.speedIndex + 1, std::max(1, st.speedCount), st.speedMultiplier);
         drawText(metaBuf, x + 0.010f, y + 0.029f, 0.0128f, col::kTextSecondary, 0);
 
-        // Compact right-aligned badges: AutoMode / FreeCam / Furniture
+        // Compact right-aligned badges: AutoMode / FreeCam / Cinematic-POV / Edging / Furniture
         float badgeX = x + w - 0.008f;
         if (st.autoModeActive) {
             constexpr float bw = 0.044f;
@@ -2426,6 +2451,28 @@ private:
             badgeX -= bw;
             drawRect(badgeX, y + 0.027f, bw, 0.018f, 0x3B82F638u);
             drawText(i18n::tr(i18n::Str::BadgeCam), badgeX + bw * 0.5f, y + 0.028f, 0.0120f, col::kAccentBlue, 1);
+            badgeX -= 0.005f;
+        } else if (st.cinematicCamMode != 0) {
+            constexpr float bw = 0.064f;
+            badgeX -= bw;
+            const bool isPov = (st.cinematicCamMode == 2);
+            drawRect(badgeX, y + 0.027f, bw, 0.018f, isPov ? 0xA855F740u : 0xEC489940u);
+            char cb[24];
+            if (isPov) {
+                std::snprintf(cb, sizeof(cb), "%s %d", i18n::tr(i18n::Str::BadgePov), st.cinematicPovIdx + 1);
+            } else if (!st.cinematicShotTag.empty()) {
+                std::snprintf(cb, sizeof(cb), "%s", st.cinematicShotTag.c_str());
+            } else {
+                std::snprintf(cb, sizeof(cb), "%s", i18n::tr(i18n::Str::BadgeCine));
+            }
+            drawText(cb, badgeX + bw * 0.5f, y + 0.028f, 0.0115f, isPov ? col::kAccentPurple : col::kAccentPink, 1);
+            badgeX -= 0.005f;
+        }
+        if (st.edgingActive) {
+            constexpr float bw = 0.048f;
+            badgeX -= bw;
+            drawRect(badgeX, y + 0.027f, bw, 0.018f, 0xF59E0B38u);
+            drawText(i18n::tr(i18n::Str::BadgeEdge), badgeX + bw * 0.5f, y + 0.028f, 0.0115f, col::kAccentAmber, 1);
             badgeX -= 0.005f;
         }
         if (!st.furnitureLabel.empty()) {
@@ -2452,13 +2499,17 @@ private:
                                               : a.label;
             drawText(actorName.c_str(), x + 0.010f, ry + 0.0015f, txtSize, col::kTextPrimary, 0);
 
-            char pctBuf[32];
+            char pctBuf[48];
             if (a.isClimaxing) {
                 std::snprintf(pctBuf, sizeof(pctBuf), "%s %.0f%%", i18n::tr(i18n::Str::ClimaxPeak), pct);
+            } else if (a.isAfterglow) {
+                std::snprintf(pctBuf, sizeof(pctBuf), "%s %.0f%%", i18n::tr(i18n::Str::BadgeAfterglow), pct);
             } else {
                 std::snprintf(pctBuf, sizeof(pctBuf), "%.0f%%", pct);
             }
-            const uint32_t pctCol = (a.isClimaxing || pct >= 90.0f) ? col::kAccentPink : col::kTextSecondary;
+            const uint32_t pctCol = (a.isClimaxing || pct >= 90.0f)
+                                        ? col::kAccentPink
+                                        : (a.isAfterglow ? col::kAccentPurple : col::kTextSecondary);
             drawText(pctBuf, x + w - 0.010f, ry + 0.0015f, txtSize, pctCol, 2);
 
             const float bx = x + 0.010f;
@@ -2481,16 +2532,17 @@ private:
         }
     }
 
-    // Compact 65% Hotkey Strip (Bottom Center) — includes mouse-wheel zoom in both Normal & FreeCam modes
+    // Compact 65% Hotkey Strip (Bottom Center) — includes Cinematic/POV & mouse-wheel zoom
     void drawHotkeyStrip(const UiViewState& st) {
         using i18n::Str;
         using i18n::tr;
         const KeyHintLabels& k = st.keyHints;
-        char strip[320];
+        char strip[352];
         std::snprintf(strip, sizeof(strip),
-                      "[%s] %s  [%s] FreeCam  %s  [%s][%s] %s  [%s] %s  [%s] %s  [%s] %s  [%s] %s  [%s] %s",
+                      "[%s] %s  [%s] FreeCam  [%s] %s  %s  [%s][%s] %s  [%s] %s  [%s] %s  [%s] %s  [%s] %s  [%s] %s",
                       k.menuStart.c_str(), tr(Str::HudMenu),
                       k.freeCam.c_str(),
+                      k.cinematicCam.c_str(), tr(Str::HudCine),
                       tr(Str::HudWheelZoom),
                       k.speedDown.c_str(), k.speedUp.c_str(), tr(Str::HudSpeed),
                       k.alignMenu.c_str(), tr(Str::HudAlign),
@@ -2499,12 +2551,12 @@ private:
                       k.pullout.c_str(), tr(Str::HudPullout),
                       k.endScene.c_str(), tr(Str::HudStop));
 
-        constexpr float w = 0.80f;
+        constexpr float w = 0.88f;
         constexpr float h = 0.028f;
         constexpr float x = 0.5f - w * 0.5f;
         constexpr float y = 0.962f;
         drawFrameBox(x, y, w, h, 0x0D1117CCu, col::kBorder);
-        drawText(strip, 0.5f, y + 0.0060f, 0.0122f, col::kTextSecondary, 1);
+        drawText(strip, 0.5f, y + 0.0060f, 0.0118f, col::kTextSecondary, 1);
     }
 
     // Panel Header Helper
@@ -2775,28 +2827,51 @@ private:
                         rightCol = st.freeCamActive ? col::kAccentGreen : col::kTextDim;
                         break;
                     case 6:
+                        label = tr(Str::SceneCinematicCam);
+                        if (st.cinematicCamMode == 1) {
+                            rightTxt = std::string(tr(Str::BadgeCine)) + " (" + k.cinematicCam + ")";
+                            rightCol = col::kAccentPink;
+                        } else if (st.cinematicCamMode == 2) {
+                            rightTxt = std::string(tr(Str::BadgePov)) + " " + std::to_string(st.cinematicPovIdx + 1) + " (" + k.cinematicCam + ")";
+                            rightCol = col::kAccentPurple;
+                        } else {
+                            rightTxt = std::string(tr(Str::Off)) + " (" + k.cinematicCam + ")";
+                            rightCol = col::kTextDim;
+                        }
+                        break;
+                    case 7:
                         label = tr(Str::SceneAlign);
                         rightTxt = "(" + k.alignMenu + ") ▸";
                         rightCol = col::kAccentBlue;
                         break;
-                    case 7:
+                    case 8:
                         label = tr(Str::SceneSearch);
                         rightTxt = "(" + k.searchMenu + ") ▸";
                         rightCol = col::kAccentPurple;
                         break;
-                    case 8:
+                    case 9:
                         label = tr(Str::SceneFurniture);
                         rightTxt = "▸";
                         rightCol = col::kAccentAmber;
                         break;
-                    case 9:
+                    case 10:
                         label = tr(Str::SceneAutoMode);
                         rightTxt = st.autoModeActive
                                        ? (std::string(tr(Str::On)) + " (" + k.autoMode + ")")
                                        : (std::string(tr(Str::Off)) + " (" + k.autoMode + ")");
                         rightCol = st.autoModeActive ? col::kAccentGreen : col::kTextDim;
                         break;
-                    case 10:
+                    case 11:
+                        label = tr(Str::StartSettings);
+                        rightTxt = "INI ▸";
+                        rightCol = col::kTextSecondary;
+                        break;
+                    case 12:
+                        label = tr(Str::StartKeybinds);
+                        rightTxt = "KEY ▸";
+                        rightCol = col::kAccentTeal;
+                        break;
+                    case 13:
                         label = tr(Str::SceneEnd);
                         rightTxt = "(" + k.endScene + ")";
                         rightCol = col::kAccentRed;

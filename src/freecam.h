@@ -130,6 +130,7 @@ public:
         }
 
         active_ = true;
+        ++initSerial_;
         nat::setFocusPosAndVel(camPos_, Vector3{0.0f, 0.0f, 0.0f});
         hooks::kb_filter::setMode(hooks::kb_filter::getMode() | hooks::kb_filter::FilterMode::FreeCamKeys);
         return true;
@@ -168,7 +169,7 @@ public:
     }
 
     void tick(float dtSec, const Vector3& sceneCenter, bool allowLookInput, bool allowMoveInput,
-              bool allowArrowLook, bool allowQE = true) {
+              bool allowArrowLook, bool allowQE = true, bool perFrameHookActive = false) {
         if (!active_) {
             learnRotationUnits();
             return;
@@ -180,6 +181,26 @@ public:
         if (allowMoveInput &&
             !hooks::kb_filter::hasMode(hooks::kb_filter::getMode(), hooks::kb_filter::FilterMode::FreeCamKeys)) {
             hooks::kb_filter::setMode(hooks::kb_filter::getMode() | hooks::kb_filter::FilterMode::FreeCamKeys);
+        }
+
+        if (perFrameHookActive) {
+            lastCenter_ = sceneCenter;
+            nat::setFocusPosAndVel(camPos_, Vector3{0.0f, 0.0f, 0.0f});
+            if (!verified_ && GetTickCount64() >= verifyAtTick_) {
+                const Vector3 renderedPos = nat::getFinalRenderedCamCoord();
+                const bool renders = nat::isCamRendering(cam_) || (dist3(renderedPos, camPos_) < 2.0f);
+                if (renders) {
+                    verified_ = true;
+                } else {
+                    destroyScriptCam();
+                    if (!tryNextCandidate()) {
+                        disable();
+                        return;
+                    }
+                    ++initSerial_;
+                }
+            }
+            return;
         }
 
         // ---- 1. Mouse look (primary: gameplay cam rot deltas; fallback: GetCursorPos) ----
@@ -347,6 +368,7 @@ public:
     void setOrbit(bool enableOrbit) {
         if (orbit_ == enableOrbit) return;
         orbit_ = enableOrbit;
+        ++initSerial_;
         if (orbit_) {
             // Re-sync spherical coordinates seamlessly from current camPos_ and last sceneCenter_
             const Vector3 pivot{lastCenter_.x, lastCenter_.y, lastCenter_.z + orbitPivotZ_};
@@ -399,11 +421,24 @@ public:
 
     float getSpeed() const { return speed_; }
 
-    bool    isActive() const     { return active_; }
-    bool    isOrbit() const      { return orbit_; }
-    Vector3 getCamPos() const    { return camPos_; }
-    float   getCamYawRad() const { return yawRad_; }
-    float   getCamPitchRad() const { return pitchRad_; }
+    bool     isActive() const       { return active_; }
+    bool     isOrbit() const        { return orbit_; }
+    Cam      camHandle() const      { return cam_; }
+    uint32_t initSerial() const     { return initSerial_; }
+    Vector3  getCamPos() const      { return camPos_; }
+    float    getCamYawRad() const   { return yawRad_; }
+    float    getCamPitchRad() const { return pitchRad_; }
+    float    orbitAzimuth() const   { return orbitAzimuth_; }
+    float    orbitElevation() const { return orbitElevation_; }
+    float    orbitRadius() const    { return orbitRadius_; }
+    float    orbitPivotZ() const    { return orbitPivotZ_; }
+
+    void syncFromPerFrameHook(Vector3 pos, float yawRad, float pitchRad, float fovDeg) {
+        camPos_   = pos;
+        yawRad_   = yawRad;
+        pitchRad_ = pitchRad;
+        fov_      = std::clamp(fovDeg, kMinFov, kMaxFov);
+    }
 
 private:
     // Resolve win32u!NtUserGetAsyncKeyState so ViceHook's MinHook detour on user32!GetAsyncKeyState
@@ -530,6 +565,7 @@ private:
     bool      active_        = false;
     bool      orbit_         = true;
     bool      verified_      = false;
+    uint32_t  initSerial_    = 0;
     Cam       cam_           = -1;
     Hash      candidates_[2] = {};
     int       candidateIdx_  = 0;

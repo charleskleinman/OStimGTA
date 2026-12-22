@@ -43,8 +43,9 @@ struct OStimConfig {
     DWORD keyAlignMenu  = VK_OEM_2;       // '/'
     DWORD keySearchMenu = 'K';            // K (in-scene only)
     DWORD keyAutoMode   = 'L';            // L (in-scene only)
-    DWORD keyPullout    = 'P';            // P (in-scene only)
-    DWORD keyToggleHud  = VK_OEM_MINUS;   // '-'
+    DWORD keyPullout       = 'P';            // P (in-scene only)
+    DWORD keyToggleHud     = VK_OEM_MINUS;   // '-'
+    DWORD keyCinematicCam  = 'C';            // C (in-scene: cycle Director -> POV Actor 0..N -> Off)
 
     // ---- Gameplay ----
     char  language[16]          = "auto"; // "auto", "en", "fr", "de", "it", "es", "pt", "pl", "ru", "ko", "ja", "zh-cn", "zh-tw"
@@ -56,6 +57,9 @@ struct OStimConfig {
     bool  enableLegIK           = true;   // leg IK: planted feet stay planted
     bool  enableBodyPhysics     = true;   // real-time 3D spring-damper + gravity soft-tissue physics (breasts, glutes, belly, scrotum)
     float bodyPhysicsStrength   = 1.0f;   // 0.0 .. 2.0 multiplier for body physics amplitude & gravity sag
+    bool  enablePPA             = true;   // Procedural Penis Animations (3D inertia, arousal erection, spline flex, climax throb, thrust impact)
+    float ppaStrength           = 1.0f;   // 0.0 .. 2.0 multiplier for PPA physics & climax pulses
+    bool  enableBreathingAndSpasms = true; // Procedural chest/belly breathing & orgasm body tremors/spasms
     bool  enableHairBaldFix     = true;   // strand-hair cranium/occiput shield + BBox expansion (prevents head-tilt baldness while keeping full hair physics)
     float npcSearchRadius       = 12.0f;  // meters (4.0 .. 40.0)
     float furnitureSearchRadius = 6.0f;   // meters (2.0 .. 20.0)
@@ -83,6 +87,10 @@ struct OStimConfig {
     float postOrgasmExcitement  = 15.0f;  // 0.0 .. 80.0
     float climaxDurationSec     = 5.0f;   // 1.0 .. 20.0
     bool  useAutoClimaxAnims    = true;
+    bool  enableAfterglow       = true;   // post-orgasm 7.5s dreamy afterglow mood & soft breathing recovery
+    bool  enableClimaxAhegao    = true;   // ecstatic upward eye-roll & subtle tongue peek at orgasm peak
+    bool  enableEdging          = false;  // hold excitement on the brink (96%) until manual climax (P)
+    bool  enableClimaxSlowMo    = false;  // subtle animation time-dilation during climax peak
     bool  endOnPlayerOrgasm     = false;
     bool  endOnAllOrgasm        = false;
 
@@ -104,16 +112,22 @@ struct OStimConfig {
     bool  enableStrokeFoley = true;
 
     // ---- Facial ----
-    bool  enableFacial    = true;
-    bool  useNativeMood   = true;
-    float facialIntensity = 1.0f;   // 0.2 .. 1.5
-    bool  useJsonExpressions = true;  // data\facial expressions\*.json; false = built-in presets only
+    bool  enableFacial         = true;
+    bool  useNativeMood        = true;
+    float facialIntensity      = 1.0f;   // 0.2 .. 1.5
+    bool  useJsonExpressions   = true;   // data\facial expressions\*.json; false = built-in presets only
+    bool  enableAutoEyeContact = true;   // dynamic eye tracking toward closest partner's face
 
     // ---- Camera ----
-    bool  freeCamAutoOnStart = false;
-    bool  freeCamStartOrbit  = false;
-    float freeCamSpeed       = 3.0f;   // m/s (0.5 .. 15.0)
-    float freeCamFov         = 55.0f;  // degrees (25.0 .. 100.0)
+    bool  freeCamAutoOnStart      = false;
+    bool  freeCamStartOrbit       = false;
+    float freeCamSpeed            = 3.0f;   // m/s (0.5 .. 15.0)
+    float freeCamFov              = 55.0f;  // degrees (25.0 .. 100.0)
+    bool  cinematicAutoOnStart    = false;  // auto-start Cinematic Director when scene begins
+    float cinematicCutIntervalSec = 9.0f;   // seconds between automatic cinematic shot cuts (3.0 .. 30.0)
+    bool  cinematicClimaxFocus    = true;   // instant hero close-up cut on orgasm
+    float cinematicHandheld       = 0.70f;  // organic handheld sway strength (0.0 .. 1.5)
+    bool  cinematicWallAvoid      = true;   // LOS wall/geometry pullback for cinematic camera
 
     // ---- HUD ----
     bool  showExcitementBars    = true;
@@ -138,6 +152,9 @@ struct OStimConfig {
         enableLegIK                 = def.enableLegIK;
         enableBodyPhysics           = def.enableBodyPhysics;
         bodyPhysicsStrength         = def.bodyPhysicsStrength;
+        enablePPA                   = def.enablePPA;
+        ppaStrength                 = def.ppaStrength;
+        enableBreathingAndSpasms    = def.enableBreathingAndSpasms;
         npcSearchRadius             = def.npcSearchRadius;
         furnitureSearchRadius       = def.furnitureSearchRadius;
         autoUseFurniture            = def.autoUseFurniture;
@@ -161,6 +178,10 @@ struct OStimConfig {
         postOrgasmExcitement        = def.postOrgasmExcitement;
         climaxDurationSec           = def.climaxDurationSec;
         useAutoClimaxAnims          = def.useAutoClimaxAnims;
+        enableAfterglow             = def.enableAfterglow;
+        enableClimaxAhegao          = def.enableClimaxAhegao;
+        enableEdging                = def.enableEdging;
+        enableClimaxSlowMo          = def.enableClimaxSlowMo;
         endOnPlayerOrgasm           = def.endOnPlayerOrgasm;
         endOnAllOrgasm              = def.endOnAllOrgasm;
 
@@ -183,11 +204,17 @@ struct OStimConfig {
         useNativeMood               = def.useNativeMood;
         facialIntensity             = def.facialIntensity;
         useJsonExpressions          = def.useJsonExpressions;
+        enableAutoEyeContact        = def.enableAutoEyeContact;
 
         freeCamAutoOnStart          = def.freeCamAutoOnStart;
         freeCamStartOrbit           = def.freeCamStartOrbit;
         freeCamSpeed                = def.freeCamSpeed;
         freeCamFov                  = def.freeCamFov;
+        cinematicAutoOnStart        = def.cinematicAutoOnStart;
+        cinematicCutIntervalSec     = def.cinematicCutIntervalSec;
+        cinematicClimaxFocus        = def.cinematicClimaxFocus;
+        cinematicHandheld           = def.cinematicHandheld;
+        cinematicWallAvoid          = def.cinematicWallAvoid;
 
         showExcitementBars          = def.showExcitementBars;
         matchBarColorToGender       = def.matchBarColorToGender;
@@ -495,8 +522,9 @@ struct OStimConfig {
                 else if (key == "KEYALIGNMENU")  keyAlignMenu  = parseVk(val, keyAlignMenu);
                 else if (key == "KEYSEARCHMENU") keySearchMenu = parseVk(val, keySearchMenu);
                 else if (key == "KEYAUTOMODE")   keyAutoMode   = parseVk(val, keyAutoMode);
-                else if (key == "KEYPULLOUT")    keyPullout    = parseVk(val, keyPullout);
-                else if (key == "KEYTOGGLEHUD")  keyToggleHud  = parseVk(val, keyToggleHud);
+                else if (key == "KEYPULLOUT")      keyPullout      = parseVk(val, keyPullout);
+                else if (key == "KEYTOGGLEHUD")    keyToggleHud    = parseVk(val, keyToggleHud);
+                else if (key == "KEYCINEMATICCAM") keyCinematicCam = parseVk(val, keyCinematicCam);
             } else if (section == "GAMEPLAY") {
                 if      (key == "LANGUAGE") {
                     std::string lv = trim(val);
@@ -505,20 +533,23 @@ struct OStimConfig {
                         std::snprintf(language, sizeof(language), "%s", lv.c_str());
                     }
                 }
-                else if (key == "RESETPOSITIONONEND")    resetPositionOnEnd    = parseBool(val, resetPositionOnEnd);
-                else if (key == "AUTOSCALEACTORS")       autoScaleActors       = parseBool(val, autoScaleActors);
-                else if (key == "ENABLECONTACTIK")       enableContactIK       = parseBool(val, enableContactIK);
-                else if (key == "USECONTACTTRACKS")      useContactTracks      = parseBool(val, useContactTracks);
-                else if (key == "ENABLEHEADIK")          enableHeadIK          = parseBool(val, enableHeadIK);
-                else if (key == "ENABLELEGIK")           enableLegIK           = parseBool(val, enableLegIK);
-                else if (key == "ENABLEBODYPHYSICS")     enableBodyPhysics     = parseBool(val, enableBodyPhysics);
-                else if (key == "BODYPHYSICSSTRENGTH")   bodyPhysicsStrength   = parseFloat(val, bodyPhysicsStrength, 0.0f, 2.0f);
-                else if (key == "ENABLEHAIRBALDFIX")     enableHairBaldFix     = parseBool(val, enableHairBaldFix);
-                else if (key == "NPCSEARCHRADIUS")       npcSearchRadius       = parseFloat(val, npcSearchRadius, 4.0f, 40.0f);
-                else if (key == "FURNITURESEARCHRADIUS") furnitureSearchRadius = parseFloat(val, furnitureSearchRadius, 2.0f, 20.0f);
-                else if (key == "AUTOUSEFURNITURE")      autoUseFurniture      = parseBool(val, autoUseFurniture);
-                else if (key == "ENABLEPENETRATIONAIM")  enablePenetrationAim  = parseBool(val, enablePenetrationAim);
-                else if (key == "MAXPARTNERSCALECHANGE") maxPartnerScaleChange = parseFloat(val, maxPartnerScaleChange, 0.0f, 0.25f);
+                else if (key == "RESETPOSITIONONEND")       resetPositionOnEnd       = parseBool(val, resetPositionOnEnd);
+                else if (key == "AUTOSCALEACTORS")          autoScaleActors          = parseBool(val, autoScaleActors);
+                else if (key == "ENABLECONTACTIK")          enableContactIK          = parseBool(val, enableContactIK);
+                else if (key == "USECONTACTTRACKS")         useContactTracks         = parseBool(val, useContactTracks);
+                else if (key == "ENABLEHEADIK")             enableHeadIK             = parseBool(val, enableHeadIK);
+                else if (key == "ENABLELEGIK")              enableLegIK              = parseBool(val, enableLegIK);
+                else if (key == "ENABLEBODYPHYSICS")        enableBodyPhysics        = parseBool(val, enableBodyPhysics);
+                else if (key == "BODYPHYSICSSTRENGTH")      bodyPhysicsStrength      = parseFloat(val, bodyPhysicsStrength, 0.0f, 2.0f);
+                else if (key == "ENABLEPPA")                enablePPA                = parseBool(val, enablePPA);
+                else if (key == "PPASTRENGTH")              ppaStrength              = parseFloat(val, ppaStrength, 0.0f, 2.0f);
+                else if (key == "ENABLEBREATHINGANDSPASMS") enableBreathingAndSpasms = parseBool(val, enableBreathingAndSpasms);
+                else if (key == "ENABLEHAIRBALDFIX")        enableHairBaldFix        = parseBool(val, enableHairBaldFix);
+                else if (key == "NPCSEARCHRADIUS")          npcSearchRadius          = parseFloat(val, npcSearchRadius, 4.0f, 40.0f);
+                else if (key == "FURNITURESEARCHRADIUS")    furnitureSearchRadius    = parseFloat(val, furnitureSearchRadius, 2.0f, 20.0f);
+                else if (key == "AUTOUSEFURNITURE")         autoUseFurniture         = parseBool(val, autoUseFurniture);
+                else if (key == "ENABLEPENETRATIONAIM")     enablePenetrationAim     = parseBool(val, enablePenetrationAim);
+                else if (key == "MAXPARTNERSCALECHANGE")    maxPartnerScaleChange    = parseFloat(val, maxPartnerScaleChange, 0.0f, 0.25f);
                 // Backward-compatible legacy keys from older OStimGTA.ini
                 else if (key == "AUTOUNDRESS")           autoUndress           = parseBool(val, autoUndress);
                 else if (key == "APPLYANATOMY")          applyAnatomy          = parseBool(val, applyAnatomy);
@@ -547,6 +578,10 @@ struct OStimConfig {
                 else if (key == "POSTORGASMEXCITEMENT") postOrgasmExcitement = parseFloat(val, postOrgasmExcitement, 0.0f, 80.0f);
                 else if (key == "CLIMAXDURATIONSEC")    climaxDurationSec    = parseFloat(val, climaxDurationSec, 1.0f, 20.0f);
                 else if (key == "USEAUTOCLIMAXANIMS")   useAutoClimaxAnims   = parseBool(val, useAutoClimaxAnims);
+                else if (key == "ENABLEAFTERGLOW")      enableAfterglow      = parseBool(val, enableAfterglow);
+                else if (key == "ENABLECLIMAXAHEGAO")   enableClimaxAhegao   = parseBool(val, enableClimaxAhegao);
+                else if (key == "ENABLEEDGING")         enableEdging         = parseBool(val, enableEdging);
+                else if (key == "ENABLECLIMAXSLOWMO")   enableClimaxSlowMo   = parseBool(val, enableClimaxSlowMo);
                 else if (key == "ENDONPLAYERORGASM")    endOnPlayerOrgasm    = parseBool(val, endOnPlayerOrgasm);
                 else if (key == "ENDONALLORGASM")       endOnAllOrgasm       = parseBool(val, endOnAllOrgasm);
             } else if (section == "AUTOMODE") {
@@ -565,15 +600,21 @@ struct OStimConfig {
                 else if (key == "MOANINTERVALSCALE") moanIntervalScale = parseFloat(val, moanIntervalScale, 0.3f, 3.0f);
                 else if (key == "ENABLESTROKEFOLEY") enableStrokeFoley = parseBool(val, enableStrokeFoley);
             } else if (section == "FACIAL") {
-                if      (key == "ENABLEFACIAL")    enableFacial    = parseBool(val, enableFacial);
-                else if (key == "USENATIVEMOOD")   useNativeMood   = parseBool(val, useNativeMood);
-                else if (key == "FACIALINTENSITY") facialIntensity = parseFloat(val, facialIntensity, 0.2f, 1.5f);
-                else if (key == "USEJSONEXPRESSIONS") useJsonExpressions = parseBool(val, useJsonExpressions);
+                if      (key == "ENABLEFACIAL")         enableFacial         = parseBool(val, enableFacial);
+                else if (key == "USENATIVEMOOD")        useNativeMood        = parseBool(val, useNativeMood);
+                else if (key == "FACIALINTENSITY")      facialIntensity      = parseFloat(val, facialIntensity, 0.2f, 1.5f);
+                else if (key == "USEJSONEXPRESSIONS")   useJsonExpressions   = parseBool(val, useJsonExpressions);
+                else if (key == "ENABLEAUTOEYECONTACT") enableAutoEyeContact = parseBool(val, enableAutoEyeContact);
             } else if (section == "CAMERA") {
-                if      (key == "FREECAMAUTOONSTART") freeCamAutoOnStart = parseBool(val, freeCamAutoOnStart);
-                else if (key == "FREECAMSTARTORBIT")  freeCamStartOrbit  = parseBool(val, freeCamStartOrbit);
-                else if (key == "FREECAMSPEED")       freeCamSpeed       = parseFloat(val, freeCamSpeed, 0.5f, 15.0f);
-                else if (key == "FREECAMFOV")         freeCamFov         = parseFloat(val, freeCamFov, 25.0f, 100.0f);
+                if      (key == "FREECAMAUTOONSTART")      freeCamAutoOnStart      = parseBool(val, freeCamAutoOnStart);
+                else if (key == "FREECAMSTARTORBIT")       freeCamStartOrbit       = parseBool(val, freeCamStartOrbit);
+                else if (key == "FREECAMSPEED")            freeCamSpeed            = parseFloat(val, freeCamSpeed, 0.5f, 15.0f);
+                else if (key == "FREECAMFOV")              freeCamFov              = parseFloat(val, freeCamFov, 25.0f, 100.0f);
+                else if (key == "CINEMATICAUTOONSTART")    cinematicAutoOnStart    = parseBool(val, cinematicAutoOnStart);
+                else if (key == "CINEMATICCUTINTERVALSEC") cinematicCutIntervalSec = parseFloat(val, cinematicCutIntervalSec, 3.0f, 30.0f);
+                else if (key == "CINEMATICCLIMAXFOCUS")    cinematicClimaxFocus    = parseBool(val, cinematicClimaxFocus);
+                else if (key == "CINEMATICHANDHELD")       cinematicHandheld       = parseFloat(val, cinematicHandheld, 0.0f, 1.5f);
+                else if (key == "CINEMATICWALLAVOID")      cinematicWallAvoid      = parseBool(val, cinematicWallAvoid);
             } else if (section == "HUD") {
                 if      (key == "SHOWEXCITEMENTBARS")    showExcitementBars    = parseBool(val, showExcitementBars);
                 else if (key == "MATCHBARCOLORTOGENDER") matchBarColorToGender = parseBool(val, matchBarColorToGender);
@@ -618,8 +659,9 @@ struct OStimConfig {
         f << "keyAlignMenu="  << vkToIniToken(keyAlignMenu)  << " ; '/' - open 6-DOF Alignment Editor\n";
         f << "keySearchMenu=" << vkToIniToken(keySearchMenu) << " ; K - scene search browser (in-scene)\n";
         f << "keyAutoMode="   << vkToIniToken(keyAutoMode)   << " ; L - toggle Auto-Mode (in-scene)\n";
-        f << "keyPullout="    << vkToIniToken(keyPullout)    << " ; P - pullout / climax action (in-scene)\n";
-        f << "keyToggleHud="  << vkToIniToken(keyToggleHud)  << " ; '-' - toggle HUD overlay\n\n";
+        f << "keyPullout="      << vkToIniToken(keyPullout)      << " ; P - pullout / climax action (in-scene)\n";
+        f << "keyToggleHud="    << vkToIniToken(keyToggleHud)    << " ; '-' - toggle HUD overlay\n";
+        f << "keyCinematicCam=" << vkToIniToken(keyCinematicCam) << " ; C - cycle Cinematic Camera Director / First-Person POV (in-scene)\n\n";
 
         f << "[Gameplay]\n";
         f << "language="              << (language[0] ? language : "auto") << "\n";
@@ -635,6 +677,10 @@ struct OStimConfig {
         f << "enableBodyPhysics="     << bstr(enableBodyPhysics)  << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(bodyPhysicsStrength, 0.0f, 2.0f));
         f << "bodyPhysicsStrength="   << fbuf << "\n";
+        f << "enablePPA="             << bstr(enablePPA)          << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(ppaStrength, 0.0f, 2.0f));
+        f << "ppaStrength="           << fbuf << "\n";
+        f << "enableBreathingAndSpasms=" << bstr(enableBreathingAndSpasms) << "\n";
         f << "enableHairBaldFix="     << bstr(enableHairBaldFix)  << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(npcSearchRadius, 4.0f, 40.0f));
         f << "npcSearchRadius="       << fbuf << "\n";
@@ -678,6 +724,10 @@ struct OStimConfig {
         std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(climaxDurationSec, 1.0f, 20.0f));
         f << "climaxDurationSec="    << fbuf << "\n";
         f << "useAutoClimaxAnims="   << bstr(useAutoClimaxAnims) << "\n";
+        f << "enableAfterglow="      << bstr(enableAfterglow)    << "\n";
+        f << "enableClimaxAhegao="   << bstr(enableClimaxAhegao) << "\n";
+        f << "enableEdging="         << bstr(enableEdging)       << "\n";
+        f << "enableClimaxSlowMo="   << bstr(enableClimaxSlowMo) << "\n";
         f << "endOnPlayerOrgasm="    << bstr(endOnPlayerOrgasm)  << "\n";
         f << "endOnAllOrgasm="       << bstr(endOnAllOrgasm)     << "\n\n";
 
@@ -707,19 +757,27 @@ struct OStimConfig {
         f << "enableStrokeFoley=" << bstr(enableStrokeFoley) << "\n\n";
 
         f << "[Facial]\n";
-        f << "enableFacial="  << bstr(enableFacial)  << "\n";
-        f << "useNativeMood=" << bstr(useNativeMood) << "\n";
+        f << "enableFacial="         << bstr(enableFacial)         << "\n";
+        f << "useNativeMood="        << bstr(useNativeMood)        << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(facialIntensity, 0.2f, 1.5f));
-        f << "facialIntensity=" << fbuf << "\n";
-        f << "useJsonExpressions=" << bstr(useJsonExpressions) << "\n\n";
+        f << "facialIntensity="      << fbuf << "\n";
+        f << "useJsonExpressions="   << bstr(useJsonExpressions)   << "\n";
+        f << "enableAutoEyeContact=" << bstr(enableAutoEyeContact) << "\n\n";
 
         f << "[Camera]\n";
-        f << "freeCamAutoOnStart=" << bstr(freeCamAutoOnStart) << "\n";
-        f << "freeCamStartOrbit="  << bstr(freeCamStartOrbit)  << "\n";
+        f << "freeCamAutoOnStart="      << bstr(freeCamAutoOnStart) << "\n";
+        f << "freeCamStartOrbit="       << bstr(freeCamStartOrbit)  << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(freeCamSpeed, 0.5f, 15.0f));
-        f << "freeCamSpeed=" << fbuf << "\n";
+        f << "freeCamSpeed="            << fbuf << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(freeCamFov, 25.0f, 100.0f));
-        f << "freeCamFov=" << fbuf << "\n\n";
+        f << "freeCamFov="              << fbuf << "\n";
+        f << "cinematicAutoOnStart="    << bstr(cinematicAutoOnStart) << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(cinematicCutIntervalSec, 3.0f, 30.0f));
+        f << "cinematicCutIntervalSec=" << fbuf << "\n";
+        f << "cinematicClimaxFocus="    << bstr(cinematicClimaxFocus) << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(cinematicHandheld, 0.0f, 1.5f));
+        f << "cinematicHandheld="       << fbuf << "\n";
+        f << "cinematicWallAvoid="      << bstr(cinematicWallAvoid) << "\n\n";
 
         f << "[HUD]\n";
         f << "showExcitementBars="    << bstr(showExcitementBars)    << "\n";

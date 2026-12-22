@@ -56,6 +56,8 @@
 #include "ostim_furniture.h"
 #include "ostim_thread.h"
 #include "freecam.h"
+#include "cinematic_cam.h"
+#include "cam_perframe_hook.h"
 #include "saved_characters.h"
 #include "vicepeds_compat.h"
 #include "undress_metaped.h"
@@ -75,6 +77,7 @@ static HMODULE              g_module = nullptr;
 static std::atomic<bool>    g_stopping{false};
 static std::atomic<bool>    g_sceneActive{false};
 static std::atomic<bool>    g_freeCamActive{false};
+static std::atomic<bool>    g_cineCamActive{false};
 static std::atomic<bool>    g_hudVisible{true};
 
 // Atomic copies of configured keybindings for lock-free keyboardHandler / kb_filter access
@@ -89,6 +92,7 @@ struct AtomicKeyMap {
     std::atomic<DWORD> autoMode{'L'};
     std::atomic<DWORD> pullout{'P'};
     std::atomic<DWORD> toggleHud{VK_OEM_MINUS};
+    std::atomic<DWORD> cinematicCam{'C'};
 
     void loadFrom(const OStimConfig& c) {
         menuStart.store(c.keyMenuStart, std::memory_order_relaxed);
@@ -101,6 +105,7 @@ struct AtomicKeyMap {
         autoMode.store(c.keyAutoMode, std::memory_order_relaxed);
         pullout.store(c.keyPullout, std::memory_order_relaxed);
         toggleHud.store(c.keyToggleHud, std::memory_order_relaxed);
+        cinematicCam.store(c.keyCinematicCam, std::memory_order_relaxed);
     }
 };
 
@@ -113,6 +118,8 @@ static std::atomic<bool>      g_menuKeyHoldFired{false};
 // Lightweight hotkey signals from keyboardHandler -> scriptMain
 static std::atomic<bool>    g_sigToggleFreeCamOrbit{false};
 static std::atomic<int>     g_sigFreeCamFovStep{0};
+static std::atomic<bool>    g_sigCineNextShot{false};
+static std::atomic<int>     g_sigCineFovStep{0};
 static std::atomic<bool>    g_sigOpenStartMenu{false};
 static std::atomic<bool>    g_sigToggleAlignMenu{false};
 static std::atomic<bool>    g_sigToggleSearchMenu{false};
@@ -136,6 +143,7 @@ static skel::SkeletonManager        g_skelMgr;
 static OStimThread                  g_thread;
 static FreeCam                      g_freeCam;
 static SceneZoomCam                 g_sceneZoomCam;
+static CinematicCam                 g_cineCam;
 static FacialEngine                 g_facial;
 static face_expr::Library           g_exprLib;
 static face_expr::Director          g_exprDirector;
@@ -244,12 +252,20 @@ static bool kbFilterCustomPred(int vk) {
         if (vk == VK_TAB || vk == 'O' || vk == VK_OEM_4 || vk == VK_OEM_6) return true;
         if (static_cast<DWORD>(vk) == g_keys.freeCam.load(std::memory_order_relaxed)) return true;
     }
+    if (g_cineCamActive.load(std::memory_order_relaxed) &&
+        !hooks::kb_filter::hasMode(mode, hooks::kb_filter::FilterMode::MenuKeys)) {
+        if (vk == VK_TAB || vk == 'O' || vk == VK_OEM_4 || vk == VK_OEM_6 ||
+            static_cast<DWORD>(vk) == g_keys.cinematicCam.load(std::memory_order_relaxed)) {
+            return true;
+        }
+    }
     if (hooks::kb_filter::hasMode(mode, hooks::kb_filter::FilterMode::MenuKeys)) {
         const DWORD k = static_cast<DWORD>(vk);
         if (k == g_keys.menuStart.load(std::memory_order_relaxed) ||
             k == g_keys.alignMenu.load(std::memory_order_relaxed) ||
             k == g_keys.searchMenu.load(std::memory_order_relaxed) ||
             k == g_keys.freeCam.load(std::memory_order_relaxed) ||
+            k == g_keys.cinematicCam.load(std::memory_order_relaxed) ||
             k == g_keys.autoMode.load(std::memory_order_relaxed) ||
             k == g_keys.pullout.load(std::memory_order_relaxed) ||
             k == g_keys.toggleHud.load(std::memory_order_relaxed)) {
@@ -1043,6 +1059,10 @@ static ThreadCallbacks makeThreadCallbacks() {
         }
     };
 
+    cb.onSetPlaybackSpeed = [](float playbackSpeed) {
+        g_skelMgr.setAllActorsSpeed(playbackSpeed);
+    };
+
     cb.onReleaseAnim = [](Ped ped) {
         const auto& actors = g_thread.actors();
         for (int i = 0; i < static_cast<int>(actors.size()) && i < face_driver::kMaxActors; ++i) {
@@ -1158,6 +1178,8 @@ static ThreadCallbacks makeThreadCallbacks() {
                 mood = face_driver::FaceMood::OralReceiver;
             } else if ((act && act->isKissing) || exprLow == "kissing" || exprLow == "kiss") {
                 mood = face_driver::FaceMood::Kiss;
+            } else if ((act && act->isAfterglow) || exprLow == "afterglow") {
+                mood = face_driver::FaceMood::Afterglow;
             } else if (act && act->isIdlePose && excitement < 20.0f) {
                 mood = face_driver::FaceMood::Idle;
             } else if (normSpeed > 0.65f || excitement > 70.0f) {
@@ -1168,7 +1190,10 @@ static ThreadCallbacks makeThreadCallbacks() {
 
             const uintptr_t skelObj = g_skelMgr.getActorSkelObj(ped);
             face_driver::updateActor(actorIdx, skelObj, act->isFemale, mood, oralOpen,
-                                     excitement * 0.01f, speed, g_cfg.facialIntensity, exprLayer);
+                                     excitement * 0.01f, speed, g_cfg.facialIntensity, exprLayer,
+                                     act->climaxStartMs, g_thread.climaxDurationSec(),
+                                     act->afterglowStartMs, g_thread.afterglowDurationSec(),
+                                     act->stamina, g_cfg.enableClimaxAhegao);
         } else {
             if (!g_cfg.useNativeMood) {
                 face_driver::setEnabled(false);
@@ -1178,6 +1203,53 @@ static ThreadCallbacks makeThreadCallbacks() {
             }
         }
 
+        // Auto Partner Eye Contact: organically tracks the best in-FOV partner's eyes when scene JSON
+        // did not author an explicit look offset and actor is not mid-climax or kissing.
+        float effLookPitch  = lookPitch;
+        float effLookYaw    = lookYaw;
+        bool  eyeGazeLocked = (act && act->hasExplicitLook);
+        if (g_cfg.enableAutoEyeContact && act && !act->hasExplicitLook &&
+            !act->isClimaxing && !act->isKissing && actors.size() >= 2) {
+            Vector3 myEye{}, myFwd{}, myUp{};
+            if (g_skelMgr.getActorFacePoseWorld(ped, myEye, myFwd, myUp)) {
+                const float hP[3] = {myEye.x, myEye.y, myEye.z};
+                const float hF[3] = {myFwd.x, myFwd.y, myFwd.z};
+                const float hU[3] = {myUp.x,  myUp.y,  myUp.z};
+                float bestScore = 1e30f;
+                float bestPitch = 0.0f, bestYaw = 0.0f;
+                bool  foundTarget = false;
+                for (int pi = 0; pi < static_cast<int>(actors.size()); ++pi) {
+                    if (pi == actorIdx) continue;
+                    Vector3 pEye{}, pFwd{}, pUp{};
+                    if (!g_skelMgr.getActorFacePoseWorld(actors[static_cast<size_t>(pi)].ped, pEye, pFwd, pUp)) continue;
+                    const float tP[3] = {pEye.x, pEye.y, pEye.z};
+                    float ecPitch = 0.0f, ecYaw = 0.0f;
+                    if (!face_driver::computeAutoEyeContact(hP, hF, hU, tP, ecPitch, ecYaw)) continue;
+                    const float dx = pEye.x - myEye.x;
+                    const float dy = pEye.y - myEye.y;
+                    const float dz = pEye.z - myEye.z;
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    // Slight priority bonus for Actor 0 (player) in 3P+ scenes when multiple partners are in view
+                    const float score = (pi == 0) ? (d2 * 0.55f) : d2;
+                    if (score < bestScore) {
+                        bestScore   = score;
+                        bestPitch   = ecPitch;
+                        bestYaw     = ecYaw;
+                        foundTarget = true;
+                    }
+                }
+                if (foundTarget) {
+                    effLookPitch  = bestPitch;
+                    effLookYaw    = bestYaw;
+                    eyeGazeLocked = true;
+                }
+            }
+        }
+
+        const float climaxProg01 = (act && act->isClimaxing && g_thread.climaxDurationSec() > 0.1f)
+                                       ? std::clamp(1.0f - act->climaxTimer / g_thread.climaxDurationSec(), 0.0f, 1.0f)
+                                       : -1.0f;
+
         const auto ptMode = act ? static_cast<skel::PenisTargetMode>(act->penisTargetMode)
                                 : skel::PenisTargetMode::None;
         const Ped ptPed = (act && act->penisTargetSlot >= 0 && act->penisTargetSlot < static_cast<int>(actors.size()))
@@ -1186,10 +1258,16 @@ static ThreadCallbacks makeThreadCallbacks() {
         g_skelMgr.setActorPenisTarget(ped, ptPed);
         const FacialPoseOut fp = g_facial.updateActor(
             ped, 0.05f, overrideExpr, "", 0.0f,
-            excitement, normSpeed, lookPitch, lookYaw, g_cfg.useNativeMood, wantFaceEngine, targetOralJawExtra, exprLayer);
+            excitement, normSpeed, effLookPitch, effLookYaw, g_cfg.useNativeMood, wantFaceEngine,
+            targetOralJawExtra, exprLayer,
+            act ? act->isFemale : true, g_cfg.enableClimaxAhegao,
+            act ? act->stamina : 1.0f, climaxProg01);
         g_skelMgr.setActorFacial(ped, fp.jawOpen, fp.eyePitch, fp.eyeYaw, fp.blink, fp.brow,
                                  fp.tongueOut, fp.moodDrivesJaw, fp.oralJawExtra,
-                                 isOralGiverExpr, isOralReceiver, ptMode, act && act->isKissing);
+                                 isOralGiverExpr, isOralReceiver, ptMode, act && act->isKissing,
+                                 excitement * 0.01f, act ? act->stamina : 1.0f,
+                                 act && act->isClimaxing, act && act->isAfterglow,
+                                 eyeGazeLocked);
     };
 
     cb.onPlaySound = [](const std::string& category, Vector3 pos, bool isFemale) {
@@ -1516,10 +1594,69 @@ static void updateHeadMarker() {
 // ============================================================================
 //  Scene Start / Stop Helpers
 // ============================================================================
+// Build live world-space actor pose context for Cinematic Camera Director & First-Person POV
+static cine_math::ShotContext buildCineShotContext() {
+    cine_math::ShotContext ctx{};
+    const Vector3 anchor = g_thread.isActive()
+                               ? g_thread.anchorPos()
+                               : nat::getEntityCoords(nat::playerPedId());
+    ctx.sceneCenter     = {anchor.x, anchor.y, anchor.z};
+    ctx.sceneHeadingRad = g_thread.isActive()
+                              ? g_thread.anchorHeadingRad()
+                              : (nat::getEntityHeading(nat::playerPedId()) * FreeCam::kDeg2Rad);
+    if (!g_thread.isActive()) return ctx;
+
+    const auto& actors = g_thread.actors();
+    ctx.actorCount     = std::min(static_cast<int>(actors.size()), 8);
+    ctx.isOral         = g_thread.isCurrentSceneOral();
+    ctx.isKiss         = g_thread.isCurrentSceneKiss();
+    ctx.climaxActorIdx = g_thread.climaxingActorIndex();
+    ctx.anyClimax      = (ctx.climaxActorIdx >= 0);
+    ctx.anyAfterglow   = g_thread.isAnyActorAfterglow();
+    ctx.normSpeed01    = (g_thread.speedCount() > 1)
+                             ? std::clamp(static_cast<float>(g_thread.speedIndex()) /
+                                              static_cast<float>(g_thread.speedCount() - 1),
+                                          0.0f, 1.0f)
+                             : 0.35f;
+    if (ctx.anyClimax && g_thread.climaxDurationSec() > 0.1f) {
+        const auto& ca = actors[static_cast<size_t>(ctx.climaxActorIdx)];
+        ctx.climaxProgress01 = std::clamp(1.0f - ca.climaxTimer / g_thread.climaxDurationSec(), 0.0f, 1.0f);
+    }
+
+    for (int i = 0; i < ctx.actorCount; ++i) {
+        const ThreadActorState& a = actors[static_cast<size_t>(i)];
+        cine_math::ActorPoseBrief& b = ctx.actors[i];
+        b.isFemale    = a.isFemale;
+        b.isClimaxing = a.isClimaxing;
+        b.isAfterglow = a.isAfterglow;
+        Vector3 eye{}, fwd{}, up{}, hip{};
+        if (g_skelMgr.getActorFacePoseWorld(a.ped, eye, fwd, up, &hip)) {
+            b.valid   = true;
+            b.eyePos  = {eye.x, eye.y, eye.z};
+            b.faceFwd = {fwd.x, fwd.y, fwd.z};
+            b.faceUp  = {up.x, up.y, up.z};
+            b.hipPos  = {hip.x, hip.y, hip.z};
+        } else if (nat::doesEntityExist(a.ped)) {
+            const Vector3 p = nat::getEntityCoords(a.ped);
+            const float h   = nat::getEntityHeading(a.ped) * FreeCam::kDeg2Rad;
+            b.valid   = true;
+            b.eyePos  = {p.x, p.y, p.z + 0.62f};
+            b.faceFwd = {-std::sin(h), std::cos(h), 0.0f};
+            b.faceUp  = {0.0f, 0.0f, 1.0f};
+            b.hipPos  = {p.x, p.y, p.z};
+        }
+    }
+    return ctx;
+}
+
 static void stopActiveScene(bool redress) {
     if (g_freeCam.isActive()) {
         g_freeCam.disable();
         g_freeCamActive.store(false, std::memory_order_relaxed);
+    }
+    if (g_cineCam.isActive()) {
+        g_cineCam.stop();
+        g_cineCamActive.store(false, std::memory_order_relaxed);
     }
     if (g_sceneZoomCam.isActive()) {
         g_sceneZoomCam.disable();
@@ -1640,6 +1777,15 @@ static bool startSceneWithPeds(std::vector<Ped> peds, const SceneNode* explicitN
         if (g_freeCam.enable(g_thread.anchorPos(), g_thread.anchorHeadingRad())) {
             g_freeCam.setOrbit(g_cfg.freeCamStartOrbit);
             g_freeCamActive.store(true, std::memory_order_relaxed);
+        }
+    } else if (g_cfg.cinematicAutoOnStart) {
+        if (g_sceneZoomCam.isActive()) {
+            g_sceneZoomCam.disable();
+        }
+        g_freeCam.ensureRotationUnits();
+        g_cineCam.applyConfig(g_cfg);
+        if (g_cineCam.startDirector(buildCineShotContext(), g_freeCam.rotIsDegrees())) {
+            g_cineCamActive.store(true, std::memory_order_relaxed);
         }
     }
 
@@ -1801,6 +1947,7 @@ static void applyAllConfigToEngines() {
     face_driver::setEnabled(g_cfg.enableFacial && g_cfg.useNativeMood && g_exprHookOk);
     g_freeCam.setSpeed(g_cfg.freeCamSpeed);
     g_freeCam.setFov(g_cfg.freeCamFov);
+    g_cineCam.applyConfig(g_cfg);
     skel::g_enablePenetrationAim.store(g_cfg.enablePenetrationAim, std::memory_order_relaxed);
     skel::g_enableContactIK.store(g_cfg.enableContactIK, std::memory_order_relaxed);
     skel::g_useContactTracks.store(g_cfg.useContactTracks, std::memory_order_relaxed);
@@ -1808,6 +1955,9 @@ static void applyAllConfigToEngines() {
     skel::g_enableLegIK.store(g_cfg.enableLegIK, std::memory_order_relaxed);
     skel::g_enableBodyPhysics.store(g_cfg.enableBodyPhysics, std::memory_order_relaxed);
     skel::g_bodyPhysicsStrength.store(std::clamp(g_cfg.bodyPhysicsStrength, 0.0f, 2.0f), std::memory_order_relaxed);
+    skel::g_enableBreathingAndSpasms.store(g_cfg.enableBreathingAndSpasms, std::memory_order_relaxed);
+    ppa::g_enabled.store(g_cfg.enablePPA, std::memory_order_relaxed);
+    ppa::g_strength.store(std::clamp(g_cfg.ppaStrength, 0.0f, 2.0f), std::memory_order_relaxed);
     hair_fix::g_enabled.store(g_cfg.enableHairBaldFix, std::memory_order_relaxed);
 }
 
@@ -1953,6 +2103,10 @@ static void processUiCommands() {
                     g_freeCamActive.store(false, std::memory_order_relaxed);
                     setBanner(i18n::tr(i18n::Str::MsgFreeCamOff), 2000ULL, false);
                 } else {
+                    if (g_cineCam.isActive()) {
+                        g_cineCam.stop();
+                        g_cineCamActive.store(false, std::memory_order_relaxed);
+                    }
                     if (g_sceneZoomCam.isActive()) {
                         g_sceneZoomCam.disable();
                     }
@@ -1976,6 +2130,41 @@ static void processUiCommands() {
                 }
                 syncKbFilterMode();
                 g_viewDirty = true;
+                break;
+
+            case ui::UiCommandType::TOGGLE_CINEMATIC_CAM:
+                if (g_thread.isActive()) {
+                    if (g_freeCam.isActive()) {
+                        g_freeCam.disable();
+                        g_freeCamActive.store(false, std::memory_order_relaxed);
+                    }
+                    if (g_sceneZoomCam.isActive()) {
+                        g_sceneZoomCam.disable();
+                    }
+                    g_freeCam.ensureRotationUnits();
+                    g_cineCam.applyConfig(g_cfg);
+                    const cine_math::ShotContext ctx = buildCineShotContext();
+                    const CineMode nextMode = g_cineCam.cycleMode(ctx, g_freeCam.rotIsDegrees());
+                    g_cineCamActive.store(nextMode != CineMode::Off, std::memory_order_relaxed);
+                    if (nextMode == CineMode::Director) {
+                        g_ui.closeMenu();
+                        setBanner(i18n::tr(i18n::Str::MsgCineDirectorOn), 2800ULL, false);
+                    } else if (nextMode == CineMode::FirstPersonPOV) {
+                        g_ui.closeMenu();
+                        const int pIdx = g_cineCam.povActorIdx();
+                        const auto& actors = g_thread.actors();
+                        const std::string aName = (pIdx >= 0 && pIdx < static_cast<int>(actors.size()))
+                                                      ? actors[static_cast<size_t>(pIdx)].name
+                                                      : ("Actor " + std::to_string(pIdx + 1));
+                        char pb[160];
+                        std::snprintf(pb, sizeof(pb), i18n::tr(i18n::Str::MsgCinePovFmt), aName.c_str());
+                        setBanner(pb, 2800ULL, false);
+                    } else {
+                        setBanner(i18n::tr(i18n::Str::MsgCineOff), 2000ULL, false);
+                    }
+                    syncKbFilterMode();
+                    g_viewDirty = true;
+                }
                 break;
 
             case ui::UiCommandType::TOGGLE_AUTOMODE:
@@ -2092,6 +2281,9 @@ static void processUiCommands() {
                 g_cfg.enableLegIK                 = p.enableLegIK;
                 g_cfg.enableBodyPhysics           = p.enableBodyPhysics;
                 g_cfg.bodyPhysicsStrength         = std::clamp(p.bodyPhysicsStrength, 0.0f, 2.0f);
+                g_cfg.enablePPA                   = p.enablePPA;
+                g_cfg.ppaStrength                 = std::clamp(p.ppaStrength, 0.0f, 2.0f);
+                g_cfg.enableBreathingAndSpasms    = p.enableBreathingAndSpasms;
                 g_cfg.enableHairBaldFix           = p.enableHairBaldFix;
                 g_cfg.npcSearchRadius             = std::clamp(p.npcSearchRadius, 4.0f, 40.0f);
                 g_cfg.furnitureSearchRadius       = std::clamp(p.furnitureSearchRadius, 2.0f, 20.0f);
@@ -2114,6 +2306,10 @@ static void processUiCommands() {
                 g_cfg.postOrgasmExcitement        = std::clamp(p.postOrgasmExcitement, 0.0f, 80.0f);
                 g_cfg.climaxDurationSec           = std::clamp(p.climaxDurationSec, 1.0f, 20.0f);
                 g_cfg.useAutoClimaxAnims          = p.useAutoClimaxAnims;
+                g_cfg.enableAfterglow             = p.enableAfterglow;
+                g_cfg.enableClimaxAhegao          = p.enableClimaxAhegao;
+                g_cfg.enableEdging                = p.enableEdging;
+                g_cfg.enableClimaxSlowMo          = p.enableClimaxSlowMo;
                 g_cfg.endOnPlayerOrgasm           = p.endOnPlayerOrgasm;
                 g_cfg.endOnAllOrgasm              = p.endOnAllOrgasm;
 
@@ -2138,12 +2334,18 @@ static void processUiCommands() {
                 g_cfg.enableFacial                = p.enableFacial;
                 g_cfg.useNativeMood               = p.useNativeMood;
                 g_cfg.facialIntensity             = std::clamp(p.facialIntensity, 0.2f, 1.5f);
+                g_cfg.enableAutoEyeContact        = p.enableAutoEyeContact;
 
                 // Camera
                 g_cfg.freeCamAutoOnStart          = p.freeCamAutoOnStart;
                 g_cfg.freeCamStartOrbit           = p.freeCamStartOrbit;
                 g_cfg.freeCamSpeed                = std::clamp(p.freeCamSpeed, 0.5f, 15.0f);
                 g_cfg.freeCamFov                  = std::clamp(p.freeCamFov, 25.0f, 100.0f);
+                g_cfg.cinematicAutoOnStart        = p.cinematicAutoOnStart;
+                g_cfg.cinematicCutIntervalSec     = std::clamp(p.cinematicCutIntervalSec, 3.0f, 30.0f);
+                g_cfg.cinematicClimaxFocus        = p.cinematicClimaxFocus;
+                g_cfg.cinematicHandheld           = std::clamp(p.cinematicHandheld, 0.0f, 1.5f);
+                g_cfg.cinematicWallAvoid          = p.cinematicWallAvoid;
 
                 // HUD
                 g_cfg.showExcitementBars          = p.showExcitementBars;
@@ -2151,16 +2353,17 @@ static void processUiCommands() {
                 g_cfg.showKeyHints                = p.showKeyHints;
 
                 // Keybinds (KEYBINDS_MENU) — copy then refresh the lock-free atomics used by onKey/kb_filter
-                g_cfg.keyMenuStart  = p.keyMenuStart;
-                g_cfg.keyEndScene   = p.keyEndScene;
-                g_cfg.keyFreeCam    = p.keyFreeCam;
-                g_cfg.keySpeedDown  = p.keySpeedDown;
-                g_cfg.keySpeedUp    = p.keySpeedUp;
-                g_cfg.keyAlignMenu  = p.keyAlignMenu;
-                g_cfg.keySearchMenu = p.keySearchMenu;
-                g_cfg.keyAutoMode   = p.keyAutoMode;
-                g_cfg.keyPullout    = p.keyPullout;
-                g_cfg.keyToggleHud  = p.keyToggleHud;
+                g_cfg.keyMenuStart    = p.keyMenuStart;
+                g_cfg.keyEndScene     = p.keyEndScene;
+                g_cfg.keyFreeCam      = p.keyFreeCam;
+                g_cfg.keyCinematicCam = p.keyCinematicCam;
+                g_cfg.keySpeedDown    = p.keySpeedDown;
+                g_cfg.keySpeedUp      = p.keySpeedUp;
+                g_cfg.keyAlignMenu    = p.keyAlignMenu;
+                g_cfg.keySearchMenu   = p.keySearchMenu;
+                g_cfg.keyAutoMode     = p.keyAutoMode;
+                g_cfg.keyPullout      = p.keyPullout;
+                g_cfg.keyToggleHud    = p.keyToggleHud;
 
                 applyAllConfigToEngines();
 
@@ -2658,6 +2861,10 @@ static void publishUiViewState() {
     v.nearbyAdultNpcCount = g_nearbyAdultNpcCount;
 
     v.freeCamActive    = g_freeCam.isActive();
+    v.cinematicCamMode = static_cast<int>(g_cineCam.mode());
+    v.cinematicPovIdx  = g_cineCam.povActorIdx();
+    v.cinematicShotTag = g_cineCam.currentShotLabel();
+    v.edgingActive     = g_cfg.enableEdging;
     v.hudVisible       = g_hudVisible.load(std::memory_order_relaxed);
     v.settings         = g_cfg;
     v.keyHints         = ui::KeyHintLabels::fromConfig(g_cfg);
@@ -2736,6 +2943,7 @@ static void publishUiViewState() {
             hv.isFemale    = as.isFemale;
             hv.excitement  = as.excitement;
             hv.isClimaxing = as.isClimaxing;
+            hv.isAfterglow = as.isAfterglow;
             hv.isUndressed = as.undressed;
             hv.femaleApp   = as.femaleApp;
             hv.maleApp     = as.maleApp;
@@ -2897,8 +3105,9 @@ static void onKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExten
     const DWORD kAlignMenu  = g_keys.alignMenu.load(std::memory_order_relaxed);
     const DWORD kSearchMenu = g_keys.searchMenu.load(std::memory_order_relaxed);
     const DWORD kAutoMode   = g_keys.autoMode.load(std::memory_order_relaxed);
-    const DWORD kPullout    = g_keys.pullout.load(std::memory_order_relaxed);
-    const DWORD kToggleHud  = g_keys.toggleHud.load(std::memory_order_relaxed);
+    const DWORD kPullout      = g_keys.pullout.load(std::memory_order_relaxed);
+    const DWORD kToggleHud    = g_keys.toggleHud.load(std::memory_order_relaxed);
+    const DWORD kCinematicCam = g_keys.cinematicCam.load(std::memory_order_relaxed);
 
     // ---- 1. Primary Menu / Start / Solo-Hold / RAlt+Dump key (default ';') ----
     if (kMenuStart != 0 && key == kMenuStart) {
@@ -2978,6 +3187,10 @@ static void onKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExten
         g_ui.pushCommand({ui::UiCommandType::TOGGLE_FREECAM});
         return;
     }
+    if (kCinematicCam != 0 && key == kCinematicCam && !wasDownBefore) {
+        g_ui.pushCommand({ui::UiCommandType::TOGGLE_CINEMATIC_CAM});
+        return;
+    }
     if (kSpeedDown != 0 && key == kSpeedDown) {
         g_ui.pushCommand({ui::UiCommandType::SPEED_DELTA, -1});
         return;
@@ -3009,7 +3222,7 @@ static void onKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExten
         return;
     }
 
-    // ---- 4. FreeCam Extra Controls (ONLY when FreeCam ON and Menu CLOSED) ----
+    // ---- 4. FreeCam & Cinematic/POV Extra Controls (ONLY when Menu CLOSED) ----
     if (g_freeCamActive.load(std::memory_order_relaxed) && !menuOpen) {
         if ((key == VK_TAB || key == 'O') && !wasDownBefore) {
             g_sigToggleFreeCamOrbit.store(true, std::memory_order_relaxed);
@@ -3021,6 +3234,19 @@ static void onKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExten
         }
         if (key == VK_OEM_6) {  // ']' -> zoom out (widen FOV)
             g_sigFreeCamFovStep.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    } else if (g_cineCamActive.load(std::memory_order_relaxed) && !menuOpen) {
+        if ((key == VK_TAB || key == 'O') && !wasDownBefore) {
+            g_sigCineNextShot.store(true, std::memory_order_relaxed);
+            return;
+        }
+        if (key == VK_OEM_4) {  // '[' -> narrow FOV
+            g_sigCineFovStep.fetch_sub(1, std::memory_order_relaxed);
+            return;
+        }
+        if (key == VK_OEM_6) {  // ']' -> widen FOV
+            g_sigCineFovStep.fetch_add(1, std::memory_order_relaxed);
             return;
         }
     }
@@ -3063,6 +3289,10 @@ static void scriptMain() {
     g_engineReady            = skel::init(gameBase, g_cfg.allowSignatureResolve);
     if (!g_engineReady && addr::g_resolution.decision == addr::Decision::SignatureResolved) {
         addr::g_resolution.decision = addr::Decision::Refused;  // validation failed: trust none of the addresses
+    }
+    if (g_engineReady) {
+        const bool camHookOk = cam_hook::install(gameBase);
+        logf("CamPerFrameHook: installed=%d (rva=0x%08X)", camHookOk ? 1 : 0, cam_hook::kCamUpdateRva);
     }
     if (g_cfg.dumpSignatureBytes && !g_dllDir.empty()) {
         addr::dumpKnownBytes(gameBase, g_dllDir + "\\OStimGTA_signature_bytes.txt", &skel::skelLog);
@@ -3247,10 +3477,28 @@ static void scriptMain() {
 
         const int fovSteps = g_sigFreeCamFovStep.exchange(0, std::memory_order_relaxed);
         if (fovSteps != 0 && g_freeCam.isActive()) {
+            if (cam_hook::isInstalled()) {
+                cam_hook::g_camHook.fcFovDeltaCenti.fetch_add(fovSteps * 500, std::memory_order_relaxed);
+            }
             g_freeCam.adjustFov(static_cast<float>(fovSteps) * 5.0f);
             char fb[48];
             std::snprintf(fb, sizeof(fb), "FreeCam FOV: %.0f°", g_freeCam.getFov());
             setBanner(fb, 1400ULL, false);
+        }
+
+        if (g_sigCineNextShot.exchange(false, std::memory_order_relaxed)) {
+            if (g_cineCam.isActive() && g_thread.isActive()) {
+                g_cineCam.nextShot(buildCineShotContext());
+                char cb[96];
+                std::snprintf(cb, sizeof(cb), i18n::tr(i18n::Str::MsgCineNextShot), g_cineCam.currentShotLabel());
+                setBanner(cb, 1600ULL, false);
+                g_viewDirty = true;
+            }
+        }
+
+        const int cineFovSteps = g_sigCineFovStep.exchange(0, std::memory_order_relaxed);
+        if (cineFovSteps != 0 && g_cineCam.isActive()) {
+            g_cineCam.adjustFov(static_cast<float>(cineFovSteps) * 4.0f);
         }
 
         // ---- 3. Drain UI Commands FIRST (prevents overwriting fresh settings) ----
@@ -3337,11 +3585,15 @@ static void scriptMain() {
                 faceHits += sep + std::to_string(face_driver::g_slots[i].hits.load(std::memory_order_relaxed));
                 faceDofs += sep + std::to_string(face_driver::g_slots[i].lastDofs.load(std::memory_order_relaxed));
             }
-            logf("FaceEngine: hook=%d hits=(%s) dofs=(%s) faults=%u",
+            logf("FaceEngine: hook=%d hits=(%s) dofs=(%s) faults=%u | CamHook: inst=%d calls=%u writes=%u faults=%u",
                  g_exprHookOk ? 1 : 0,
                  faceHits.c_str(),
                  faceDofs.c_str(),
-                 face_driver::g_faults.load(std::memory_order_relaxed));
+                 face_driver::g_faults.load(std::memory_order_relaxed),
+                 cam_hook::isInstalled() ? 1 : 0,
+                 cam_hook::g_camHook.calls.load(std::memory_order_relaxed),
+                 cam_hook::g_camHook.writes.load(std::memory_order_relaxed),
+                 cam_hook::g_camHook.faults.load(std::memory_order_relaxed));
             int expReady = 2;
             if (skel::g_authDiag.ready.compare_exchange_strong(expReady, 3, std::memory_order_acq_rel)) {
                 std::string unauthStr;
@@ -3408,12 +3660,30 @@ static void scriptMain() {
         const bool menuOpen        = (curPanel != ui::UiPanel::NONE && curPanel != ui::UiPanel::HUD_ONLY);
         const bool typingOrRebind  = g_ui.isTextInputActive() || (g_ui.rebindCaptureIndex() >= 0);
         const int  wheelDelta      = hooks::kb_filter::consumeWheelDelta();
+        const bool camHookActive = cam_hook::isInstalled();
         if (g_freeCam.isActive()) {
+            if (g_cineCam.isActive()) {
+                g_cineCam.stop();
+                g_cineCamActive.store(false, std::memory_order_relaxed);
+            }
             if (g_sceneZoomCam.isActive()) {
                 g_sceneZoomCam.disable();
             }
             if (wheelDelta != 0) {
-                g_freeCam.onWheelDelta(wheelDelta);
+                if (camHookActive) {
+                    cam_hook::g_camHook.fcWheelDelta.fetch_add(wheelDelta, std::memory_order_relaxed);
+                } else {
+                    g_freeCam.onWheelDelta(wheelDelta);
+                }
+            }
+            if (camHookActive && cam_hook::g_camHook.fcOutValid.load(std::memory_order_acquire)) {
+                g_freeCam.syncFromPerFrameHook(
+                    Vector3{cam_hook::g_camHook.fcOutPosX.load(std::memory_order_relaxed),
+                            cam_hook::g_camHook.fcOutPosY.load(std::memory_order_relaxed),
+                            cam_hook::g_camHook.fcOutPosZ.load(std::memory_order_relaxed)},
+                    cam_hook::g_camHook.fcOutYaw.load(std::memory_order_relaxed),
+                    cam_hook::g_camHook.fcOutPitch.load(std::memory_order_relaxed),
+                    cam_hook::g_camHook.fcOutFov.load(std::memory_order_relaxed));
             }
             const bool allowQE = !menuOpen || (curPanel != ui::UiPanel::SEARCH_MENU &&
                                                curPanel != ui::UiPanel::SETTINGS_MENU &&
@@ -3421,8 +3691,55 @@ static void scriptMain() {
                                                curPanel != ui::UiPanel::ACTORS_MENU);
             g_freeCam.tick(dtSec, camCenter, /*allowLookInput=*/true,
                            /*allowMoveInput=*/!typingOrRebind,
-                           /*allowArrowLook=*/!menuOpen, allowQE);
+                           /*allowArrowLook=*/!menuOpen, allowQE, camHookActive);
+            if (camHookActive && g_freeCam.isActive()) {
+                const Vector3 fp = g_freeCam.getCamPos();
+                cam_hook::publishFreeCam(
+                    g_freeCam.camHandle(), g_freeCam.initSerial(), g_freeCam.isOrbit(),
+                    g_freeCam.getSpeed(), g_freeCam.getFov(),
+                    cine_math::Vec3{camCenter.x, camCenter.y, camCenter.z},
+                    /*allowLook=*/true, /*allowMove=*/!typingOrRebind, /*allowArrow=*/!menuOpen, allowQE,
+                    cine_math::Vec3{fp.x, fp.y, fp.z},
+                    g_freeCam.getCamYawRad(), g_freeCam.getCamPitchRad(),
+                    g_freeCam.orbitAzimuth(), g_freeCam.orbitElevation(), g_freeCam.orbitRadius(),
+                    g_freeCam.orbitPivotZ());
+            } else if (camHookActive) {
+                cam_hook::publishOff();
+            }
+        } else if (g_cineCam.isActive()) {
+            if (g_sceneZoomCam.isActive()) {
+                g_sceneZoomCam.disable();
+            }
+            if (!g_thread.isActive()) {
+                g_cineCam.stop();
+                if (camHookActive) cam_hook::publishOff();
+            } else {
+                if (wheelDelta != 0) {
+                    g_cineCam.onWheelDelta(wheelDelta);
+                }
+                const cine_math::ShotContext shotCtx = buildCineShotContext();
+                g_cineCam.tick(dtSec, shotCtx, g_freeCam.rotIsDegrees(),
+                               /*allowLookInput=*/!menuOpen, nat::playerPedId(), camHookActive);
+                if (camHookActive && g_cineCam.isActive()) {
+                    int8_t skelSlots[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+                    const auto& actors = g_thread.actors();
+                    for (int i = 0; i < static_cast<int>(actors.size()) && i < 8; ++i) {
+                        skelSlots[i] = g_skelMgr.getActorSlotIdx(actors[static_cast<size_t>(i)].ped);
+                    }
+                    cam_hook::publishCinematic(
+                        g_cineCam.camHandle(), g_cineCam.mode(), g_cineCam.currentShot(),
+                        g_cineCam.shotStartQpcSec(), g_cineCam.shotSerial(), g_cineCam.shotHardCut(),
+                        g_cineCam.povActorIdx(), g_cineCam.povFovDeg(), g_cineCam.fovOffsetDeg(),
+                        g_cineCam.distMult(), g_cineCam.handheldStrength(), g_cineCam.lastWallMaxDist(),
+                        /*allowLookInput=*/!menuOpen, shotCtx, skelSlots);
+                } else if (camHookActive) {
+                    cam_hook::publishOff();
+                }
+            }
         } else {
+            if (camHookActive) {
+                cam_hook::publishOff();
+            }
             if (!g_sceneZoomCam.isActive()) {
                 g_freeCam.learnRotationUnits();
             }
@@ -3439,6 +3756,7 @@ static void scriptMain() {
             }
         }
         g_freeCamActive.store(g_freeCam.isActive(), std::memory_order_relaxed);
+        g_cineCamActive.store(g_cineCam.isActive(), std::memory_order_relaxed);
 
         // ---- 5b. Update 3D -> 2D head pointer over currently highlighted actor ----
         if (g_thread.isActive()) {
@@ -3514,6 +3832,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
         // Atomically detach persistent trampoline callbacks & wait for inFlight == 0
         SetEnvironmentVariableA("__OSTIMGTA_MENU_OPEN", "0");
         SetEnvironmentVariableA("__OSTIMGTA_SCENE_ACTIVE", "0");
+        ostim::cam_hook::shutdown(ostim::skel::g_base, processTerminating);
         ostim::cloth::shutdown(ostim::skel::g_base, processTerminating);
         ostim::hair_fix::shutdown(ostim::skel::g_base, processTerminating);
         ostim::smh::shutdown(ostim::skel::g_base, processTerminating);
