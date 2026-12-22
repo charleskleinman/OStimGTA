@@ -284,6 +284,7 @@ struct Diagnostics {
 
 inline FloorTargets g_targets;
 inline std::atomic<bool> g_dropBodyColliders{false};  // tested: no effect on strand hair
+inline std::atomic<void (*)(uintptr_t)> g_postCollectHook{nullptr};
 inline Diagnostics  g_diag;
 
 inline void publishTargets(const ActorFloor* items, int count) {
@@ -431,46 +432,46 @@ inline void guardedRecordColliders(uintptr_t comp) {
 
 inline void onAfterHairCollect(uintptr_t comp) {
     guardedRecordColliders(comp);
-    // Zero-overhead fast exit when no OStim scene is active (zero atomic writes, zero fences!)
-    if (g_targets.activeCount.load(std::memory_order_relaxed) <= 0 || diag::off(diag::kHair)) return;
-    g_diag.calls.fetch_add(1u, std::memory_order_relaxed);
-    if (g_diag.faults.load(std::memory_order_relaxed) >= 4u) return;
-
-    ActorFloor snap[kMaxActors];
-    int count = 0;
-    if (!readTargets(snap, count) || count <= 0) return;
-
-    const bool wantTmpl = (g_diag.tmplCaptured.load(std::memory_order_relaxed) == 0);
-    float tmplPos[3] = {0.0f, 0.0f, 0.0f};
-    int hasTmpl   = 0;
-    int matched   = 0;
-    int res       = -1;
-    int vecCnt    = 0;
-    int spaceMode = 0;
-    if (!guardedApplyFloor(comp, snap, count, &matched, &res, &vecCnt, &spaceMode,
-                           wantTmpl ? tmplPos : nullptr, wantTmpl ? &hasTmpl : nullptr)) {
-        g_diag.faults.fetch_add(1u, std::memory_order_relaxed);
-        return;
-    }
-    if (matched) {
-        g_diag.matched.fetch_add(1u, std::memory_order_relaxed);
-        g_diag.lastResult.store(res, std::memory_order_relaxed);
-        g_diag.lastCount.store(vecCnt, std::memory_order_relaxed);
-        if (spaceMode != 0) {
-            g_diag.lastSpaceMode.store(spaceMode, std::memory_order_relaxed);
-        }
-        if (res == static_cast<int>(Result::Added)) {
-            g_diag.added.fetch_add(1u, std::memory_order_relaxed);
-        }
-        if (wantTmpl && hasTmpl) {
-            int exp = 0;
-            if (g_diag.tmplCaptured.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
-                g_diag.firstTmplPos[0] = tmplPos[0];
-                g_diag.firstTmplPos[1] = tmplPos[1];
-                g_diag.firstTmplPos[2] = tmplPos[2];
-                g_diag.tmplCaptured.store(2, std::memory_order_release);
+    if (g_targets.activeCount.load(std::memory_order_relaxed) > 0 && !diag::off(diag::kHair) &&
+        g_diag.faults.load(std::memory_order_relaxed) < 4u) {
+        g_diag.calls.fetch_add(1u, std::memory_order_relaxed);
+        ActorFloor snap[kMaxActors];
+        int count = 0;
+        if (readTargets(snap, count) && count > 0) {
+            const bool wantTmpl = (g_diag.tmplCaptured.load(std::memory_order_relaxed) == 0);
+            float tmplPos[3] = {0.0f, 0.0f, 0.0f};
+            int hasTmpl   = 0;
+            int matched   = 0;
+            int res       = -1;
+            int vecCnt    = 0;
+            int spaceMode = 0;
+            if (!guardedApplyFloor(comp, snap, count, &matched, &res, &vecCnt, &spaceMode,
+                                   wantTmpl ? tmplPos : nullptr, wantTmpl ? &hasTmpl : nullptr)) {
+                g_diag.faults.fetch_add(1u, std::memory_order_relaxed);
+            } else if (matched) {
+                g_diag.matched.fetch_add(1u, std::memory_order_relaxed);
+                g_diag.lastResult.store(res, std::memory_order_relaxed);
+                g_diag.lastCount.store(vecCnt, std::memory_order_relaxed);
+                if (spaceMode != 0) {
+                    g_diag.lastSpaceMode.store(spaceMode, std::memory_order_relaxed);
+                }
+                if (res == static_cast<int>(Result::Added)) {
+                    g_diag.added.fetch_add(1u, std::memory_order_relaxed);
+                }
+                if (wantTmpl && hasTmpl) {
+                    int exp = 0;
+                    if (g_diag.tmplCaptured.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
+                        g_diag.firstTmplPos[0] = tmplPos[0];
+                        g_diag.firstTmplPos[1] = tmplPos[1];
+                        g_diag.firstTmplPos[2] = tmplPos[2];
+                        g_diag.tmplCaptured.store(2, std::memory_order_release);
+                    }
+                }
             }
         }
+    }
+    if (auto* postCb = g_postCollectHook.load(std::memory_order_acquire)) {
+        postCb(comp);
     }
 }
 

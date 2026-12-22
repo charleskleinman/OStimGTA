@@ -407,6 +407,7 @@ enum class Str : uint16_t {
     SetLegIK,
     SetBodyPhysics,
     SetBodyPhysStrength,
+    SetHairBaldFix,
     SetNpcSearchRadius,
     SetFurnSearchRadius,
     SetAutoUseFurniture,
@@ -1249,6 +1250,8 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     {"Body physics", "Physique du corps", "Körperphysik", "Fisica del corpo", "Física corporal", "Física corporal", "Fizyka ciała", "Физика тел", "바디 물리", "ボディ物理", "身体物理", "身體物理"},
     /* SetBodyPhysStrength */
     {"Body physics strength", "Intensité physique corps", "Körperphysik-Stärke", "Intensità fisica corpo", "Intensidad física corp.", "Intensidade física corp.", "Siła fizyki ciała", "Сила физики тел", "바디 물리 강도", "ボディ物理の強さ", "身体物理强度", "身體物理強度"},
+    /* SetHairBaldFix */
+    {"Hair baldness fix", "Correctif cheveux (calvitie)", "Haar-Glatzen-Fix", "Fix calvizie capelli", "Corrección calvicie", "Correção de calvície", "Poprawka łysienia włosów", "Фикс лысины волос", "헤어 탈모 수정", "ヘア禿げ修正", "头发秃顶修复", "頭髮禿頂修復"},
     /* SetNpcSearchRadius */
     {"NPC search radius", "Rayon recherche PNJ", "NPC-Suchradius", "Raggio ricerca NPC", "Radio búsqueda NPC", "Raio de busca NPC", "Promień szukania NPC", "Радиус поиска NPC", "NPC 검색 반경", "NPC検索半径", "NPC搜索半径", "NPC搜尋半徑"},
     /* SetFurnSearchRadius */

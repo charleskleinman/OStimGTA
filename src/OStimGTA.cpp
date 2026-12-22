@@ -1,4 +1,4 @@
-// src/OStimGTA.cpp — OStimGTA.asi (v2.1.0) for Grand Theft Auto VI (1.0.2.1 / VODKA / ViceHook)
+// src/OStimGTA.cpp — OStimGTA.asi (v2.1.5) for Grand Theft Auto VI (1.0.2.1 / VODKA / ViceHook)
 //
 // Architecture:
 //   - Fiber 1 (scriptMain): Config/Graph/Audio/Alignment loading, OStimThread simulation,
@@ -48,6 +48,7 @@
 #include "skeleton_engine.h"
 #include "cloth_pose_hook.h"
 #include "smh_hooks.h"
+#include "hair_bald_fix.h"
 #include <unordered_map>
 #include "json_mini.h"
 #include "ostim_graph.h"
@@ -703,9 +704,10 @@ static bool ensurePoseHookReady() {
         logf("HairCloth: hairClothFix=%d, active mode=%d (0 = hook refused)", g_cfg.hairClothFix,
              cloth::installForEngine(g_cfg.hairClothFix));
     }
-    // Strand-hair bbox/sim hooks (smh_hooks.h): no effect on the pubic hair (a game limitation); being tested on the
-    // head-hair bald patch. Ctrl+Shift+F10 switches them.
-    // Not installed: the head-hair bald patch is visible outside scenes too (vanilla game, 2026-12-18).
+    // Strand-hair head-tilt baldness fixer (ShieldStrong physics mode — keeps GPU smh_sim active).
+    const bool hairBaldFixOk = hair_fix::install(skel::g_base);
+    logf("HairBaldFix (ShieldStrong): installed=%d enabled=%d",
+         hairBaldFixOk ? 1 : 0, g_cfg.enableHairBaldFix ? 1 : 0);
     return true;
 }
 
@@ -1793,6 +1795,7 @@ static void applyAllConfigToEngines() {
     skel::g_enableLegIK.store(g_cfg.enableLegIK, std::memory_order_relaxed);
     skel::g_enableBodyPhysics.store(g_cfg.enableBodyPhysics, std::memory_order_relaxed);
     skel::g_bodyPhysicsStrength.store(std::clamp(g_cfg.bodyPhysicsStrength, 0.0f, 2.0f), std::memory_order_relaxed);
+    hair_fix::g_enabled.store(g_cfg.enableHairBaldFix, std::memory_order_relaxed);
 }
 
 // ============================================================================
@@ -2050,6 +2053,7 @@ static void processUiCommands() {
                 g_cfg.enableLegIK                 = p.enableLegIK;
                 g_cfg.enableBodyPhysics           = p.enableBodyPhysics;
                 g_cfg.bodyPhysicsStrength         = std::clamp(p.bodyPhysicsStrength, 0.0f, 2.0f);
+                g_cfg.enableHairBaldFix           = p.enableHairBaldFix;
                 g_cfg.npcSearchRadius             = std::clamp(p.npcSearchRadius, 4.0f, 40.0f);
                 g_cfg.furnitureSearchRadius       = std::clamp(p.furnitureSearchRadius, 2.0f, 20.0f);
                 g_cfg.autoUseFurniture            = p.autoUseFurniture;
@@ -3010,7 +3014,7 @@ static void scriptMain() {
     applyAllConfigToEngines();
 
     const auto& ls = g_graph.loadStats();
-    logf("OStimGTA v2.1.0 initialized: ver=%u base=0x%llX engineOk=%d kbFilter=%d dataDir='%s' "
+    logf("OStimGTA v2.1.5 initialized: ver=%u base=0x%llX engineOk=%d kbFilter=%d dataDir='%s' "
          "scenes=%zu(playable=%zu) actions=%zu anims=%zu(manifest=%zu disk=%zu missing=%zu) trans=%zu audio=%d(%zu wavs)",
          getGameVersion(),
          static_cast<unsigned long long>(gameBase),
@@ -3064,6 +3068,7 @@ static void scriptMain() {
 
     while (!g_stopping.load(std::memory_order_relaxed)) {
         WAIT(0);
+        hair_fix::g_frameStamp.fetch_add(1u, std::memory_order_relaxed);
 
         const double    nowSec = skel::math::qpcSeconds();
         const float     dtSec  = std::clamp(static_cast<float>(nowSec - lastTickSec), 0.0005f, 0.10f);
@@ -3199,6 +3204,7 @@ static void scriptMain() {
                  hasTmpl ? hair::g_diag.firstTmplPos[2] : 0.0f);
             cloth::logDiagnostics([](const char* line) { logf("%s", line); });
             smh::logDiagnostics([](const char* line) { logf("%s", line); });
+            hair_fix::logDiagnostics([](const char* line) { logf("%s", line); });
             logf("LegAvoid: calls=%u pen=%u hits=%u maxPenMm=%d maxExcessMm=%d maxPushMm=%d | contactWin=%u maxGainPct=%d",
                  skel::bodyik::g_legAvoidCalls.load(), skel::bodyik::g_legAvoidPen.load(), skel::bodyik::g_legAvoidHits.load(),
                  skel::bodyik::g_legAvoidMaxPenMm.exchange(0), skel::bodyik::g_legAvoidMaxExcessMm.exchange(0),
@@ -3395,6 +3401,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
         SetEnvironmentVariableA("__OSTIMGTA_MENU_OPEN", "0");
         SetEnvironmentVariableA("__OSTIMGTA_SCENE_ACTIVE", "0");
         ostim::cloth::shutdown(ostim::skel::g_base, processTerminating);
+        ostim::hair_fix::shutdown(ostim::skel::g_base, processTerminating);
         ostim::smh::shutdown(ostim::skel::g_base, processTerminating);
         ostim::skel::shutdown(processTerminating);
         ostim::face_driver::resetHardForUnload();
