@@ -34,6 +34,7 @@ constexpr uint64_t IS_PED_DEAD_OR_DYING                  = 0x7736AFC7CCE82124ull
 constexpr uint64_t GET_PED_NEARBY_PEDS                   = 0x8173B594DC070A03ull;
 constexpr uint64_t GET_ENTITY_MODEL                      = 0x6DEF2C9A2589560Cull;
 constexpr uint64_t SET_ENTITY_VISIBLE                    = 0x37B27ED0E86B4B03ull;
+constexpr uint64_t IS_ENTITY_VISIBLE                     = 0x805BFB3500369134ull;
 constexpr uint64_t IS_MODEL_A_PED                        = 0x292E82253C0F6216ull;
 constexpr uint64_t REQUEST_MODEL                         = 0x9DB903CF05D701C5ull;
 constexpr uint64_t HAS_MODEL_LOADED                      = 0x622A2E49ED7C4747ull;
@@ -259,6 +260,10 @@ inline uint64_t getEntityModel(Entity e) {
 }
 inline void setEntityVisible(Entity e, bool toggle) {
     if (e.valid()) vh::invoke<void>(nid::SET_ENTITY_VISIBLE, e, toggle ? TRUE : FALSE);
+}
+inline bool isEntityVisible(Entity e) {
+    if (!e.valid()) return false;
+    return nativeExists(nid::IS_ENTITY_VISIBLE) ? (vh::invoke<BOOL>(nid::IS_ENTITY_VISIBLE, e) != FALSE) : true;
 }
 inline bool isModelAPed(uint64_t model) {
     if (!model) return false;
@@ -626,6 +631,10 @@ namespace safety {
 // Minimum bounding-box height (meters) for an adult human ped.
 constexpr float kMinAdultHeightMeters = 1.42f;
 
+// Optional hook registered by vicepeds_compat.h to validate custom imported character models
+// against list.txt height and adult-name rules. Returns false to block non-adult models.
+inline bool (*g_customModelSafetyCheck)(uint64_t modelKey, float* outHeight) = nullptr;
+
 // Rejects any model name containing minor/child/teen/infant/animal indicators.
 inline bool isAdultModelName(const char* rawName) {
     if (!rawName || !*rawName) return false;
@@ -651,6 +660,16 @@ inline bool isAdultLivingHumanPed(Ped ped, float* outHeight = nullptr) {
     if (!nat::isPedHuman(ped)) return false;
     if (nat::isPedDeadOrDying(ped)) return false;
 
+    const uint64_t mk = nat::getEntityModel(ped);
+    if (g_customModelSafetyCheck && mk) {
+        float customH = 0.0f;
+        if (!g_customModelSafetyCheck(mk, &customH)) {
+            if (outHeight && customH > 0.0f) *outHeight = customH;
+            return false;
+        }
+        if (outHeight && customH > 0.1f) *outHeight = customH;
+    }
+
     // Player characters (Lucia / Jason) are verified adult protagonists.
     if (nat::isPedAPlayer(ped)) {
         if (outHeight) *outHeight = 1.75f;
@@ -658,7 +677,6 @@ inline bool isAdultLivingHumanPed(Ped ped, float* outHeight = nullptr) {
     }
 
     // Check model bounding-box height via 16-byte aligned GET_MODEL_DIMENSIONS.
-    const uint64_t mk = nat::getEntityModel(ped);
     if (!mk) return false;
     Vector3 lo{}, hi{};
     if (nat::getModelDimensions(mk, lo, hi)) {

@@ -57,6 +57,7 @@
 #include "ostim_thread.h"
 #include "freecam.h"
 #include "saved_characters.h"
+#include "vicepeds_compat.h"
 #include "undress_metaped.h"
 #include "facial_engine.h"
 #include "facial_expressions.h"
@@ -563,6 +564,7 @@ static std::vector<NearbyNpcCandidate> gatherNearbyAdultNpcs(float maxRadius = 1
 
     nat::forEachNearbyPed(player, [&](Entity e) {
         if (e == player) return;
+        if (!nat::isEntityVisible(e)) return;  // Skip hidden/invisible peds (e.g. VicePeds's tucked-away original protagonist)
         if (!safety::isAdultLivingHumanPed(e)) return;
         const Vector3 cPos = nat::getEntityCoords(e);
         const float dx = cPos.x - pPos.x;
@@ -574,7 +576,7 @@ static std::vector<NearbyNpcCandidate> gatherNearbyAdultNpcs(float maxRadius = 1
             c.ped      = e;
             c.distSq   = d2;
             c.dist     = std::sqrt(d2);
-            c.isFemale = !nat::isPedMale(e);
+            c.isFemale = vicepeds::isPedFemaleSmart(e);
             out.push_back(c);
         }
     });
@@ -673,7 +675,7 @@ static const SceneNode* pickBestStartNode(const std::vector<Ped>& peds, const st
     std::vector<bool> isFemales;
     isFemales.reserve(peds.size());
     for (const Ped& p : peds) {
-        isFemales.push_back(!nat::isPedMale(p));
+        isFemales.push_back(vicepeds::isPedFemaleSmart(p));
     }
     return pickBestStartNodeBySexes(isFemales, furnType);
 }
@@ -1054,14 +1056,25 @@ static ThreadCallbacks makeThreadCallbacks() {
         g_exprDirector.clearActor(ped);
     };
 
+    static bool s_vpUndressWarnedThisScene = false;
     cb.onUndress = [](Ped ped, uint32_t stripMask, bool fullStrip,
                       const FemaleAppearance& femApp, const MaleAppearance& maleApp) {
         if (!g_cfg.autoUndress && !g_cfg.undressAtStart && !g_manualUndressOverride) return;
+        if (vicepeds::isCustomPed(ped)) {
+            if (g_manualUndressOverride || !s_vpUndressWarnedThisScene) {
+                s_vpUndressWarnedThisScene = true;
+                const char* msg = (i18n::getLang() == i18n::Lang::RU)
+                                      ? "VicePeds: персонажи не раздеваются — нужна раздетая модель (.character)"
+                                      : "VicePeds: custom characters cannot be undressed — use a nude .character model";
+                setBanner(msg, 4500ULL, false);
+            }
+        }
         undressPed(ped, stripMask, fullStrip, g_cfg.applyAnatomy, &femApp, &maleApp);
         noteAnatomy(ped);
     };
 
     cb.onRedress = [](Ped ped) {
+        s_vpUndressWarnedThisScene = false;
         redressPed(ped);
     };
 
@@ -1560,8 +1573,8 @@ static bool startSceneWithPeds(std::vector<Ped> peds, const SceneNode* explicitN
 
     // Order MF 2P scenes with Male in slot 0 and Female in slot 1 unless explicit scene slot ordering was matched
     if (!preserveSlotOrder && peds.size() == 2) {
-        const bool p0Male = nat::isPedMale(peds[0]);
-        const bool p1Male = nat::isPedMale(peds[1]);
+        const bool p0Male = !vicepeds::isPedFemaleSmart(peds[0]);
+        const bool p1Male = !vicepeds::isPedFemaleSmart(peds[1]);
         if (!p0Male && p1Male) {
             std::swap(peds[0], peds[1]);
         }
@@ -1702,7 +1715,7 @@ static bool startMultiActorScene(int actorCount, const SceneNode* explicitNode =
         std::vector<bool> slotFilled(static_cast<size_t>(actorCount), false);
         std::vector<bool> candUsed(candidates.size(), false);
 
-        const std::string playerSex = nat::isPedMale(player) ? "male" : "female";
+        const std::string playerSex = vicepeds::isPedFemaleSmart(player) ? "female" : "male";
 
         // 1. Place player in the first slot matching player's sex, else first unspecified slot, else slot 0
         int playerSlot = -1;
@@ -1765,8 +1778,8 @@ static bool startMultiActorScene(int actorCount, const SceneNode* explicitNode =
         peds.push_back(candidates[static_cast<size_t>(i)].ped);
     }
     std::stable_sort(peds.begin(), peds.end(), [](const Ped& a, const Ped& b) {
-        const bool aMale = nat::isPedMale(a);
-        const bool bMale = nat::isPedMale(b);
+        const bool aMale = !vicepeds::isPedFemaleSmart(a);
+        const bool bMale = !vicepeds::isPedFemaleSmart(b);
         return aMale && !bMale;
     });
     return startSceneWithPeds(std::move(peds), nullptr, true);
@@ -1796,6 +1809,23 @@ static void applyAllConfigToEngines() {
     skel::g_enableBodyPhysics.store(g_cfg.enableBodyPhysics, std::memory_order_relaxed);
     skel::g_bodyPhysicsStrength.store(std::clamp(g_cfg.bodyPhysicsStrength, 0.0f, 2.0f), std::memory_order_relaxed);
     hair_fix::g_enabled.store(g_cfg.enableHairBaldFix, std::memory_order_relaxed);
+}
+
+// Resolves an index from the Actors Menu Saved Characters list, which appends verified
+// adult VicePeds custom characters after user-saved entries in g_savedChars.
+static const SavedCharacter* resolveSelectableChar(int idx, SavedCharacter& scratch) {
+    if (idx < 0) return nullptr;
+    const size_t savedCnt = g_savedChars.count();
+    if (static_cast<size_t>(idx) < savedCnt) {
+        return g_savedChars.get(static_cast<size_t>(idx));
+    }
+    const size_t vpIdx = static_cast<size_t>(idx) - savedCnt;
+    const auto& vpChars = vicepeds::adultCharacters();
+    if (vpIdx < vpChars.size()) {
+        scratch = vicepeds::makeSavedCharacter(vpChars[vpIdx], g_cfg.defaultFemale, g_cfg.defaultMale);
+        return &scratch;
+    }
+    return nullptr;
 }
 
 // ============================================================================
@@ -1880,6 +1910,15 @@ static void processUiCommands() {
                     g_manualUndressOverride = true;
                     g_thread.toggleAllUndress();
                     g_manualUndressOverride = false;
+                    for (const auto& a : g_thread.actors()) {
+                        if (vicepeds::isCustomPed(a.ped)) {
+                            const char* msg = (i18n::getLang() == i18n::Lang::RU)
+                                                  ? "VicePeds: персонажи не раздеваются — нужна раздетая модель (.character)"
+                                                  : "VicePeds: custom characters cannot be undressed — use a nude .character model";
+                            setBanner(msg, 4500ULL, false);
+                            break;
+                        }
+                    }
                     g_viewDirty = true;
                 }
                 break;
@@ -2322,7 +2361,10 @@ static void processUiCommands() {
                 } else {
                     const Ped player = nat::playerPedId();
                     if (nat::doesEntityExist(player)) {
-                        const std::string pName = nat::isPedMale(player) ? "Jason" : "Lucia";
+                        const std::string vpName = vicepeds::displayNameForPed(player);
+                        const std::string pName = !vpName.empty()
+                                                      ? vpName
+                                                      : (vicepeds::isPedFemaleSmart(player) ? "Lucia" : "Jason");
                         ok = capturePedCharacter1to1(player, g_cfg.defaultFemale, g_cfg.defaultMale, pName, sc);
                     }
                 }
@@ -2345,7 +2387,8 @@ static void processUiCommands() {
                 if (!g_thread.isActive()) break;
                 const int slot = cmd.intValue;
                 if (slot < 0 || slot >= g_thread.actorCount() || cmd.intValue2 < 0) break;
-                const SavedCharacter* sc = g_savedChars.get(static_cast<size_t>(cmd.intValue2));
+                SavedCharacter vpScratch{};
+                const SavedCharacter* sc = resolveSelectableChar(cmd.intValue2, vpScratch);
                 if (!sc) break;
 
                 Ped newPed{};
@@ -2394,7 +2437,8 @@ static void processUiCommands() {
 
             case ui::UiCommandType::ADD_SAVED_ACTOR_TO_SCENE: {
                 if (!g_thread.isActive() || g_thread.actorCount() >= OStimThread::kMaxActors || cmd.intValue < 0) break;
-                const SavedCharacter* sc = g_savedChars.get(static_cast<size_t>(cmd.intValue));
+                SavedCharacter vpScratch{};
+                const SavedCharacter* sc = resolveSelectableChar(cmd.intValue, vpScratch);
                 if (!sc) break;
 
                 std::vector<bool> sexes;
@@ -2491,7 +2535,7 @@ static void processUiCommands() {
                 for (const auto& a : g_thread.actors()) {
                     sexes.push_back(a.isFemale);
                 }
-                sexes.push_back(!nat::isPedMale(player));
+                sexes.push_back(vicepeds::isPedFemaleSmart(player));
 
                 const SceneNode* nextNode = pickBestStartNodeBySexes(sexes, g_thread.furniture().type);
                 if (!nextNode) {
@@ -2542,6 +2586,53 @@ static void processUiCommands() {
                 break;
             }
 
+            case ui::UiCommandType::TOGGLE_SAVED_CHAR_GENDER: {
+                if (cmd.intValue >= 0) {
+                    const size_t idx      = static_cast<size_t>(cmd.intValue);
+                    const size_t savedCnt = g_savedChars.count();
+                    std::string  label;
+                    uint64_t     mk       = 0;
+                    bool         newFem   = true;
+                    bool         changed  = false;
+
+                    if (idx < savedCnt) {
+                        const SavedCharacter* sc = g_savedChars.get(idx);
+                        if (sc) {
+                            label = sc->name;
+                            mk    = sc->modelKey;
+                            changed = g_savedChars.toggleGender(idx, &newFem);
+                            if (changed && vicepeds::isCustomModel(mk)) {
+                                vicepeds::setGenderOverride(mk, newFem);
+                            }
+                        }
+                    } else {
+                        const size_t vpIdx = idx - savedCnt;
+                        const auto& vpChars = vicepeds::adultCharacters();
+                        if (vpIdx < vpChars.size()) {
+                            const auto& vc = vpChars[vpIdx];
+                            label  = "[VP] " + vc.displayName;
+                            mk     = vc.modelKey;
+                            const bool curFem = vc.hasGender ? vc.isFemale : true;
+                            newFem  = vicepeds::toggleGenderForModelKey(mk, curFem);
+                            changed = true;
+                        }
+                    }
+
+                    if (changed) {
+                        if (g_thread.isActive() && mk) {
+                            g_thread.setActorGenderByModelKey(mk, newFem);
+                        }
+                        char msg[160];
+                        const char* gStr = i18n::tr(newFem ? i18n::Str::GenderFemale : i18n::Str::GenderMale);
+                        std::snprintf(msg, sizeof(msg), "%s: %s", label.c_str(), gStr);
+                        setBanner(msg, 2800ULL, false);
+                    }
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
             default:
                 break;
         }
@@ -2579,7 +2670,8 @@ static void publishUiViewState() {
     v.appearancePresets  = g_appearancePresets.presets();
 
     v.playerHiddenForScene = g_playerHiddenForScene;
-    v.savedChars.reserve(g_savedChars.count());
+    const auto& vpChars = vicepeds::adultCharacters();
+    v.savedChars.reserve(g_savedChars.count() + vpChars.size());
     for (const SavedCharacter& sc : g_savedChars.entries()) {
         ui::UiViewState::SavedCharSummary sum{};
         sum.name        = sc.name;
@@ -2587,6 +2679,16 @@ static void publishUiViewState() {
         sum.pieceCount  = static_cast<int>(sc.pieces.size());
         sum.pubicStyle  = sc.isFemale ? sc.femaleApp.pubicStyle : sc.maleApp.pubicStyle;
         sum.areolaStyle = sc.isFemale ? sc.femaleApp.areolaStyle : -1;
+        v.savedChars.push_back(std::move(sum));
+    }
+    for (const auto& vc : vpChars) {
+        ui::UiViewState::SavedCharSummary sum{};
+        sum.name        = "[VP] " + vc.displayName;
+        sum.isFemale    = vc.hasGender ? vc.isFemale : true;
+        sum.isVicePeds  = true;
+        sum.pieceCount  = 0;
+        sum.pubicStyle  = -1;
+        sum.areolaStyle = -1;
         v.savedChars.push_back(std::move(sum));
     }
 
@@ -3008,6 +3110,18 @@ static void scriptMain() {
     const std::string savedCharsPath = (!g_cfg.dataDir.empty() ? (g_cfg.dataDir + "\\saved_characters.ini")
                                                                : (g_dllDir + "\\saved_characters.ini"));
     g_savedChars.load(savedCharsPath);
+
+    // 6b. Detect VicePeds custom imported characters (carrier-garment protection + Actors Menu)
+    const std::string vpGendersPath = (!g_cfg.dataDir.empty() ? (g_cfg.dataDir + "\\vicepeds_genders.ini")
+                                                              : (g_dllDir + "\\vicepeds_genders.ini"));
+    vicepeds::loadGenderOverrides(vpGendersPath);
+    if (vicepeds::reload(g_dllDir, g_gameDir)) {
+        logf("VicePeds detected: loaded=%zu adultMenu=%zu jasonReplaced=%d luciaReplaced=%d",
+             vicepeds::totalLoadedCount(),
+             vicepeds::adultCharacters().size(),
+             vicepeds::jasonReplaced() ? 1 : 0,
+             vicepeds::luciaReplaced() ? 1 : 0);
+    }
 
     // 7. Initialize zero-external-lib XAudio2 3D WAV engine & push full config to all engines
     const bool audioOk = g_audio.init(g_cfg.dataDir);

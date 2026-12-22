@@ -303,6 +303,7 @@ struct UiViewState {
     struct SavedCharSummary {
         std::string name;
         bool        isFemale    = true;
+        bool        isVicePeds  = false;
         int         pieceCount  = 0;
         int         pubicStyle  = -1;
         int         areolaStyle = -1;
@@ -362,6 +363,7 @@ enum class UiCommandType : uint8_t {
     RESTORE_PLAYER_TO_SCENE,
     RENAME_SAVED_CHARACTER,     // intValue = savedCharIdx, strArg = new name
     DELETE_SAVED_CHARACTER,     // intValue = savedCharIdx
+    TOGGLE_SAVED_CHAR_GENDER,   // intValue = savedCharIdx (persists VicePeds override or saved char gender)
 };
 
 struct UiCommand {
@@ -2144,13 +2146,14 @@ private:
         RemoveFromScene,
         ReturnPlayer,
         SavedChar,
+        ToggleSavedGender,
         ReplaceSelected,
         AddToScene,
         RenameSaved,
         DeleteSaved,
     };
 
-    static int buildActorsRows(bool inScene, bool playerHidden, ActorsRowKind outRows[10]) {
+    static int buildActorsRows(bool inScene, bool playerHidden, ActorsRowKind outRows[11]) {
         int n = 0;
         if (inScene) {
             outRows[n++] = ActorsRowKind::SceneChar;
@@ -2160,6 +2163,7 @@ private:
                 outRows[n++] = ActorsRowKind::ReturnPlayer;
             }
             outRows[n++] = ActorsRowKind::SavedChar;
+            outRows[n++] = ActorsRowKind::ToggleSavedGender;
             outRows[n++] = ActorsRowKind::ReplaceSelected;
             outRows[n++] = ActorsRowKind::AddToScene;
             outRows[n++] = ActorsRowKind::RenameSaved;
@@ -2167,6 +2171,7 @@ private:
         } else {
             outRows[n++] = ActorsRowKind::SavePlayer1to1;
             outRows[n++] = ActorsRowKind::SavedChar;
+            outRows[n++] = ActorsRowKind::ToggleSavedGender;
             outRows[n++] = ActorsRowKind::RenameSaved;
             outRows[n++] = ActorsRowKind::DeleteSaved;
         }
@@ -2269,7 +2274,7 @@ private:
             return;
         }
 
-        ActorsRowKind rows[10];
+        ActorsRowKind rows[11];
         const int totalRows = buildActorsRows(inScene, view_.playerHiddenForScene, rows);
         stepCursor(cursor_, scroll_, totalRows, up, down);
 
@@ -2326,6 +2331,15 @@ private:
                 if (savedCount > 1 && (dir != 0 || select)) {
                     const int d = (dir != 0) ? dir : +1;
                     selectedSavedIdx_ = (selectedSavedIdx_ + d + savedCount) % savedCount;
+                }
+                break;
+
+            case ActorsRowKind::ToggleSavedGender:
+                if (savedCount > 0 && (dir != 0 || select)) {
+                    UiCommand cmd{};
+                    cmd.type     = UiCommandType::TOGGLE_SAVED_CHAR_GENDER;
+                    cmd.intValue = selectedSavedIdx_;
+                    pushCommand(std::move(cmd));
                 }
                 break;
 
@@ -3693,7 +3707,7 @@ private:
         const int  safeTarget = (actorCount > 0) ? std::clamp(targetIdx, 0, actorCount - 1) : 0;
         const int  safeSaved  = (savedCount > 0) ? std::clamp(savedIdx, 0, savedCount - 1) : 0;
 
-        ActorsRowKind rows[10];
+        ActorsRowKind rows[11];
         const int totalRows = buildActorsRows(inScene, st.playerHiddenForScene, rows);
         clampScroll(cursor, scroll, totalRows);
 
@@ -3798,6 +3812,20 @@ private:
                     }
                     break;
 
+                case ActorsRowKind::ToggleSavedGender:
+                    lbl = (i18n::getLang() == i18n::Lang::RU) ? "Пол персонажа" : "Character Gender";
+                    if (savedCount > 0) {
+                        const auto& sc = st.savedChars[static_cast<size_t>(safeSaved)];
+                        std::snprintf(val, sizeof(val), "◄ %s ►",
+                                      tr(sc.isFemale ? Str::GenderFemale : Str::GenderMale));
+                        valCol = sc.isFemale ? col::kAccentPink : col::kAccentBlue;
+                    } else {
+                        std::snprintf(val, sizeof(val), "—");
+                        lblCol = col::kTextDim;
+                        valCol = col::kTextDim;
+                    }
+                    break;
+
                 case ActorsRowKind::ReplaceSelected:
                     lbl = tr(Str::ActorsRowReplaceSelected);
                     std::snprintf(val, sizeof(val), "[Enter]");
@@ -3876,6 +3904,11 @@ private:
                 case ActorsRowKind::RemoveFromScene: desc1 = tr(Str::ActorsDescRemoveFromScene); break;
                 case ActorsRowKind::ReturnPlayer:    desc1 = tr(Str::ActorsDescReturnPlayer); break;
                 case ActorsRowKind::SavedChar:       desc1 = tr(Str::ActorsDescSavedChar); break;
+                case ActorsRowKind::ToggleSavedGender:
+                    desc1 = (i18n::getLang() == i18n::Lang::RU)
+                                ? "Переключить пол (М/Ж) и сохранить (исправляет VicePeds 1.0.x)"
+                                : "Toggle character gender (M/F) and save (fixes VicePeds 1.0.x)";
+                    break;
                 case ActorsRowKind::ReplaceSelected: desc1 = tr(Str::ActorsDescReplaceSelected); break;
                 case ActorsRowKind::AddToScene:      desc1 = tr(Str::ActorsDescAddToScene); break;
                 case ActorsRowKind::RenameSaved:     desc1 = tr(Str::ActorsDescRenameSaved); break;

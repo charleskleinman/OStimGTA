@@ -22,6 +22,7 @@
 #include "appearance_config.h"
 #include "natives.h"
 #include "saved_characters.h"
+#include "vicepeds_compat.h"
 
 namespace ostim {
 
@@ -2258,6 +2259,16 @@ inline int undressPed(Ped ped, uint32_t skyrimSlotMask, bool fullStrip, bool app
                       const MaleAppearance* maleApp = nullptr) {
     using namespace metaped_detail;
     if (!safety::isAdultLivingHumanPed(ped)) return 0;
+    if (vicepeds::isCustomPed(ped)) {
+        // VicePeds custom characters store their entire 3D body mesh in a lower-body "carrier"
+        // MetaPed garment; stripping kLowerCats or applying vanilla anatomy turns them invisible.
+        char logBuf[192];
+        std::snprintf(logBuf, sizeof(logBuf),
+                      "[OStimGTA] MetaPed undress: skipped VicePeds custom character ped=%016llX (protecting carrier mesh)",
+                      static_cast<unsigned long long>(ped.a));
+        logLine(logBuf);
+        return 0;
+    }
     if (!initMetaPed() || !g_canRemove) return 0;
 
     // Safely patch censor gate 0x03E49960 on first strip (idempotent if BodyDetails.asi already patched it)
@@ -2474,6 +2485,7 @@ inline bool applyPedAppearanceLive(Ped ped, bool isFemale, bool isPlayer,
                                    const FemaleAppearance& fem, const MaleAppearance& male) {
     using namespace metaped_detail;
     if (!ped.valid() || !nat::doesEntityExist(ped)) return false;
+    if (vicepeds::isCustomPed(ped)) return false;
     if (!initMetaPed() || !g_canRemove) return false;
 
     patchIntimateGate();
@@ -2679,7 +2691,7 @@ inline bool capturePedCharacter1to1(Ped ped, const FemaleAppearance& femApp,
 
     out.name      = suggestedName;
     out.modelKey  = modelKey;
-    out.isFemale  = !nat::isPedMale(ped);
+    out.isFemale  = vicepeds::isPedFemaleSmart(ped);
     out.keyGender = (readBodyGender(ped) == 1) ? 1u : 0u;
     out.femaleApp = femApp;
     out.femaleApp.clamp();
@@ -2787,6 +2799,17 @@ inline bool spawnSavedCharacter1to1(const SavedCharacter& sc, Vector3 pos, float
     if (!nat::doesEntityExist(outPed)) {
         outPed = Ped{};
         return false;
+    }
+
+    // VicePeds custom characters already spawn with their carrier garment active; skip MetaPed
+    // Look/piece-diffing so we never strip or alter the imported mesh.
+    if (vicepeds::isCustomModel(sc.modelKey)) {
+        char logBuf[192];
+        std::snprintf(logBuf, sizeof(logBuf),
+                      "[OStimGTA] spawnSavedCharacter1to1: VicePeds model=%016llX spawned intact",
+                      static_cast<unsigned long long>(sc.modelKey));
+        logLine(logBuf);
+        return true;
     }
 
     const bool mpOk = initMetaPed();

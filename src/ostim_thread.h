@@ -22,6 +22,7 @@
 #include "ostim_furniture.h"
 #include "ostim_graph.h"
 #include "saved_characters.h"
+#include "vicepeds_compat.h"
 
 namespace ostim {
 
@@ -224,6 +225,18 @@ public:
     }
     int actorCount() const { return static_cast<int>(actors_.size()); }
     const std::vector<ThreadActorState>& actors() const { return actors_; }
+
+    int setActorGenderByModelKey(uint64_t modelKey, bool isFemale) {
+        if (!modelKey) return 0;
+        int updated = 0;
+        for (auto& a : actors_) {
+            if (a.ped.valid() && nat::doesEntityExist(a.ped) && nat::getEntityModel(a.ped) == modelKey) {
+                a.isFemale = isFemale;
+                ++updated;
+            }
+        }
+        return updated;
+    }
     const std::string& comboKey() const { return comboKey_; }
     const FurnitureSpot& furniture() const { return furniture_; }
     Vector3 anchorPos() const { return anchorPos_; }
@@ -1203,7 +1216,7 @@ private:
         st.ped            = ped;
         st.origSlot       = origSlot;
         st.isPlayer       = nat::isPedAPlayer(st.ped);
-        st.isFemale       = !nat::isPedMale(st.ped);
+        st.isFemale       = vicepeds::isPedFemaleSmart(st.ped);
         st.spawnedByOStim = spawnedByOStim;
         if (exprsOpt) {
             st.savedExprs = *exprsOpt;
@@ -1236,6 +1249,8 @@ private:
 
         if (!customName.empty()) {
             st.name = customName;
+        } else if (const std::string vpName = vicepeds::displayNameForPed(st.ped); !vpName.empty()) {
+            st.name = vpName;
         } else if (st.isPlayer) {
             st.name = st.isFemale ? "Lucia" : "Jason";
         } else {

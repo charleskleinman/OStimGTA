@@ -228,6 +228,17 @@ public:
         return true;
     }
 
+    bool toggleGender(size_t idx, bool* outNewIsFemale = nullptr) {
+        if (idx >= entries_.size()) return false;
+        entries_[idx].isFemale  = !entries_[idx].isFemale;
+        entries_[idx].keyGender = entries_[idx].isFemale ? 1u : 0u;
+        if (outNewIsFemale) *outNewIsFemale = entries_[idx].isFemale;
+        if (!filePath_.empty()) {
+            save(filePath_);
+        }
+        return true;
+    }
+
     bool remove(size_t idx) {
         if (idx >= entries_.size()) return false;
         entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(idx));
