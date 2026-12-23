@@ -2005,21 +2005,10 @@ static void applyAllConfigToEngines() {
     hair_fix::g_enabled.store(g_cfg.enableHairBaldFix, std::memory_order_relaxed);
 }
 
-// Resolves an index from the Actors Menu Saved Characters list, which appends verified
-// adult VicePeds custom characters after user-saved entries in g_savedChars.
-static const SavedCharacter* resolveSelectableChar(int idx, SavedCharacter& scratch) {
+// Resolves an index from the Actors Menu Saved Characters list (user-saved entries in g_savedChars only).
+static const SavedCharacter* resolveSelectableChar(int idx, SavedCharacter& /*scratch*/) {
     if (idx < 0) return nullptr;
-    const size_t savedCnt = g_savedChars.count();
-    if (static_cast<size_t>(idx) < savedCnt) {
-        return g_savedChars.get(static_cast<size_t>(idx));
-    }
-    const size_t vpIdx = static_cast<size_t>(idx) - savedCnt;
-    const auto& vpChars = vicepeds::adultCharacters();
-    if (vpIdx < vpChars.size()) {
-        scratch = vicepeds::makeSavedCharacter(vpChars[vpIdx], g_cfg.defaultFemale, g_cfg.defaultMale);
-        return &scratch;
-    }
-    return nullptr;
+    return g_savedChars.get(static_cast<size_t>(idx));
 }
 
 // ============================================================================
@@ -2834,44 +2823,24 @@ static void processUiCommands() {
 
             case ui::UiCommandType::TOGGLE_SAVED_CHAR_GENDER: {
                 if (cmd.intValue >= 0) {
-                    const size_t idx      = static_cast<size_t>(cmd.intValue);
-                    const size_t savedCnt = g_savedChars.count();
-                    std::string  label;
-                    uint64_t     mk       = 0;
-                    bool         newFem   = true;
-                    bool         changed  = false;
-
-                    if (idx < savedCnt) {
-                        const SavedCharacter* sc = g_savedChars.get(idx);
-                        if (sc) {
-                            label = sc->name;
-                            mk    = sc->modelKey;
-                            changed = g_savedChars.toggleGender(idx, &newFem);
-                            if (changed && vicepeds::isCustomModel(mk)) {
+                    const size_t idx = static_cast<size_t>(cmd.intValue);
+                    const SavedCharacter* sc = g_savedChars.get(idx);
+                    if (sc) {
+                        const std::string label = sc->name;
+                        const uint64_t    mk    = sc->modelKey;
+                        bool              newFem = true;
+                        if (g_savedChars.toggleGender(idx, &newFem)) {
+                            if (vicepeds::isCustomModel(mk)) {
                                 vicepeds::setGenderOverride(mk, newFem);
                             }
+                            if (g_thread.isActive() && mk) {
+                                g_thread.setActorGenderByModelKey(mk, newFem);
+                            }
+                            char msg[160];
+                            const char* gStr = i18n::tr(newFem ? i18n::Str::GenderFemale : i18n::Str::GenderMale);
+                            std::snprintf(msg, sizeof(msg), "%s: %s", label.c_str(), gStr);
+                            setBanner(msg, 2800ULL, false);
                         }
-                    } else {
-                        const size_t vpIdx = idx - savedCnt;
-                        const auto& vpChars = vicepeds::adultCharacters();
-                        if (vpIdx < vpChars.size()) {
-                            const auto& vc = vpChars[vpIdx];
-                            label  = "[VP] " + vc.displayName;
-                            mk     = vc.modelKey;
-                            const bool curFem = vc.hasGender ? vc.isFemale : true;
-                            newFem  = vicepeds::toggleGenderForModelKey(mk, curFem);
-                            changed = true;
-                        }
-                    }
-
-                    if (changed) {
-                        if (g_thread.isActive() && mk) {
-                            g_thread.setActorGenderByModelKey(mk, newFem);
-                        }
-                        char msg[160];
-                        const char* gStr = i18n::tr(newFem ? i18n::Str::GenderFemale : i18n::Str::GenderMale);
-                        std::snprintf(msg, sizeof(msg), "%s: %s", label.c_str(), gStr);
-                        setBanner(msg, 2800ULL, false);
                     }
                 }
                 publishUiViewState();
@@ -2920,25 +2889,15 @@ static void publishUiViewState() {
     v.appearancePresets  = g_appearancePresets.presets();
 
     v.playerHiddenForScene = g_playerHiddenForScene;
-    const auto& vpChars = vicepeds::adultCharacters();
-    v.savedChars.reserve(g_savedChars.count() + vpChars.size());
+    v.savedChars.reserve(g_savedChars.count());
     for (const SavedCharacter& sc : g_savedChars.entries()) {
         ui::UiViewState::SavedCharSummary sum{};
         sum.name        = sc.name;
         sum.isFemale    = sc.isFemale;
+        sum.isVicePeds  = vicepeds::isCustomModel(sc.modelKey);
         sum.pieceCount  = static_cast<int>(sc.pieces.size());
         sum.pubicStyle  = sc.isFemale ? sc.femaleApp.pubicStyle : sc.maleApp.pubicStyle;
         sum.areolaStyle = sc.isFemale ? sc.femaleApp.areolaStyle : -1;
-        v.savedChars.push_back(std::move(sum));
-    }
-    for (const auto& vc : vpChars) {
-        ui::UiViewState::SavedCharSummary sum{};
-        sum.name        = "[VP] " + vc.displayName;
-        sum.isFemale    = vc.hasGender ? vc.isFemale : true;
-        sum.isVicePeds  = true;
-        sum.pieceCount  = 0;
-        sum.pubicStyle  = -1;
-        sum.areolaStyle = -1;
         v.savedChars.push_back(std::move(sum));
     }
 
