@@ -2111,6 +2111,7 @@ enum class FilterMode : uint32_t {
     FreeCamKeys    = 1u << 1,
     MenuAndFreeCam = (1u << 0) | (1u << 1),
     AllKeys        = 1u << 2,
+    SceneActive    = 1u << 3,
 };
 
 inline constexpr FilterMode operator|(FilterMode a, FilterMode b) {
