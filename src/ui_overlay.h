@@ -356,6 +356,7 @@ enum class UiCommandType : uint8_t {
     JUMP_TO_SCENE,          // strArg = sceneId
     SPEED_DELTA,            // intArg = -1 or +1
     TOGGLE_UNDRESS,
+    CLEAN_ACTORS,           // manual wash: cum stains, sweat, blush, belly inflation, dirt & blood
     SWAP_ROLES,
     TOGGLE_FREECAM,
     TOGGLE_CINEMATIC_CAM,
@@ -1107,16 +1108,17 @@ private:
     static constexpr float kAlignPosSteps[4] = {0.005f, 0.01f, 0.05f, 0.10f};
     static constexpr float kAlignRotSteps[4] = {1.0f,   5.0f,  15.0f, 30.0f};
     static constexpr float kAlignSclSteps[4] = {0.005f, 0.01f, 0.02f, 0.05f};
-    static constexpr int   kSceneQuickActionCount = 14;
+    static constexpr int   kSceneQuickActionCount = 15;
     static constexpr int   kSearchQueryCap        = 64;
     static constexpr int   kSearchQueryMaxLen     = kSearchQueryCap - 1;
     static constexpr int   kRenameBufCap          = 48;
     static constexpr int   kRenameBufMaxLen       = kRenameBufCap - 1;
 
-    // ---- Categorized OStim MCM-style Settings Descriptors (6 tabs, 43 settings) ----
+    // ---- Categorized OStim MCM-style Settings Descriptors (6 tabs) ----
     enum class SettingKind : uint8_t {
         Bool = 0,
         Language,     // Auto (GTA) + 12 languages, live-applied & saved immediately
+        VsuMode,      // 0=Off, 1=Staged, 2=BottomOnly
         FloatPct,     // 0.0..1.5 stored as ratio, shown as %
         FloatMult,    // e.g. 1.0x
         FloatSec,     // e.g. 5.0s
@@ -1135,6 +1137,7 @@ private:
         float                minVal;
         float                maxVal;
         float                step;
+        int   OStimConfig::* iField = nullptr;
     };
 
     static const SettingItemDesc* settingsTabItems(SettingsTab tab, int& outCount) {
@@ -1159,11 +1162,17 @@ private:
         };
         static const SettingItemDesc kUndressing[] = {
             {Str::SetAutoUndress,      SettingKind::Bool,        &OStimConfig::autoUndress,             nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetVsuMode,          SettingKind::VsuMode,     nullptr,                               nullptr, 0.0f, 2.0f, 1.0f, &OStimConfig::vsuMode},
+            {Str::SetUndressAnim,      SettingKind::Bool,        &OStimConfig::enableUndressAnim,       nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetUndressAtStart,   SettingKind::Bool,        &OStimConfig::undressAtStart,          nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetPartialUndress,   SettingKind::Bool,        &OStimConfig::partialUndressing,       nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetApplyAnatomy,     SettingKind::Bool,        &OStimConfig::applyAnatomy,            nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetRedressOnEnd,     SettingKind::Bool,        &OStimConfig::redressOnEnd,            nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetNoDirt,           SettingKind::Bool,        &OStimConfig::noDirt,                  nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetSweat,            SettingKind::Bool,        &OStimConfig::enableSweat,             nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetSweatStrength,    SettingKind::FloatMult,   nullptr, &OStimConfig::sweatStrength,           0.0f,  2.0f, 0.1f},
+            {Str::SetBlush,            SettingKind::Bool,        &OStimConfig::enableBlush,             nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetBlushStrength,    SettingKind::FloatMult,   nullptr, &OStimConfig::blushStrength,           0.0f,  2.0f, 0.1f},
         };
         static const SettingItemDesc kOrgasm[] = {
             {Str::SetMaleExcMult,      SettingKind::FloatMult,   nullptr, &OStimConfig::maleExcitementMult,      0.1f,  5.0f, 0.1f},
@@ -1176,6 +1185,13 @@ private:
             {Str::SetClimaxAhegao,     SettingKind::Bool,        &OStimConfig::enableClimaxAhegao,      nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetEdging,           SettingKind::Bool,        &OStimConfig::enableEdging,            nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetClimaxSlowMo,     SettingKind::Bool,        &OStimConfig::enableClimaxSlowMo,      nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetCumEffects,       SettingKind::Bool,        &OStimConfig::enableCumEffects,        nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetCumDecals,        SettingKind::Bool,        &OStimConfig::enableCumDecals,         nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetCumStrength,      SettingKind::FloatMult,   nullptr, &OStimConfig::cumStrength,             0.0f,  2.0f, 0.1f},
+            {Str::SetCumDuration,      SettingKind::FloatSec,    nullptr, &OStimConfig::cumDurationSec,         30.0f,600.0f,15.0f},
+            {Str::SetInflation,        SettingKind::Bool,        &OStimConfig::enableInflation,         nullptr, 0.0f, 0.0f, 0.0f},
+            {Str::SetInflationStrength,SettingKind::FloatMult,   nullptr, &OStimConfig::inflationStrength,       0.0f,  2.0f, 0.1f},
+            {Str::SetInflationDuration,SettingKind::FloatSec,    nullptr, &OStimConfig::inflationDurationSec,   20.0f,600.0f,15.0f},
             {Str::SetEndOnPlayerOrgasm,SettingKind::Bool,        &OStimConfig::endOnPlayerOrgasm,       nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetEndOnAllOrgasm,   SettingKind::Bool,        &OStimConfig::endOnAllOrgasm,          nullptr, 0.0f, 0.0f, 0.0f},
         };
@@ -1818,7 +1834,7 @@ private:
             else if (right || select) pushCommand({UiCommandType::SPEED_DELTA, +1});
             return;
         }
-        if (actionIdx == 4) {  // Поменять роли (все N! перестановок)
+        if (actionIdx == 5) {  // Поменять роли (все N! перестановок)
             if (left || right || select) {
                 UiCommand cmd{};
                 cmd.type     = UiCommandType::SWAP_ROLES;
@@ -1827,7 +1843,7 @@ private:
             }
             return;
         }
-        if (actionIdx == 6 && (left || right)) {
+        if (actionIdx == 7 && (left || right)) {
             UiCommand cmd{};
             cmd.type     = UiCommandType::TOGGLE_CINEMATIC_CAM;
             cmd.intValue = left ? -1 : +1;
@@ -1839,19 +1855,20 @@ private:
         switch (actionIdx) {
             case 1: setPanelLocked(UiPanel::ACTORS_MENU); break;
             case 2: pushCommand({UiCommandType::TOGGLE_UNDRESS}); break;
-            case 3: setPanelLocked(UiPanel::APPEARANCE_MENU); break;
-            case 5: pushCommand({UiCommandType::TOGGLE_FREECAM}); break;
-            case 6: pushCommand({UiCommandType::TOGGLE_CINEMATIC_CAM}); break;
-            case 7: setPanelLocked(UiPanel::ALIGN_MENU); break;
-            case 8: setPanelLocked(UiPanel::SEARCH_MENU); break;
-            case 9:
+            case 3: pushCommand({UiCommandType::CLEAN_ACTORS}); break;
+            case 4: setPanelLocked(UiPanel::APPEARANCE_MENU); break;
+            case 6: pushCommand({UiCommandType::TOGGLE_FREECAM}); break;
+            case 7: pushCommand({UiCommandType::TOGGLE_CINEMATIC_CAM}); break;
+            case 8: setPanelLocked(UiPanel::ALIGN_MENU); break;
+            case 9: setPanelLocked(UiPanel::SEARCH_MENU); break;
+            case 10:
                 pushCommand({UiCommandType::SCAN_FURNITURE});
                 setPanelLocked(UiPanel::FURNITURE_MENU);
                 break;
-            case 10: pushCommand({UiCommandType::TOGGLE_AUTOMODE}); break;
-            case 11: setPanelLocked(UiPanel::SETTINGS_MENU); break;
-            case 12: setPanelLocked(UiPanel::KEYBINDS_MENU); break;
-            case 13:
+            case 11: pushCommand({UiCommandType::TOGGLE_AUTOMODE}); break;
+            case 12: setPanelLocked(UiPanel::SETTINGS_MENU); break;
+            case 13: setPanelLocked(UiPanel::KEYBINDS_MENU); break;
+            case 14:
                 pushCommand({UiCommandType::END_SCENE});
                 panel_ = UiPanel::NONE;
                 updateHighlightedActorLocked();
@@ -2117,6 +2134,10 @@ private:
             i18n::applyConfigLanguage(c.language);
             pushSaveConfigLocked();
             return;
+        } else if (desc.kind == SettingKind::VsuMode && desc.iField != nullptr) {
+            const int d = (dir != 0) ? dir : +1;
+            int curVal = std::clamp(c.*(desc.iField), 0, 2);
+            c.*(desc.iField) = (curVal + d + 3) % 3;
         } else if (desc.kind == SettingKind::Bool && desc.bField != nullptr) {
             c.*(desc.bField) = !(c.*(desc.bField));
         } else if (desc.fField != nullptr) {
@@ -3441,11 +3462,16 @@ private:
                         rightCol = st.actorsUndressed ? col::kAccentPink : col::kTextDim;
                         break;
                     case 3:
+                        label = tr(Str::SceneCleanActors);
+                        rightTxt = "✦";
+                        rightCol = col::kAccentTeal;
+                        break;
+                    case 4:
                         label = tr(Str::SceneAppearance);
                         rightTxt = "▸";
                         rightCol = col::kAccentPink;
                         break;
-                    case 4:
+                    case 5:
                         label = tr(Str::SceneSwapRoles);
                         if (st.rolePermTotal > 1) {
                             char permBuf[32];
@@ -3457,12 +3483,12 @@ private:
                         }
                         rightCol = col::kAccentBlue;
                         break;
-                    case 5:
+                    case 6:
                         label = tr(Str::SceneFreeCam);
                         rightTxt = st.freeCamActive ? (std::string(tr(Str::On)) + " (" + k.freeCam + ")") : ("(" + k.freeCam + ")");
                         rightCol = st.freeCamActive ? col::kAccentGreen : col::kTextDim;
                         break;
-                    case 6:
+                    case 7:
                         label = tr(Str::SceneCinematicCam);
                         if (st.cinematicCamMode == 1) {
                             rightTxt = std::string(tr(Str::BadgeCine)) + " (" + k.cinematicCam + ")";
@@ -3475,39 +3501,39 @@ private:
                             rightCol = col::kTextDim;
                         }
                         break;
-                    case 7:
+                    case 8:
                         label = tr(Str::SceneAlign);
                         rightTxt = "(" + k.alignMenu + ") ▸";
                         rightCol = col::kAccentBlue;
                         break;
-                    case 8:
+                    case 9:
                         label = tr(Str::SceneSearch);
                         rightTxt = "(" + k.searchMenu + ") ▸";
                         rightCol = col::kAccentPurple;
                         break;
-                    case 9:
+                    case 10:
                         label = tr(Str::SceneFurniture);
                         rightTxt = "▸";
                         rightCol = col::kAccentAmber;
                         break;
-                    case 10:
+                    case 11:
                         label = tr(Str::SceneAutoMode);
                         rightTxt = st.autoModeActive
                                        ? (std::string(tr(Str::On)) + " (" + k.autoMode + ")")
                                        : (std::string(tr(Str::Off)) + " (" + k.autoMode + ")");
                         rightCol = st.autoModeActive ? col::kAccentGreen : col::kTextDim;
                         break;
-                    case 11:
+                    case 12:
                         label = tr(Str::StartSettings);
                         rightTxt = "INI ▸";
                         rightCol = col::kTextSecondary;
                         break;
-                    case 12:
+                    case 13:
                         label = tr(Str::StartKeybinds);
                         rightTxt = "KEY ▸";
                         rightCol = col::kAccentTeal;
                         break;
-                    case 13:
+                    case 14:
                         label = tr(Str::SceneEnd);
                         rightTxt = "(" + k.endScene + ")";
                         rightCol = col::kAccentRed;
@@ -4058,6 +4084,13 @@ private:
             if (desc.kind == SettingKind::Language) {
                 i18n::formatLanguageSettingValue(c.language, val, sizeof(val));
                 vc = col::kAccentPink;
+            } else if (desc.kind == SettingKind::VsuMode && desc.iField != nullptr) {
+                const int mv = std::clamp(c.*(desc.iField), 0, 2);
+                const char* mTxt = (mv == 1) ? tr(Str::VsuStaged)
+                                 : (mv == 2) ? tr(Str::VsuBottomOnly)
+                                             : tr(Str::VsuOff);
+                std::snprintf(val, sizeof(val), "◄ %s ►", mTxt);
+                vc = (mv == 0) ? col::kTextDim : col::kAccentPink;
             } else if (desc.kind == SettingKind::Bool && desc.bField != nullptr) {
                 const bool bv = c.*(desc.bField);
                 std::snprintf(val, sizeof(val), "%s", boolTxt(bv));

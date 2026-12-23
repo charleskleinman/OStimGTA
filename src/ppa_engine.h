@@ -57,6 +57,58 @@ inline float smoothstep01(float x) {
     return u * u * (3.0f - 2.0f * u);
 }
 
+// Lock-free MH_C_PenisTip world-space telemetry published from skeleton_engine.h pose hook
+// and consumed by physiology_engine.h on scriptMain fiber for OCum PTFX jet alignment & arterial throb sync.
+struct PenisTipTelemetry {
+    float   tipPos[3]     = {0.0f, 0.0f, 0.0f};
+    float   tipDir[3]     = {0.0f, 1.0f, 0.0f};
+    float   climaxThrob   = 0.0f;
+    float   erectFactor   = 0.0f;
+    float   depth01       = 0.0f;
+    int     partnerIdx    = -1;
+    bool    isPenetrating = false;
+    bool    valid         = false;
+    double  timestampSec  = 0.0;
+};
+
+struct PenisTipSlot {
+    std::atomic<uint32_t> seq{0};
+    PenisTipTelemetry     data{};
+};
+
+inline PenisTipSlot g_penisTip[kMaxActors] = {};
+
+inline void publishPenisTip(int actorIdx, const PenisTipTelemetry& t) {
+    if (actorIdx < 0 || actorIdx >= kMaxActors) return;
+    PenisTipSlot& slot = g_penisTip[actorIdx];
+    const uint32_t s = slot.seq.load(std::memory_order_relaxed);
+    slot.seq.store(s + 1u, std::memory_order_release);  // odd = write in progress
+    slot.data = t;
+    slot.seq.store(s + 2u, std::memory_order_release);  // even = consistent snapshot
+}
+
+inline bool readPenisTip(int actorIdx, PenisTipTelemetry& out) {
+    if (actorIdx < 0 || actorIdx >= kMaxActors) return false;
+    const PenisTipSlot& slot = g_penisTip[actorIdx];
+    for (int tries = 0; tries < 4; ++tries) {
+        const uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+        if (s1 & 1u) continue;
+        const PenisTipTelemetry copy = slot.data;
+        const uint32_t s2 = slot.seq.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            out = copy;
+            return copy.valid;
+        }
+    }
+    return false;
+}
+
+inline void clearPenisTip(int actorIdx) {
+    if (actorIdx < 0 || actorIdx >= kMaxActors) return;
+    PenisTipTelemetry empty{};
+    publishPenisTip(actorIdx, empty);
+}
+
 // Per-frame inputs gathered by skeleton_engine.h (all pure POD floats/bools)
 struct PpaInput {
     uintptr_t skelObj          = 0;
@@ -148,6 +200,7 @@ inline void resetActor(int actorIdx) {
     if (actorIdx < 0 || actorIdx >= kMaxActors) return;
     g_states[actorIdx].reset(0, 0.0, 1.0f);
     g_thrustImpulse[actorIdx].store(0.0f, std::memory_order_relaxed);
+    clearPenisTip(actorIdx);
 }
 
 inline void resetAll() {

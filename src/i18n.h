@@ -675,6 +675,25 @@ enum class Str : uint16_t {
     MsgCinePovFmt,
     MsgCineOff,
     MsgCineNextShot,
+    SetVsuMode,
+    SetUndressAnim,
+    VsuOff,
+    VsuStaged,
+    VsuBottomOnly,
+    SetCumEffects,
+    SetCumDecals,
+    SetCumStrength,
+    SetCumDuration,
+    SetSweat,
+    SetSweatStrength,
+    SetBlush,
+    SetBlushStrength,
+    SetInflation,
+    SetInflationStrength,
+    SetInflationDuration,
+    SceneCleanActors,
+    MsgActorsCleaned,
+    MsgWaterWashed,
 
     COUNT
 };
@@ -3008,6 +3027,253 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
      "シネマティックカット: %s",
      "电影镜头切换：%s",
      "電影鏡頭切換：%s"},
+    /* SetVsuMode */
+    {"Staged Undressing (VSU)",
+     "Déshabillage par Étapes (VSU)",
+     "Stufenweises Ausziehen (VSU)",
+     "Svestizione a Fasi (VSU)",
+     "Desvestido Progresivo (VSU)",
+     "Despir por Etapas (VSU)",
+     "Stopniowe Rozbieranie (VSU)",
+     "Пошаговое раздевание (VSU)",
+     "단계별 탈의 (VSU)",
+     "段階的脱衣 (VSU)",
+     "分阶段脱衣 (VSU)",
+     "分階段脫衣 (VSU)"},
+    /* SetUndressAnim */
+    {"VSU Step Cadence",
+     "Cadence des Étapes VSU",
+     "VSU-Stufen-Rhythmus",
+     "Ritmo Fasi VSU",
+     "Ritmo de Pasos VSU",
+     "Cadência das Etapas VSU",
+     "Tempo Etapów VSU",
+     "Плавный ритм раздевания",
+     "VSU 단계 간격",
+     "VSU ステップ間隔",
+     "分阶段脱衣节奏",
+     "分階段脫衣節奏"},
+    /* VsuOff */
+    {"Off (Classic)",
+     "Désactivé (Classique)",
+     "Aus (Klassisch)",
+     "Off (Classico)",
+     "Desactivado (Clásico)",
+     "Desligado (Clássico)",
+     "Wył. (Klasyczny)",
+     "Выкл (Классика)",
+     "끔 (클래식)",
+     "オフ (従来)",
+     "关闭 (经典)",
+     "關閉 (經典)"},
+    /* VsuStaged */
+    {"Staged (3 Layers)",
+     "Par Étapes (3 Couches)",
+     "Stufenweise (3 Ebenen)",
+     "A Fasi (3 Strati)",
+     "Progresivo (3 Capas)",
+     "Por Etapas (3 Camadas)",
+     "Stopniowo (3 Warstwy)",
+     "По слоям (3 этапа)",
+     "단계별 (3단계)",
+     "段階的 (3段階)",
+     "分阶段 (3层)",
+     "分階段 (3層)"},
+    /* VsuBottomOnly */
+    {"Bottom Only (Quickie)",
+     "Bas Seulement (Rapide)",
+     "Nur Untenrum (Quickie)",
+     "Solo Parte Bassa",
+     "Solo Parte Inferior",
+     "Apenas Parte de Baixo",
+     "Tylko Dół (Szybki)",
+     "Только низ (Quickie)",
+     "하의만 탈의 (퀵)",
+     "ボトムのみ (クイック)",
+     "仅脱下装 (快速)",
+     "僅脫下裝 (快速)"},
+    /* SetCumEffects */
+    {"Climax Particle Jets (OCum)",
+     "Jets de Particules (OCum)",
+     "Höhepunkt-Partikel (OCum)",
+     "Effetti Particelle (OCum)",
+     "Efectos de Partículas (OCum)",
+     "Efeitos de Partículas (OCum)",
+     "Efekty Cząsteczek (OCum)",
+     "Эффекты частиц оргазма (OCum)",
+     "절정 파티클 효과 (OCum)",
+     "絶頂パーティクル効果 (OCum)",
+     "高潮粒子喷射 (OCum)",
+     "高潮粒子噴射 (OCum)"},
+    /* SetCumDecals */
+    {"Body & Floor Stains (OCum)",
+     "Traces Corps & Sol (OCum)",
+     "Körper- & Bodenspuren (OCum)",
+     "Segni Corpo & Suolo (OCum)",
+     "Marcas Cuerpo y Suelo (OCum)",
+     "Marcas Corpo e Chão (OCum)",
+     "Ślady na Ciele i Podłodze",
+     "Следы на теле и полу (OCum)",
+     "신체 및 바닥 흔적 (OCum)",
+     "体・床の跡 (OCum)",
+     "身体与地面痕迹 (OCum)",
+     "身體與地面痕跡 (OCum)"},
+    /* SetCumStrength */
+    {"OCum Intensity",
+     "Intensité OCum",
+     "OCum-Stärke",
+     "Intensità OCum",
+     "Intensidad OCum",
+     "Intensidade OCum",
+     "Siła OCum",
+     "Интенсивность OCum",
+     "OCum 강도",
+     "OCum 強度",
+     "OCum 强度",
+     "OCum 強度"},
+    /* SetCumDuration */
+    {"OCum Drying Duration",
+     "Durée de Séchage OCum",
+     "OCum-Trocknungsdauer",
+     "Durata Asciugatura OCum",
+     "Duración de Secado OCum",
+     "Duração de Secagem OCum",
+     "Czas Wysychania OCum",
+     "Время высыхания следов",
+     "OCum 유지 시간",
+     "OCum 持続時間",
+     "OCum 干燥时间",
+     "OCum 乾燥時間"},
+    /* SetSweat */
+    {"Dynamic Skin Sweat (OSweat)",
+     "Sueur Dynamique (OSweat)",
+     "Dynamischer Schweiß (OSweat)",
+     "Sudore Dinamico (OSweat)",
+     "Sudor Dinámico (OSweat)",
+     "Suor Dinâmico (OSweat)",
+     "Dynamiczny Pot (OSweat)",
+     "Динамический пот и блеск кожи",
+     "동적 피부 땀 효과 (OSweat)",
+     "動的スキン発汗 (OSweat)",
+     "动态皮肤汗湿 (OSweat)",
+     "動態皮膚汗濕 (OSweat)"},
+    /* SetSweatStrength */
+    {"Sweat & Wetness Strength",
+     "Intensité Sueur & Humidité",
+     "Schweiß- & Nässestärke",
+     "Intensità Sudore",
+     "Intensidad de Sudor",
+     "Intensidade do Suor",
+     "Siła Potu i Połysku",
+     "Сила пота и влажности",
+     "땀 및 윤기 강도",
+     "発汗・濡れ強度",
+     "汗湿光泽强度",
+     "汗濕光澤強度"},
+    /* SetBlush */
+    {"Dynamic Facial Blush (OBlush)",
+     "Rougeur du Visage (OBlush)",
+     "Dynamisches Erröten (OBlush)",
+     "Rossore Facciale (OBlush)",
+     "Rubor Facial Dinámico (OBlush)",
+     "Rubor Facial Dinâmico (OBlush)",
+     "Dynamiczny Rumieniec (OBlush)",
+     "Динамический румянец (OBlush)",
+     "동적 얼굴 홍조 (OBlush)",
+     "動的頬の紅潮 (OBlush)",
+     "动态面部红晕 (OBlush)",
+     "動態面部紅暈 (OBlush)"},
+    /* SetBlushStrength */
+    {"Facial Blush Strength",
+     "Intensité de la Rougeur",
+     "Errötungsstärke",
+     "Intensità Rossore",
+     "Intensidad del Rubor",
+     "Intensidade do Rubor",
+     "Siła Rumieńca",
+     "Сила румянца лица",
+     "얼굴 홍조 강도",
+     "頬の紅潮強度",
+     "面部红晕强度",
+     "面部紅暈強度"},
+    /* SetInflation */
+    {"Belly Morph Inflation (OInflation)",
+     "Gonflement du Ventre (OInflation)",
+     "Bauch-Morphing (OInflation)",
+     "Morphing Addome (OInflation)",
+     "Inflación Abdominal (OInflation)",
+     "Inflação Abdominal (OInflation)",
+     "Morfing Brzucha (OInflation)",
+     "Морфинг живота (OInflation)",
+     "복부 팽창 모핑 (OInflation)",
+     "腹部モーフ膨張 (OInflation)",
+     "腹部膨胀变形 (OInflation)",
+     "腹部膨脹變形 (OInflation)"},
+    /* SetInflationStrength */
+    {"Belly Inflation Strength",
+     "Force de Gonflement",
+     "Bauch-Morph-Stärke",
+     "Intensità Inflazione",
+     "Intensidad de Inflación",
+     "Intensidade da Inflação",
+     "Siła Morfingu Brzucha",
+     "Сила морфинга живота",
+     "복부 팽창 강도",
+     "腹部膨張強度",
+     "腹部膨胀强度",
+     "腹部膨脹強度"},
+    /* SetInflationDuration */
+    {"Belly Deflation Duration",
+     "Durée de Dégonflement",
+     "Abklingdauer Bauch-Morph",
+     "Durata Rientro Addome",
+     "Duración de Desinflado",
+     "Duração de Desinchar",
+     "Czas Powrotu Brzucha",
+     "Время спада морфинга живота",
+     "복부 복원 시간",
+     "腹部復元時間",
+     "腹部恢复时间",
+     "腹部恢復時間"},
+    /* SceneCleanActors */
+    {"Clean / Wash Actors",
+     "Nettoyer / Laver les Acteurs",
+     "Akteure Reinigen / Waschen",
+     "Pulisci / Lava Attori",
+     "Limpiar / Lavar Actores",
+     "Limpar / Lavar Atores",
+     "Umyj / Oczyść Postacie",
+     "Очистить / помыть актёров",
+     "배우 씻기 / 정리",
+     "キャラクターを洗浄",
+     "清洁 / 清洗角色",
+     "清潔 / 清洗角色"},
+    /* MsgActorsCleaned */
+    {"Actors cleaned (stains, sweat, blush & belly reset).",
+     "Acteurs nettoyés (traces, sueur, rougeur et ventre réinitialisés).",
+     "Akteure gereinigt (Spuren, Schweiß, Erröten & Bauch zurückgesetzt).",
+     "Attori puliti (segni, sudore, rossore e addome ripristinati).",
+     "Actores limpiados (marcas, sudor, rubor y abdomen reiniciados).",
+     "Atores limpos (marcas, suor, rubor e abdômen redefinidos).",
+     "Postacie oczyszczone (ślady, pot, rumieniec i brzuch zresetowane).",
+     "Актёры очищены (следы, пот, румянец и живот сброшены).",
+     "배우가 깨끗이 씻겨졌습니다.",
+     "キャラクターを洗浄しました。",
+     "角色已清洁（痕迹、汗湿、红晕与腹部已重置）。",
+     "角色已清潔（痕跡、汗濕、紅暈與腹部已重置）。"},
+    /* MsgWaterWashed */
+    {"Water washed away body stains.",
+     "L'eau a lavé les traces corporelles.",
+     "Wasser hat Körperspuren abgewaschen.",
+     "L'acqua ha lavato via i segni.",
+     "El agua lavó las marcas corporales.",
+     "A água lavou as marcas corporais.",
+     "Woda zmyła ślady z ciała.",
+     "Вода смыла следы с тела.",
+     "물에 들어가 몸의 흔적이 씻겼습니다.",
+     "水に入って体の跡が洗い流されました。",
+     "进入水中已冲净身体痕迹。",
+     "進入水中已沖淨身體痕跡。"},
 };
 
 static_assert(sizeof(kTable) / sizeof(kTable[0]) == kStrCount, "kTable row count mismatch");
@@ -3215,6 +3481,45 @@ inline const char* settingDesc(Str id) {
         case Str::SetCineWallAvoid:
             return ru ? "Подтягивает кинокамеру ближе, чтобы она не проваливалась сквозь стены."
                       : "Pulls the cinematic camera inward to avoid clipping through walls.";
+        case Str::SetVsuMode:
+            return ru ? "Поэтапное снятие слоёв одежды (верхняя -> бельё -> нагота) или режим Quickie (только низ)."
+                      : "Progressive clothing layers (Outerwear -> Underwear -> Nude) or Bottom-Only Quickie mode.";
+        case Str::SetUndressAnim:
+            return ru ? "Делает короткую паузу между снятием слоёв одежды вместо мгновенного переключения."
+                      : "Spaces out VSU clothing layer removals smoothly instead of stripping all at once.";
+        case Str::SetCumEffects:
+            return ru ? "Направленные частицы в момент оргазма, синхронизированные с пульсацией PPA."
+                      : "Directed particle bursts at climax synced to PPA throbbing pulses.";
+        case Str::SetCumDecals:
+            return ru ? "Контекстные следы на теле (лицо, грудь, живот, спина, бёдра) и полу; смываются в воде."
+                      : "Context-aware body and floor stains; dry over time or wash off in water.";
+        case Str::SetCumStrength:
+            return ru ? "Интенсивность и масштаб эффектов и следов OCum (1.0x = норма)."
+                      : "Scale and intensity multiplier for OCum particle jets and stains.";
+        case Str::SetCumDuration:
+            return ru ? "Через сколько секунд следы высыхают сами (в воде смываются сразу)."
+                      : "Seconds before stains dry naturally (entering water washes them instantly).";
+        case Str::SetSweat:
+            return ru ? "Постепенный пот и влажный блеск кожи от возбуждения, темпа и усталости."
+                      : "Progressive skin sweat and glossy wetness driven by excitement, tempo, and fatigue.";
+        case Str::SetSweatStrength:
+            return ru ? "Множитель скорости и силы появления пота и блеска кожи."
+                      : "Multiplier for sweat buildup speed and wet specular sheen.";
+        case Str::SetBlush:
+            return ru ? "Живой румянец на щеках от возбуждения, усиливающийся на оргазме и в Afterglow."
+                      : "Dynamic facial blush rising with arousal and peaking during climax & afterglow.";
+        case Str::SetBlushStrength:
+            return ru ? "Множитель насыщенности румянца лица."
+                      : "Intensity multiplier for the dynamic facial blush overlay.";
+        case Str::SetInflation:
+            return ru ? "Плавное округление живота через нативные морфы CrExpressions при внутреннем финале."
+                      : "Smooth native CrExpressions belly inflation on internal climaxes with gradual deflation.";
+        case Str::SetInflationStrength:
+            return ru ? "Амплитуда морфинга живота (складывается при повторных оргазмах)."
+                      : "Amplitude of belly morph inflation (stacks gently across multiple climaxes).";
+        case Str::SetInflationDuration:
+            return ru ? "Время плавного возврата живота к исходной форме актёра после оргазма."
+                      : "Seconds for belly inflation to deflate smoothly back to the actor's baseline.";
         default:
             return nullptr;
     }

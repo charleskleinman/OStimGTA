@@ -125,6 +125,43 @@ constexpr uint64_t SET_CURRENT_PED_WEAPON                = 0xAB6883F352096D4Dull
 constexpr uint64_t HIDE_PED_WEAPON_FOR_SCRIPTED_CUTSCENE = 0x68F53F867A8BBED0ull;
 constexpr uint32_t kUnarmedWeaponHash                    = 0x5595784Fu;
 
+// ---- Physiology: Sweat, Wetness, Water, PTFX, Decals & Blush ----
+// Helper: converts a GTA V 64-bit native hash to its GTA VI 1.0.2.1 swap32+invert form
+// (matching verified CLEAR_PED_ENV_DIRT / CLEAR_PED_BLOOD_DAMAGE above).
+constexpr uint64_t swapInvertHash(uint64_t gtavHash) {
+    return ~(((gtavHash & 0xFFFFFFFFull) << 32) | (gtavHash >> 32));
+}
+
+// Sweat & Wetness (OSweat / Wet Function)
+constexpr uint64_t SET_PED_SWEAT_VI                      = swapInvertHash(0x27B0405F59637D1Full);
+constexpr uint64_t SET_PED_SWEAT_V                       = 0x27B0405F59637D1Full;
+constexpr uint64_t SET_PED_WETNESS_HEIGHT_VI             = swapInvertHash(0x44CB6447D2571AA0ull);
+constexpr uint64_t SET_PED_WETNESS_HEIGHT_V              = 0x44CB6447D2571AA0ull;
+constexpr uint64_t SET_PED_WETNESS_THIS_FRAME_VI         = swapInvertHash(0xB5485E4907B53019ull);
+constexpr uint64_t SET_PED_WETNESS_THIS_FRAME_V          = 0xB5485E4907B53019ull;
+constexpr uint64_t CLEAR_PED_WETNESS_VI                  = swapInvertHash(0x9C720776DAA43E7Eull);
+constexpr uint64_t CLEAR_PED_WETNESS_V                   = 0x9C720776DAA43E7Eull;
+constexpr uint64_t IS_ENTITY_IN_WATER_VI                 = swapInvertHash(0xCFB0A0D8EDD145A3ull);
+constexpr uint64_t IS_ENTITY_IN_WATER_RDR                = 0xDDE5C125AC446723ull;
+
+// Particles (OCum PTFX bursts)
+constexpr uint64_t REQUEST_NAMED_PTFX_ASSET_VI           = swapInvertHash(0xB80D8756B4668AB6ull);
+constexpr uint64_t REQUEST_NAMED_PTFX_ASSET_RDR          = 0xF2B2353BBC0D4E8Full;
+constexpr uint64_t HAS_NAMED_PTFX_ASSET_LOADED_VI        = swapInvertHash(0x8702416E512EC454ull);
+constexpr uint64_t USE_PARTICLE_FX_ASSET_VI              = swapInvertHash(0x6C38AF3693A69A91ull);
+constexpr uint64_t SET_PTFX_NON_LOOPED_COLOUR_VI         = swapInvertHash(0x26143A59EF48B262ull);
+constexpr uint64_t SET_PTFX_NON_LOOPED_ALPHA_VI          = swapInvertHash(0x77168D722C58B2FCull);
+constexpr uint64_t START_PTFX_NON_LOOPED_AT_COORD_VI     = swapInvertHash(0x25129531F77B9ED3ull);
+constexpr uint64_t START_PTFX_NON_LOOPED_AT_COORD_RDR    = 0x2E80BF72EF7C87ACull;
+
+// Decals & Blush Overlay (OCum decals + OBlush)
+constexpr uint64_t ADD_DECAL_VI                          = swapInvertHash(0xB302244A1839BDADull);
+constexpr uint64_t REMOVE_DECAL_VI                       = swapInvertHash(0xED3F346429CCD659ull);
+constexpr uint64_t APPLY_PED_DAMAGE_DECAL_VI             = swapInvertHash(0x397C38AA7B4A5F83ull);
+constexpr uint64_t CLEAR_PED_DAMAGE_DECAL_BY_ZONE_VI     = swapInvertHash(0x523C79AEEFCC4A2Aull);
+constexpr uint64_t SET_PED_HEAD_OVERLAY_VI               = swapInvertHash(0x48F44967FA05CC1Eull);
+constexpr uint64_t SET_PED_HEAD_OVERLAY_COLOR_VI         = swapInvertHash(0x497BF74A7B9CB952ull);
+
 }  // namespace nid
 
 // ============================================================================
@@ -638,6 +675,179 @@ inline float getPedDirtLevel(Ped ped) {
     if (!ped.valid() || !nativeExists(nid::_GET_PED_DIRT_LEVEL)) return -1.0f;
     const float v = vh::invoke<float>(nid::_GET_PED_DIRT_LEVEL, ped);
     return std::isfinite(v) ? v : -1.0f;
+}
+
+// ---- Physiology: Sweat, Wetness, Water, PTFX, Decals & Blush (script fiber only) ----
+// Each wrapper probes verified candidate hashes lazily once and is 100% no-op when absent.
+namespace phys_nat_detail {
+inline uint64_t resolveOne(uint64_t primary, uint64_t fallback = 0ull) {
+    if (primary && nativeExists(primary)) return primary;
+    if (fallback && nativeExists(fallback)) return fallback;
+    return 0ull;
+}
+}  // namespace phys_nat_detail
+
+struct PhysiologyNativeSupport {
+    bool sweat     = false;
+    bool wetness   = false;
+    bool water     = false;
+    bool ptfx      = false;
+    bool pedDecal  = false;
+    bool worldDecal = false;
+    bool blush     = false;
+};
+
+inline PhysiologyNativeSupport queryPhysiologyNativeSupport() {
+    PhysiologyNativeSupport s{};
+    s.sweat      = phys_nat_detail::resolveOne(nid::SET_PED_SWEAT_VI, nid::SET_PED_SWEAT_V) != 0ull;
+    s.wetness    = phys_nat_detail::resolveOne(nid::SET_PED_WETNESS_HEIGHT_VI, nid::SET_PED_WETNESS_HEIGHT_V) != 0ull;
+    s.water      = phys_nat_detail::resolveOne(nid::IS_ENTITY_IN_WATER_VI, nid::IS_ENTITY_IN_WATER_RDR) != 0ull;
+    s.ptfx       = phys_nat_detail::resolveOne(nid::START_PTFX_NON_LOOPED_AT_COORD_VI, nid::START_PTFX_NON_LOOPED_AT_COORD_RDR) != 0ull;
+    s.pedDecal   = phys_nat_detail::resolveOne(nid::APPLY_PED_DAMAGE_DECAL_VI) != 0ull;
+    s.worldDecal = phys_nat_detail::resolveOne(nid::ADD_DECAL_VI) != 0ull;
+    s.blush      = phys_nat_detail::resolveOne(nid::SET_PED_HEAD_OVERLAY_VI) != 0ull;
+    return s;
+}
+
+inline bool setPedSweat(Ped ped, float sweat0to100) {
+    if (!ped.valid()) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::SET_PED_SWEAT_VI, nid::SET_PED_SWEAT_V);
+    if (!h) return false;
+    vh::invoke<void>(h, ped, std::clamp(sweat0to100, 0.0f, 100.0f));
+    return true;
+}
+
+inline bool setPedWetnessHeight(Ped ped, float height) {
+    if (!ped.valid()) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::SET_PED_WETNESS_HEIGHT_VI, nid::SET_PED_WETNESS_HEIGHT_V);
+    if (!h) return false;
+    vh::invoke<void>(h, ped, std::clamp(height, -2.0f, 2.0f));
+    return true;
+}
+
+inline bool setPedWetnessEnabledThisFrame(Ped ped) {
+    if (!ped.valid()) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::SET_PED_WETNESS_THIS_FRAME_VI, nid::SET_PED_WETNESS_THIS_FRAME_V);
+    if (!h) return false;
+    vh::invoke<void>(h, ped);
+    return true;
+}
+
+inline bool clearPedWetness(Ped ped) {
+    if (!ped.valid()) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::CLEAR_PED_WETNESS_VI, nid::CLEAR_PED_WETNESS_V);
+    if (!h) return false;
+    vh::invoke<void>(h, ped);
+    return true;
+}
+
+inline bool isEntityInWater(Entity e) {
+    if (!e.valid()) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::IS_ENTITY_IN_WATER_VI, nid::IS_ENTITY_IN_WATER_RDR);
+    if (!h) return false;
+    return vh::invoke<BOOL>(h, e) != FALSE;
+}
+
+inline bool requestNamedPtfxAsset(const char* asset) {
+    if (!asset || !*asset) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::REQUEST_NAMED_PTFX_ASSET_VI, nid::REQUEST_NAMED_PTFX_ASSET_RDR);
+    if (!h) return false;
+    vh::invoke<void>(h, asset);
+    return true;
+}
+
+inline bool hasNamedPtfxAssetLoaded(const char* asset) {
+    if (!asset || !*asset) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::HAS_NAMED_PTFX_ASSET_LOADED_VI);
+    if (!h) return false;
+    return vh::invoke<BOOL>(h, asset) != FALSE;
+}
+
+inline bool useParticleFxAsset(const char* asset) {
+    if (!asset || !*asset) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::USE_PARTICLE_FX_ASSET_VI);
+    if (!h) return false;
+    vh::invoke<void>(h, asset);
+    return true;
+}
+
+inline void setParticleFxNonLoopedColour(float r, float g, float b) {
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::SET_PTFX_NON_LOOPED_COLOUR_VI);
+    if (!h) return;
+    vh::invoke<void>(h, std::clamp(r, 0.0f, 1.0f), std::clamp(g, 0.0f, 1.0f), std::clamp(b, 0.0f, 1.0f));
+}
+
+inline void setParticleFxNonLoopedAlpha(float alpha) {
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::SET_PTFX_NON_LOOPED_ALPHA_VI);
+    if (!h) return;
+    vh::invoke<void>(h, std::clamp(alpha, 0.0f, 1.0f));
+}
+
+inline bool startParticleFxNonLoopedAtCoord(const char* fxName, Vector3 pos, Vector3 rotDeg, float scale,
+                                            bool xAxis = false, bool yAxis = false, bool zAxis = false) {
+    if (!fxName || !*fxName) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::START_PTFX_NON_LOOPED_AT_COORD_VI,
+                                                          nid::START_PTFX_NON_LOOPED_AT_COORD_RDR);
+    if (!h) return false;
+    vh::invoke<BOOL>(h, fxName, pos.x, pos.y, pos.z, rotDeg.x, rotDeg.y, rotDeg.z,
+                     std::clamp(scale, 0.02f, 3.0f),
+                     xAxis ? TRUE : FALSE, yAxis ? TRUE : FALSE, zAxis ? TRUE : FALSE);
+    return true;
+}
+
+inline int addWorldDecal(int decalType, Vector3 pos, Vector3 dir, Vector3 side,
+                         float width, float height, float r, float g, float b, float alpha,
+                         float timeoutSec) {
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::ADD_DECAL_VI);
+    if (!h) return 0;
+    return vh::invoke<int>(h, decalType,
+                           pos.x, pos.y, pos.z,
+                           dir.x, dir.y, dir.z,
+                           side.x, side.y, side.z,
+                           width, height, r, g, b, alpha,
+                           timeoutSec, FALSE, FALSE, TRUE);
+}
+
+inline void removeWorldDecal(int decalHandle) {
+    if (decalHandle <= 0) return;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::REMOVE_DECAL_VI);
+    if (!h) return;
+    vh::invoke<void>(h, decalHandle);
+}
+
+inline bool applyPedDamageDecal(Ped ped, int zone, float xOff, float yOff, float rotDeg,
+                                float scale, float alpha, int variation, bool fadeIn,
+                                const char* decalName) {
+    if (!ped.valid() || !decalName || !*decalName) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::APPLY_PED_DAMAGE_DECAL_VI);
+    if (!h) return false;
+    vh::invoke<void>(h, ped, zone, xOff, yOff, rotDeg, scale, alpha, variation,
+                     fadeIn ? TRUE : FALSE, decalName);
+    return true;
+}
+
+inline bool clearPedDamageDecalByZone(Ped ped, int zone, const char* decalName) {
+    if (!ped.valid() || !decalName || !*decalName) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::CLEAR_PED_DAMAGE_DECAL_BY_ZONE_VI);
+    if (!h) return false;
+    vh::invoke<void>(h, ped, zone, decalName);
+    return true;
+}
+
+inline bool setPedHeadOverlay(Ped ped, int overlayId, int index, float opacity) {
+    if (!ped.valid()) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::SET_PED_HEAD_OVERLAY_VI);
+    if (!h) return false;
+    vh::invoke<void>(h, ped, overlayId, index, std::clamp(opacity, 0.0f, 1.0f));
+    return true;
+}
+
+inline bool setPedHeadOverlayColor(Ped ped, int overlayId, int colorType, int colorId, int secondColorId) {
+    if (!ped.valid()) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::SET_PED_HEAD_OVERLAY_COLOR_VI);
+    if (!h) return false;
+    vh::invoke<void>(h, ped, overlayId, colorType, colorId, secondColorId);
+    return true;
 }
 
 // ---- Localization (strictly call on scriptMain fiber only!) ----

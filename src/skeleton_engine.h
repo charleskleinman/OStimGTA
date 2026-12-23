@@ -6152,8 +6152,10 @@ inline void applyPoseToActor(const ActivePoseState* state,
     //     NOTE: SkeletonUpdateBone multiplies scale cumulatively down the hierarchy, so apply
     //     erect scale ONLY on k==1 (MH_C_Penis01) and 1.0 on all others!
     //     Applying oralAim + PPA here (BEFORE guardedSkelUpdate) ensures zero tearing/jitter across all passes.
+    ostim::ppa::PpaOutput ppaOut{};
+    bool                  hasPpaOut = false;
     if (actor.penis.hasPenis) {
-        ostim::ppa::PpaOutput ppaOut{};
+        hasPpaOut = true;
         if (!fc.lowerUndressed) {
             // Keep penis flaccid inside clothing until lower garments are stripped
             ostim::ppa::resetActor(actorIdx);
@@ -6478,6 +6480,41 @@ inline void applyPoseToActor(const ActivePoseState* state,
             }
             cc.seq.store((s + 2u) & ~1u, std::memory_order_release);
         }
+    }
+
+    // 4a-bis. Publish live MH_C_PenisTip world pose & PPA arterial throb telemetry for OCum PTFX alignment
+    if (actorIdx >= 0 && actorIdx < kMaxActors && actor.penis.hasPenis && hasPpaOut && fc.lowerUndressed) {
+        const int16_t tipIdx  = (actor.penis.boneIdx[5] >= 0) ? actor.penis.boneIdx[5]
+                              : (actor.penis.boneIdx[4] >= 0) ? actor.penis.boneIdx[4]
+                              : actor.penis.boneIdx[3];
+        const int16_t prevIdx = (actor.penis.boneIdx[4] >= 0 && actor.penis.boneIdx[4] != tipIdx) ? actor.penis.boneIdx[4]
+                              : (actor.penis.boneIdx[3] >= 0 && actor.penis.boneIdx[3] != tipIdx) ? actor.penis.boneIdx[3]
+                              : actor.penis.boneIdx[0];
+        float tipW[3] = {}, prevW[3] = {};
+        if (tipIdx >= 0 && guardedWorldPos(skelObj, tipIdx, tipW)) {
+            ostim::ppa::PenisTipTelemetry tel{};
+            tel.tipPos[0]     = tipW[0];
+            tel.tipPos[1]     = tipW[1];
+            tel.tipPos[2]     = tipW[2];
+            tel.climaxThrob   = ppaOut.climaxThrob;
+            tel.erectFactor   = ppaOut.erectFactor;
+            tel.depth01       = ppaOut.depth01;
+            tel.partnerIdx    = g_oralAim[actorIdx].partnerIdx;
+            tel.isPenetrating = g_oralAim[actorIdx].isPenetrating;
+            tel.timestampSec  = nowSec;
+            if (prevIdx >= 0 && guardedWorldPos(skelObj, prevIdx, prevW)) {
+                float d[3] = {tipW[0] - prevW[0], tipW[1] - prevW[1], tipW[2] - prevW[2]};
+                if (math::vnorm(d)) {
+                    tel.tipDir[0] = d[0];
+                    tel.tipDir[1] = d[1];
+                    tel.tipDir[2] = d[2];
+                }
+            }
+            tel.valid = std::isfinite(tipW[0] + tipW[1] + tipW[2]);
+            ostim::ppa::publishPenisTip(actorIdx, tel);
+        }
+    } else if (actorIdx >= 0 && actorIdx < kMaxActors && actor.penis.hasPenis) {
+        ostim::ppa::clearPenisTip(actorIdx);
     }
 
     // 4b. Mode-Aware 3D Closed-Form Penis Aim (ZERO FEEDBACK LOOP):

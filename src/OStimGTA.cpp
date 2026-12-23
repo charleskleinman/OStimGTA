@@ -61,6 +61,7 @@
 #include "saved_characters.h"
 #include "vicepeds_compat.h"
 #include "undress_metaped.h"
+#include "physiology_engine.h"
 #include "facial_engine.h"
 #include "facial_expressions.h"
 #include "audio_engine.h"
@@ -152,6 +153,7 @@ static face_expr::Library           g_exprLib;
 static face_expr::Director          g_exprDirector;
 static_assert(face_driver::kMaxActors == skel::kMaxActors, "face and skeleton actor limits must match");
 static AudioEngine                  g_audio;
+static phys_rt::PhysiologyDriver    g_phys;
 static ui::UiOverlay                g_ui;
 
 static std::string                  g_gameDir;
@@ -1109,6 +1111,58 @@ static ThreadCallbacks makeThreadCallbacks() {
         noteAnatomy(ped);
     };
 
+    cb.onUndressVsu = [](Ped ped, vsu::UndressStage stage, bool bottomOnly,
+                         const FemaleAppearance& femApp, const MaleAppearance& maleApp) {
+        if (!g_cfg.autoUndress && !g_cfg.undressAtStart && !g_manualUndressOverride) return;
+        if (vicepeds::isCustomPed(ped)) {
+            if (g_manualUndressOverride || !s_vpUndressWarnedThisScene) {
+                s_vpUndressWarnedThisScene = true;
+                const char* msg = (i18n::getLang() == i18n::Lang::RU)
+                                      ? "VicePeds: персонажи не раздеваются — нужна раздетая модель (.character)"
+                                      : "VicePeds: custom characters cannot be undressed — use a nude .character model";
+                setBanner(msg, 4500ULL, false);
+            }
+        }
+        undressPedVsuStage(ped, stage, bottomOnly, g_cfg.applyAnatomy, &femApp, &maleApp);
+        noteAnatomy(ped);
+    };
+
+    cb.onClimaxEvent = [](int actorIdx, Ped actorPed, bool actorIsFemale,
+                          int partnerIdx, Ped partnerPed, uint8_t penisTargetMode,
+                          bool isPullout, bool isFacial, bool isChest, bool isBack,
+                          bool isThigh, bool partnerOral, float climaxDurSec) {
+        phys_rt::ClimaxEventInfo ev{};
+        ev.actorIdx        = actorIdx;
+        ev.actorPed        = actorPed;
+        ev.actorIsFemale   = actorIsFemale;
+        ev.partnerIdx      = partnerIdx;
+        ev.partnerPed      = partnerPed;
+        ev.penisTargetMode = penisTargetMode;
+        ev.isPullout       = isPullout;
+        ev.isFacialTagged  = isFacial;
+        ev.isChestTagged   = isChest;
+        ev.isBackTagged    = isBack;
+        ev.isThighTagged   = isThigh;
+        ev.partnerOral     = partnerOral;
+        ev.climaxDurSec    = climaxDurSec;
+
+        Vector3 facePos{}, faceFwd{}, faceUp{};
+        bool hasFace = false;
+        Vector3 torsoPos{}, pelvisPos{};
+        bool hasBody = false;
+        if (partnerPed.valid() && nat::doesEntityExist(partnerPed)) {
+            hasFace = g_skelMgr.getActorFacePoseWorld(partnerPed, facePos, faceFwd, faceUp);
+            const Vector3 pBase = nat::getEntityCoords(partnerPed);
+            pelvisPos = pBase;
+            torsoPos  = Vector3{pBase.x, pBase.y, pBase.z + 0.24f};
+            hasBody   = true;
+        }
+        g_phys.onClimaxEvent(ev,
+                             hasFace ? &facePos   : nullptr,
+                             hasBody ? &torsoPos  : nullptr,
+                             hasBody ? &pelvisPos : nullptr);
+    };
+
     cb.onRedress = [](Ped ped) {
         s_vpUndressWarnedThisScene = false;
         redressPed(ped);
@@ -1722,6 +1776,7 @@ static void stopActiveScene(bool redress) {
     g_facial.clearAll();
     g_exprDirector.clearAll();
     g_audio.stopAll();
+    g_phys.onSceneEnded();
     g_ui.setHeadMarker({});
     g_sceneActive.store(false, std::memory_order_relaxed);
     setSceneActiveEnv(false);
@@ -2019,6 +2074,7 @@ static void applyAllConfigToEngines() {
     skel::g_enableBreathingAndSpasms.store(g_cfg.enableBreathingAndSpasms, std::memory_order_relaxed);
     ppa::g_enabled.store(g_cfg.enablePPA, std::memory_order_relaxed);
     ppa::g_strength.store(std::clamp(g_cfg.ppaStrength, 0.0f, 2.0f), std::memory_order_relaxed);
+    g_phys.applyConfig(g_cfg);
     hair_fix::g_enabled.store(false, std::memory_order_relaxed);
 }
 
@@ -2211,6 +2267,21 @@ static void processUiCommands() {
                     g_viewDirty = true;
                 }
                 break;
+
+            case ui::UiCommandType::CLEAN_ACTORS: {
+                if (g_thread.isActive()) {
+                    const auto& acts = g_thread.actors();
+                    for (size_t i = 0; i < acts.size(); ++i) {
+                        g_phys.cleanPed(acts[i].ped, /*resetInflation=*/true);
+                        skel::requestSoftMorphRecapture(static_cast<int>(i), 300ULL);
+                    }
+                }
+                g_phys.cleanPed(nat::playerPedId(), /*resetInflation=*/true);
+                g_phys.cleanAllTracked(/*resetInflation=*/true);
+                setBanner(i18n::tr(i18n::Str::MsgActorsCleaned), 3000ULL, false);
+                g_viewDirty = true;
+                break;
+            }
 
             case ui::UiCommandType::SWAP_ROLES:
                 if (g_thread.isActive() && g_thread.actorCount() >= 2) {
@@ -2435,9 +2506,24 @@ static void processUiCommands() {
                 g_cfg.autoUndress                 = p.autoUndress;
                 g_cfg.undressAtStart              = p.undressAtStart;
                 g_cfg.partialUndressing           = p.partialUndressing;
+                g_cfg.vsuMode                     = std::clamp(p.vsuMode, 0, 2);
+                g_cfg.enableUndressAnim           = p.enableUndressAnim;
                 g_cfg.applyAnatomy                = p.applyAnatomy;
                 g_cfg.redressOnEnd                = p.redressOnEnd;
                 g_cfg.noDirt                      = p.noDirt;
+
+                // Physiology (Block 1: OCum Ascended, OSweat, OBlush, OInflation)
+                g_cfg.enableCumEffects            = p.enableCumEffects;
+                g_cfg.enableCumDecals             = p.enableCumDecals;
+                g_cfg.cumStrength                 = std::clamp(p.cumStrength, 0.0f, 2.0f);
+                g_cfg.cumDurationSec              = std::clamp(p.cumDurationSec, 30.0f, 600.0f);
+                g_cfg.enableSweat                 = p.enableSweat;
+                g_cfg.sweatStrength               = std::clamp(p.sweatStrength, 0.0f, 2.0f);
+                g_cfg.enableBlush                 = p.enableBlush;
+                g_cfg.blushStrength               = std::clamp(p.blushStrength, 0.0f, 2.0f);
+                g_cfg.enableInflation             = p.enableInflation;
+                g_cfg.inflationStrength           = std::clamp(p.inflationStrength, 0.0f, 2.0f);
+                g_cfg.inflationDurationSec        = std::clamp(p.inflationDurationSec, 20.0f, 600.0f);
 
                 // Excitement
                 g_cfg.maleExcitementMult          = std::clamp(p.maleExcitementMult, 0.1f, 5.0f);
@@ -4043,6 +4129,39 @@ static void scriptMain() {
             }
         }
 
+        // ---- 4e. Block 1 Physiology tick (OCum PTFX/decals, OSweat, OBlush, OInflation, water wash) ----
+        // Runs both in-scene and post-scene so sweat/blush/stains/belly inflation decay smoothly.
+        {
+            std::vector<phys_rt::ActiveActorPhysInput> physInputs;
+            if (g_thread.isActive()) {
+                const auto& acts = g_thread.actors();
+                const float dispSpd = g_thread.displaySpeed();
+                physInputs.reserve(acts.size());
+                for (size_t i = 0; i < acts.size(); ++i) {
+                    phys_rt::ActiveActorPhysInput in{};
+                    in.slotIdx      = static_cast<int>(i);
+                    in.ped          = acts[i].ped;
+                    in.isFemale     = acts[i].isFemale;
+                    in.isClimaxing  = acts[i].isClimaxing;
+                    in.isAfterglow  = acts[i].isAfterglow;
+                    in.isIdlePose   = acts[i].isIdlePose;
+                    in.excitement01 = std::clamp(acts[i].excitement * 0.01f, 0.0f, 1.0f);
+                    in.stamina01    = std::clamp(acts[i].stamina, 0.0f, 1.0f);
+                    in.displaySpeed = dispSpd;
+                    physInputs.push_back(in);
+                }
+            }
+            bool bellyChanged = false;
+            int  changedSlot  = -1;
+            const bool waterWashed = g_phys.tick(dtSec, physInputs, &bellyChanged, &changedSlot);
+            if (bellyChanged && changedSlot >= 0) {
+                skel::requestSoftMorphRecapture(changedSlot, 300ULL);
+            }
+            if (waterWashed) {
+                setBanner(i18n::tr(i18n::Str::MsgWaterWashed), 2800ULL, false);
+            }
+        }
+
         // ---- 5. Tick FreeCam / Normal-Mode Scene Zoom Camera ----
         const Ped curPlayerPed = nat::playerPedId();
         if (g_thread.isActive() && curPlayerPed.valid() && nat::doesEntityExist(curPlayerPed)) {
@@ -4206,6 +4325,7 @@ static void scriptMain() {
         nat::setScriptedSceneMode(false);
         g_scriptedSceneCamMode = false;
     }
+    g_phys.shutdown();
     g_audio.stopAll();
     g_audio.shutdown(false);
 }

@@ -23,6 +23,7 @@
 #include "ostim_graph.h"
 #include "saved_characters.h"
 #include "vicepeds_compat.h"
+#include "vsu_undress.h"
 
 namespace ostim {
 
@@ -54,6 +55,13 @@ struct ThreadCallbacks {
     std::function<void(Ped ped, uint32_t stripMask, bool fullStrip,
                        const FemaleAppearance& femApp,
                        const MaleAppearance& maleApp)>                             onUndress;
+    std::function<void(Ped ped, vsu::UndressStage stage, bool bottomOnly,
+                       const FemaleAppearance& femApp,
+                       const MaleAppearance& maleApp)>                             onUndressVsu;
+    std::function<void(int actorIdx, Ped actorPed, bool actorIsFemale,
+                       int partnerIdx, Ped partnerPed, uint8_t penisTargetMode,
+                       bool isPullout, bool isFacial, bool isChest, bool isBack,
+                       bool isThigh, bool partnerOral, float climaxDurSec)>        onClimaxEvent;
     std::function<void(Ped ped)>                                                   onRedress;
     std::function<bool(Ped ped, bool isFemale, bool isPlayer,
                        const FemaleAppearance& femApp,
@@ -114,6 +122,7 @@ struct ThreadActorState {
     float            moanCooldown  = 2.0f;
     bool             undressed     = false;
     uint32_t         strippedMask  = 0;
+    vsu::ActorVsuController vsu{};
     FemaleAppearance femaleApp{};
     MaleAppearance   maleApp{};
 
@@ -170,6 +179,7 @@ struct ActorSnapshot {
     bool        isAfterglow   = false;
     float       stamina       = 1.0f;
     bool             undressed     = false;
+    uint8_t          vsuStage      = 0;
     ActorAlign       align{};
     int              effectiveSosBend = 0;
     FemaleAppearance femaleApp{};
@@ -282,6 +292,7 @@ public:
         }
         return false;
     }
+    float displaySpeed() const { return currentDisplaySpeed(); }
     bool autoScaleActors() const { return autoScaleActors_; }
     void setAutoScaleActors(bool enabled) {
         if (autoScaleActors_ == enabled) return;
@@ -311,6 +322,8 @@ public:
         autoUndress_                 = cfg.autoUndress;
         undressAtStart_              = cfg.undressAtStart;
         partialUndressing_           = cfg.partialUndressing;
+        vsuMode_                     = vsu::clampVsuMode(cfg.vsuMode);
+        enableUndressAnim_           = cfg.enableUndressAnim;
         redressOnEnd_                = cfg.redressOnEnd;
         noDirt_                      = cfg.noDirt;
         rememberAppearance_          = cfg.rememberAppearance;
@@ -436,17 +449,40 @@ public:
         setSceneActiveEnv(true);
         enterNode(initial, false);
 
-        // Optional full undress immediately at scene start (if undressAtStart is enabled)
-        if (undressAtStart_ && cb_.onUndress) {
+        // Optional undress immediately at scene start (if undressAtStart is enabled)
+        if (undressAtStart_ && (cb_.onUndress || cb_.onUndressVsu)) {
+            const bool bottomOnly = (vsuMode_ == vsu::VsuMode::BottomOnly);
             for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
                 const bool noStrip = (currentNode_ && i < static_cast<int>(currentNode_->actors.size())) &&
                                      currentNode_->actors[static_cast<size_t>(i)].noStrip;
                 if (noStrip) continue;
                 ThreadActorState& a = actors_[static_cast<size_t>(i)];
                 if (!a.undressed) {
-                    a.undressed     = true;
-                    a.strippedMask  = 0xFFFFFFFFu;
-                    cb_.onUndress(a.ped, 0xFFFFFFFFu, true, a.femaleApp, a.maleApp);
+                    if (bottomOnly && cb_.onUndressVsu) {
+                        a.vsu.currentStage  = static_cast<uint8_t>(vsu::UndressStage::Nude);
+                        a.vsu.pendingStage  = static_cast<uint8_t>(vsu::UndressStage::Nude);
+                        a.vsu.stepDelaySec  = 0.0f;
+                        a.vsu.introCueFired = false;
+                        a.strippedMask     |= vsu::stageToEquivalentMask(vsu::UndressStage::Nude, true);
+                        cb_.onUndressVsu(a.ped, vsu::UndressStage::Nude, true, a.femaleApp, a.maleApp);
+                    } else if (vsuMode_ == vsu::VsuMode::Staged && cb_.onUndressVsu) {
+                        // In Staged mode, strip outerwear immediately at scene start if still dressed.
+                        if (a.vsu.currentStage < static_cast<uint8_t>(vsu::UndressStage::Outerwear)) {
+                            a.vsu.currentStage  = static_cast<uint8_t>(vsu::UndressStage::Outerwear);
+                            a.vsu.pendingStage  = std::max(a.vsu.pendingStage, a.vsu.currentStage);
+                            a.vsu.stepDelaySec  = 0.0f;
+                            a.strippedMask     |= vsu::stageToEquivalentMask(vsu::UndressStage::Outerwear, false);
+                            cb_.onUndressVsu(a.ped, vsu::UndressStage::Outerwear, false, a.femaleApp, a.maleApp);
+                        }
+                    } else if (cb_.onUndress) {
+                        a.undressed         = true;
+                        a.strippedMask      = 0xFFFFFFFFu;
+                        a.vsu.currentStage  = static_cast<uint8_t>(vsu::UndressStage::Nude);
+                        a.vsu.pendingStage  = static_cast<uint8_t>(vsu::UndressStage::Nude);
+                        a.vsu.stepDelaySec  = 0.0f;
+                        a.vsu.introCueFired = false;
+                        cb_.onUndress(a.ped, 0xFFFFFFFFu, true, a.femaleApp, a.maleApp);
+                    }
                     if (!a.savedExprs.empty() && cb_.onReapplyExprs) {
                         cb_.onReapplyExprs(a.ped, a.savedExprs);
                     }
@@ -592,6 +628,9 @@ public:
         // 6. Excitement, Climax & Voice Moans (may end scene if endOnPlayerOrgasm / endOnAllOrgasm)
         updateExcitementAndVocals(dtSec);
         if (!active_) return;
+
+        // 6b. VSU progressive staged undressing progression
+        updateVsuProgression(dtSec);
 
         // 7. Facial Expression & Eye Look updates (20 Hz)
         facialAccum_ += dtSec;
@@ -761,6 +800,57 @@ public:
         if (cb_.onPlaySound) {
             cb_.onPlaySound("climax", nat::getEntityCoords(a.ped), a.isFemale);
         }
+        if (cb_.onClimaxEvent) {
+            bool isPullout = false, isFacial = false, isChest = false, isBack = false, isThigh = false;
+            if (currentNode_) {
+                auto scanHint = [&](const std::string& raw) {
+                    const std::string lo = strutil::toLower(raw);
+                    if (lo.find("pullout") != std::string::npos || lo.find("pull_out") != std::string::npos ||
+                        lo.find("cumon") != std::string::npos) isPullout = true;
+                    if (lo.find("facial") != std::string::npos || lo.find("onface") != std::string::npos ||
+                        lo.find("cumface") != std::string::npos) isFacial = true;
+                    if (lo.find("boobjob") != std::string::npos || lo.find("chest") != std::string::npos ||
+                        lo.find("tits") != std::string::npos || lo.find("belly") != std::string::npos ||
+                        lo.find("stomach") != std::string::npos) isChest = true;
+                    if (lo.find("back") != std::string::npos || lo.find("doggy") != std::string::npos ||
+                        lo.find("butt") != std::string::npos || lo.find("onass") != std::string::npos) isBack = true;
+                    if (lo.find("thigh") != std::string::npos || lo.find("intercrural") != std::string::npos) isThigh = true;
+                };
+                scanHint(currentNode_->id);
+                scanHint(currentNode_->displayName);
+                for (const std::string& t : currentNode_->tags) scanHint(t);
+                for (const SceneActionRef& act : currentNode_->actions) scanHint(act.type);
+            }
+
+            // Pick receiving partner slot (explicit penetration target first, else opposite-sex / nearest other)
+            int partnerIdx = -1;
+            if (a.penisTargetSlot >= 0 && a.penisTargetSlot < static_cast<int>(actors_.size()) &&
+                a.penisTargetSlot != actorIdx) {
+                partnerIdx = a.penisTargetSlot;
+            } else {
+                for (int j = 0; j < static_cast<int>(actors_.size()); ++j) {
+                    if (j == actorIdx) continue;
+                    if (actors_[static_cast<size_t>(j)].isGivingOral) { partnerIdx = j; break; }
+                }
+                if (partnerIdx < 0) {
+                    for (int j = 0; j < static_cast<int>(actors_.size()); ++j) {
+                        if (j == actorIdx) continue;
+                        if (actors_[static_cast<size_t>(j)].isFemale != a.isFemale) { partnerIdx = j; break; }
+                    }
+                }
+                if (partnerIdx < 0) {
+                    for (int j = 0; j < static_cast<int>(actors_.size()); ++j) {
+                        if (j != actorIdx) { partnerIdx = j; break; }
+                    }
+                }
+            }
+            const Ped partnerPed = (partnerIdx >= 0) ? actors_[static_cast<size_t>(partnerIdx)].ped : Ped{};
+            const bool partnerOral = (partnerIdx >= 0) && actors_[static_cast<size_t>(partnerIdx)].isGivingOral;
+
+            cb_.onClimaxEvent(actorIdx, a.ped, a.isFemale, partnerIdx, partnerPed,
+                              a.penisTargetMode, isPullout, isFacial, isChest, isBack, isThigh,
+                              partnerOral, climaxDurationSec_);
+        }
         if (cb_.onNotify) {
             char msgBuf[128];
             std::snprintf(msgBuf, sizeof(msgBuf), i18n::tr(i18n::Str::MsgThreadClimaxFmt), a.name.c_str());
@@ -906,10 +996,15 @@ public:
             if (anyUndressed) {
                 a.undressed    = false;
                 a.strippedMask = 0u;
+                a.vsu.reset();
                 if (cb_.onRedress) cb_.onRedress(a.ped);
             } else {
-                a.undressed    = true;
-                a.strippedMask = 0xFFFFFFFFu;
+                a.undressed         = true;
+                a.strippedMask      = 0xFFFFFFFFu;
+                a.vsu.currentStage  = static_cast<uint8_t>(vsu::UndressStage::Nude);
+                a.vsu.pendingStage  = static_cast<uint8_t>(vsu::UndressStage::Nude);
+                a.vsu.stepDelaySec  = 0.0f;
+                a.vsu.introCueFired = false;
                 if (cb_.onUndress) cb_.onUndress(a.ped, 0xFFFFFFFFu, true, a.femaleApp, a.maleApp);
                 if (!a.savedExprs.empty() && cb_.onReapplyExprs) {
                     cb_.onReapplyExprs(a.ped, a.savedExprs);
@@ -1298,6 +1393,8 @@ private:
     bool                          autoUndress_                 = true;
     bool                          undressAtStart_              = false;
     bool                          partialUndressing_           = true;
+    vsu::VsuMode                  vsuMode_                     = vsu::VsuMode::Staged;
+    bool                          enableUndressAnim_           = true;
     bool                          redressOnEnd_                = true;
     bool                          noDirt_                      = true;   // see washActorsDirt()
     float                         noDirtAccum_                 = 0.0f;
@@ -2238,25 +2335,101 @@ private:
 
         // Apply automatic undressing required by scene actions (unless actor has noStrip)
         if (autoUndress_) {
-            for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
-                const bool noStrip = (i < static_cast<int>(currentNode_->actors.size())) &&
-                                     currentNode_->actors[static_cast<size_t>(i)].noStrip;
-                if (noStrip) continue;
-                ThreadActorState& a = actors_[static_cast<size_t>(i)];
-                const uint32_t reqMask  = pendingStripMask[static_cast<size_t>(i)];
-                const bool     wantFull = pendingFullStrip[static_cast<size_t>(i)] ||
-                                          (!partialUndressing_ && reqMask != 0u);
-                const uint32_t effMask  = wantFull ? 0xFFFFFFFFu : reqMask;
-                const uint32_t newMask  = effMask & (~a.strippedMask);
-                if ((wantFull && !a.undressed) || newMask != 0u) {
-                    a.strippedMask |= effMask;
-                    if (wantFull) a.undressed = true;
-                    if (cb_.onUndress) cb_.onUndress(a.ped, effMask, wantFull, a.femaleApp, a.maleApp);
-                    if (!a.savedExprs.empty() && cb_.onReapplyExprs) {
-                        cb_.onReapplyExprs(a.ped, a.savedExprs);
+            if (vsuMode_ != vsu::VsuMode::Off && cb_.onUndressVsu) {
+                const bool bottomOnly = (vsuMode_ == vsu::VsuMode::BottomOnly);
+                for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+                    const bool noStrip = (i < static_cast<int>(currentNode_->actors.size())) &&
+                                         currentNode_->actors[static_cast<size_t>(i)].noStrip;
+                    if (noStrip) continue;
+                    ThreadActorState& a = actors_[static_cast<size_t>(i)];
+                    const vsu::VsuSceneSignals sig = buildVsuSignals(
+                        a, pendingStripMask[static_cast<size_t>(i)], pendingFullStrip[static_cast<size_t>(i)]);
+                    const vsu::UndressStage desired = vsu::computeDesiredStage(vsuMode_, sig);
+                    const bool urgent = !enableUndressAnim_;
+                    a.vsu.requestStage(desired, enableUndressAnim_, urgent);
+                    if (!enableUndressAnim_) {
+                        vsu::UndressStage applied = vsu::UndressStage::Dressed;
+                        if (a.vsu.tick(0.0f, false, applied)) {
+                            applyVsuStageToActor(a, applied, bottomOnly);
+                        }
                     }
-                    a.hasAppliedPos = false;  // Re-verify Z after clothing/shoe change
                 }
+            } else {
+                for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+                    const bool noStrip = (i < static_cast<int>(currentNode_->actors.size())) &&
+                                         currentNode_->actors[static_cast<size_t>(i)].noStrip;
+                    if (noStrip) continue;
+                    ThreadActorState& a = actors_[static_cast<size_t>(i)];
+                    const uint32_t reqMask  = pendingStripMask[static_cast<size_t>(i)];
+                    const bool     wantFull = pendingFullStrip[static_cast<size_t>(i)] ||
+                                              (!partialUndressing_ && reqMask != 0u);
+                    const uint32_t effMask  = wantFull ? 0xFFFFFFFFu : reqMask;
+                    const uint32_t newMask  = effMask & (~a.strippedMask);
+                    if ((wantFull && !a.undressed) || newMask != 0u) {
+                        a.strippedMask |= effMask;
+                        if (wantFull) a.undressed = true;
+                        if (cb_.onUndress) cb_.onUndress(a.ped, effMask, wantFull, a.femaleApp, a.maleApp);
+                        if (!a.savedExprs.empty() && cb_.onReapplyExprs) {
+                            cb_.onReapplyExprs(a.ped, a.savedExprs);
+                        }
+                        a.hasAppliedPos = false;  // Re-verify Z after clothing/shoe change
+                    }
+                }
+            }
+        }
+    }
+
+    vsu::VsuSceneSignals buildVsuSignals(const ThreadActorState& a,
+                                         uint32_t reqMask = 0u,
+                                         bool wantFull = false) const {
+        constexpr uint32_t kTorsoMask = (1u << (32 - 30)) | (1u << (56 - 30));
+        constexpr uint32_t kLowerMask = (1u << (32 - 30)) | (1u << (52 - 30)) |
+                                        (1u << (53 - 30)) | (1u << (54 - 30));
+        vsu::VsuSceneSignals sig{};
+        sig.autoUndress     = autoUndress_;
+        sig.undressAtStart  = undressAtStart_;
+        sig.noStrip         = false;
+        sig.isIdlePose      = a.isIdlePose;
+        sig.isKissing       = a.isKissing;
+        sig.isOral          = a.isGivingOral || a.isReceivingOral || (a.penisTargetMode == 1);
+        sig.isSexualAction  = (a.penisTargetMode >= 2) ||
+                              (currentNode_ && graph_ && graph_->isNodeSexual(*currentNode_));
+        sig.isForeplay      = !sig.isIdlePose && !sig.isSexualAction && !sig.isOral;
+        sig.wantsTorsoStrip = (reqMask & kTorsoMask) != 0u;
+        sig.wantsLowerStrip = (reqMask & kLowerMask) != 0u;
+        sig.wantsFullStrip  = wantFull;
+        sig.excitement      = a.excitement;
+        sig.currentStage    = a.vsu.currentStage;
+        return sig;
+    }
+
+    void applyVsuStageToActor(ThreadActorState& a, vsu::UndressStage stage, bool bottomOnly) {
+        if (!cb_.onUndressVsu || !nat::doesEntityExist(a.ped)) return;
+        a.strippedMask |= vsu::stageToEquivalentMask(stage, bottomOnly);
+        if (stage == vsu::UndressStage::Nude && !bottomOnly) {
+            a.undressed = true;
+        }
+        cb_.onUndressVsu(a.ped, stage, bottomOnly, a.femaleApp, a.maleApp);
+        if (!a.savedExprs.empty() && cb_.onReapplyExprs) {
+            cb_.onReapplyExprs(a.ped, a.savedExprs);
+        }
+        a.hasAppliedPos = false;
+    }
+
+    void updateVsuProgression(float dtSec) {
+        if (!autoUndress_ || vsuMode_ == vsu::VsuMode::Off || !currentNode_ || !cb_.onUndressVsu) return;
+        const bool bottomOnly = (vsuMode_ == vsu::VsuMode::BottomOnly);
+        for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
+            const bool noStrip = (i < static_cast<int>(currentNode_->actors.size())) &&
+                                 currentNode_->actors[static_cast<size_t>(i)].noStrip;
+            if (noStrip) continue;
+            ThreadActorState& a = actors_[static_cast<size_t>(i)];
+            const vsu::VsuSceneSignals sig = buildVsuSignals(a);
+            const vsu::UndressStage desired = vsu::computeDesiredStage(vsuMode_, sig);
+            a.vsu.requestStage(desired, enableUndressAnim_, !enableUndressAnim_);
+            vsu::UndressStage applied = vsu::UndressStage::Dressed;
+            if (a.vsu.tick(dtSec, enableUndressAnim_, applied)) {
+                applyVsuStageToActor(a, applied, bottomOnly);
             }
         }
     }
@@ -2430,8 +2603,12 @@ private:
         }
         if (text == "OStimUndress") {
             if (autoUndress_) {
-                a.undressed    = true;
-                a.strippedMask = 0xFFFFFFFFu;
+                a.undressed         = true;
+                a.strippedMask      = 0xFFFFFFFFu;
+                a.vsu.currentStage  = static_cast<uint8_t>(vsu::UndressStage::Nude);
+                a.vsu.pendingStage  = static_cast<uint8_t>(vsu::UndressStage::Nude);
+                a.vsu.stepDelaySec  = 0.0f;
+                a.vsu.introCueFired = false;
                 if (cb_.onUndress) cb_.onUndress(a.ped, 0xFFFFFFFFu, true, a.femaleApp, a.maleApp);
                 if (!a.savedExprs.empty() && cb_.onReapplyExprs) {
                     cb_.onReapplyExprs(a.ped, a.savedExprs);
@@ -2444,8 +2621,12 @@ private:
                 const std::string arg = text.substr(20);
                 const uint32_t mask = static_cast<uint32_t>(std::strtoul(arg.c_str(), nullptr, 0));
                 if (!partialUndressing_) {
-                    a.undressed    = true;
-                    a.strippedMask = 0xFFFFFFFFu;
+                    a.undressed         = true;
+                    a.strippedMask      = 0xFFFFFFFFu;
+                    a.vsu.currentStage  = static_cast<uint8_t>(vsu::UndressStage::Nude);
+                    a.vsu.pendingStage  = static_cast<uint8_t>(vsu::UndressStage::Nude);
+                    a.vsu.stepDelaySec  = 0.0f;
+                    a.vsu.introCueFired = false;
                     if (cb_.onUndress) cb_.onUndress(a.ped, 0xFFFFFFFFu, true, a.femaleApp, a.maleApp);
                 } else {
                     a.strippedMask |= mask;
@@ -2460,6 +2641,7 @@ private:
         if (text == "OStimRedress" || text.rfind("OStimRedressPartial.", 0) == 0) {
             a.undressed    = false;
             a.strippedMask = 0;
+            a.vsu.reset();
             if (cb_.onRedress) cb_.onRedress(a.ped);
             return;
         }
@@ -2811,6 +2993,7 @@ private:
             as.isAfterglow   = a.isAfterglow;
             as.stamina       = a.stamina;
             as.undressed     = a.undressed;
+            as.vsuStage      = static_cast<uint8_t>(a.vsu.currentStage);
             if (align_ && currentNode_) {
                 as.align = align_->get(comboKey_, currentNode_->id, i);
             }

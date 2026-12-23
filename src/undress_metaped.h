@@ -23,6 +23,7 @@
 #include "natives.h"
 #include "saved_characters.h"
 #include "vicepeds_compat.h"
+#include "vsu_undress.h"
 
 namespace ostim {
 
@@ -194,6 +195,58 @@ inline constexpr uint32_t kLowerCats[] = {
     0x8E88BCDEu, 0xF31023B4u, 0xD8814344u, // armorleg
 };
 
+// ---- VSU (Various States of Undress) Layered Category Groups ----
+// Stage 1 (Outerwear): jackets, coats, hoodies, sweatshirts, vests, gilets, aprons, armor
+inline constexpr uint32_t kOuterUpperCats[] = {
+    0x690FFEE0u, 0x2CAA4535u, 0x332E92D8u, // sweatshirts
+    0x70D4BE6Au, 0x0818A780u, 0x7C3C43E7u, // hoodies
+    0xB82D0DBAu, 0xAD664D61u, 0x53D302D9u, // jackets
+    0xE06D30CEu, 0xECE2D351u, 0x9DEBFCC2u, // coats
+    0x485EE834u, 0x52B16A2Eu, 0x995B4F19u, // vests
+    0xAC641C9Au, 0x69BE105Fu, 0x58FED40Cu, // gilets
+    0x76F0E272u, 0x35C97FE3u, 0x1D59E7C9u, // aprons
+    0xF8BB65BEu, 0xD61925EEu, 0x67C09EC8u, // armortorso
+    0x23858DCEu, 0xDF42DDF8u, 0x12805080u, // armorarm
+};
+
+// Stage 2 (Main upper): shirts, tshirts, tanktops, dresses, costumes, cycling
+inline constexpr uint32_t kMidUpperCats[] = {
+    0x1B3E549Cu, 0xD0C4E8D3u, 0xC4F25EB5u, // shirts
+    0xB7174333u, 0x2530336Du, 0x1D36A415u, // tshirts
+    0x3F50F104u, 0xCDC8E407u, 0xC18815D6u, // tanktops
+    0xE067789Fu, 0xF6DA9DB6u, 0x98647411u, // dress
+    0x596DBAB8u, 0x9C8E8332u, 0xA5314752u, // costume
+    0xF6D4976Du, 0xF9DC7A39u, 0xC97D976Au, // cycling
+};
+
+// Stage 3 (Underwear upper): bras, bodice, tapes, lingerie, swimsuit
+inline constexpr uint32_t kUnderUpperCats[] = {
+    0xA997270Cu, 0x05028601u, 0xF8B760F6u, // bras
+    0x96B79275u, 0xCD8BFF11u, 0x30D230E5u, // bodice
+    0xB4489362u, 0xD274D9B8u, 0x9B85576Fu, // tapes
+    0xB26E035Du, 0x156C4292u, 0x8BE5B104u, // lingerie
+    0x1FA32872u, 0x12E116B2u, 0xDBF778A1u, // swimsuit
+};
+
+// Stage 2 (Main lower): pants, shorts, skirts, armorleg, dress, costume, cycling, aprons
+inline constexpr uint32_t kMidLowerCats[] = {
+    0x1D4C528Au, 0xC9A23663u, 0xAED56539u, // pants
+    0x917311A8u, 0x49C12CE0u, 0xF5D208E9u, // shorts
+    0xA0E3AB7Fu, 0xDAB87ACEu, 0xFC364CF7u, // skirts
+    0x8E88BCDEu, 0xF31023B4u, 0xD8814344u, // armorleg
+    0xE067789Fu, 0xF6DA9DB6u, 0x98647411u, // dress
+    0x596DBAB8u, 0x9C8E8332u, 0xA5314752u, // costume
+    0xF6D4976Du, 0xF9DC7A39u, 0xC97D976Au, // cycling
+    0x76F0E272u, 0x35C97FE3u, 0x1D59E7C9u, // aprons
+};
+
+// Stage 3 (Underwear lower): undies, lingerie, swimsuit
+inline constexpr uint32_t kUnderLowerCats[] = {
+    0x768BC00Au, 0x3E3E663Eu, 0xC78A7E1Bu, // undies
+    0xB26E035Du, 0x156C4292u, 0x8BE5B104u, // lingerie
+    0x1FA32872u, 0x12E116B2u, 0xDBF778A1u, // swimsuit
+};
+
 inline constexpr uint32_t kFeetCats[] = {
     0xD7C6BADDu, 0xC694E875u, 0xF861E7CAu, // shoes
     0x777EC6EFu, 0x2393DFC8u, 0xABDEF141u, // boots
@@ -321,6 +374,10 @@ struct BodyMorphChannel {
 inline constexpr uint32_t kBreastLiftVirtHash = 0x4F53424Cu;  // "OSBL"
 inline std::unordered_map<uint64_t, float> g_pedBreastLift;
 inline std::unordered_map<uint64_t, std::vector<SavedCharacterExpr>> g_heldBodyMorphs;
+// Transient runtime morph offsets (e.g. OInflation belly round/fat) that compose additively
+// over the ped's baseline without modifying saved wardrobes or user-edited morph profiles.
+inline std::unordered_map<uint64_t, std::unordered_map<int, float>> g_transientMorphOffsets;
+inline std::unordered_map<uint64_t, std::unordered_map<int, float>> g_transientMorphBase;
 
 inline uint64_t pedLiftKey(Ped p) {
     return (static_cast<uint64_t>(static_cast<uint32_t>(p.a)) << 32) |
@@ -2551,6 +2608,185 @@ inline int undressPed(Ped ped, uint32_t skyrimSlotMask, bool fullStrip, bool app
     return strippedCount;
 }
 
+// VSU (Various States of Undress): strips clothing progressively by stage (Outerwear -> Underwear -> Nude)
+// or in BottomOnly (Quickie) mode while preserving exact PieceKeys for clean redressPed() restoration
+// and honoring hole-free skinBody guards + VicePeds custom character protection.
+inline int undressPedVsuStage(Ped ped, vsu::UndressStage stage, bool bottomOnly,
+                              bool applyAnatomy = true,
+                              const FemaleAppearance* femApp = nullptr,
+                              const MaleAppearance* maleApp = nullptr) {
+    using namespace metaped_detail;
+    if (stage == vsu::UndressStage::Dressed) return 0;
+    if (!safety::isAdultLivingHumanPed(ped)) return 0;
+    if (vicepeds::isCustomPed(ped)) {
+        char logBuf[192];
+        std::snprintf(logBuf, sizeof(logBuf),
+                      "[OStimGTA] VSU undress: skipped VicePeds custom character ped=%016llX",
+                      static_cast<unsigned long long>(ped.a));
+        logLine(logBuf);
+        return 0;
+    }
+    if (!initMetaPed() || !g_canRemove) return 0;
+
+    patchIntimateGate();
+
+    std::vector<WornItem> worn;
+    if (!readWorn(ped, worn) || worn.empty()) return 0;
+
+    const bool isPlayer = nat::isPedAPlayer(ped);
+    const bool skinBody = hasSkinBody(worn);
+    const bool bodySafe = isPlayer || hasBodyLayers(worn);
+    const vsu::StageCategoryFlags fl = vsu::computeStageFlags(stage, bottomOnly);
+
+    std::vector<uint32_t> catsToRemove;
+    std::vector<SavedPieceKey> newlyRemoved;
+
+    for (const auto& x : worn) {
+        bool take = false;
+        if (fl.stripHeadgear && inList(kHeadgearCats, std::size(kHeadgearCats), x.cat)) take = true;
+        if (fl.stripHands && inList(kHandsCats, std::size(kHandsCats), x.cat)) take = true;
+        if (fl.stripBodyGear && inList(kBodyGearCats, std::size(kBodyGearCats), x.cat)) take = true;
+        if (fl.stripFeet && inList(kFeetCats, std::size(kFeetCats), x.cat)) take = true;
+
+        if (bodySafe) {
+            if (fl.stripOuterUpper && inList(kOuterUpperCats, std::size(kOuterUpperCats), x.cat)) take = true;
+            if (fl.stripMidUpper   && inList(kMidUpperCats,   std::size(kMidUpperCats),   x.cat)) take = true;
+            if (fl.stripUnderUpper && inList(kUnderUpperCats, std::size(kUnderUpperCats), x.cat)) take = true;
+            if (fl.stripMidLower   && inList(kMidLowerCats,   std::size(kMidLowerCats),   x.cat)) take = true;
+            if (fl.stripUnderLower && inList(kUnderLowerCats, std::size(kUnderLowerCats), x.cat)) take = true;
+        }
+        if (skinBody) {
+            if ((fl.stripUnderUpper || fl.stripUnderLower || (!bottomOnly && fl.stripMidUpper && fl.stripMidLower)) &&
+                inList(kSkinBackedFullCats, std::size(kSkinBackedFullCats), x.cat)) {
+                take = true;
+            }
+            if (fl.stripUnderUpper && inList(kSkinBackedUpperCats, std::size(kSkinBackedUpperCats), x.cat)) {
+                take = true;
+            }
+            if (fl.stripUnderLower && inList(kSkinBackedLowerCats, std::size(kSkinBackedLowerCats), x.cat)) {
+                take = true;
+            }
+        }
+
+        if (take) {
+            if (std::find(catsToRemove.begin(), catsToRemove.end(), x.cat) == catsToRemove.end()) {
+                catsToRemove.push_back(x.cat);
+            }
+            if (x.item != 0) {
+                SavedPieceKey sp{};
+                sp.item   = x.item;
+                sp.cat    = x.cat;
+                sp.keyLo  = x.keyLo;
+                sp.keyHi  = x.keyHi;
+                sp.hasKey = x.hasKey;
+                newlyRemoved.push_back(sp);
+            }
+        }
+    }
+
+    const uint32_t keyGender = (readBodyGender(ped) == 1) ? 1u : 0u;
+    const bool     isFemale  = !nat::isPedMale(ped);
+    const bool hasWrongFemAnatomy = !isFemale && (
+        hasCategory(worn, kCatFemaleNipples) ||
+        hasCategory(worn, kCatAreolaA) ||
+        hasCategory(worn, kCatAreolaB) ||
+        hasCategory(worn, kCatFemaleGenitals));
+    const bool wantAnatomyEquip = applyAnatomy && bodySafe;
+    const bool femWantNipples   = femApp ? femApp->nipples : true;
+    const bool femWantGenitals  = femApp ? femApp->genitals : true;
+    const int  femPubic         = femApp ? femApp->pubicStyle : -1;
+    const bool maleWantGenitals = maleApp ? maleApp->genitals : true;
+    const int  malePubic        = maleApp ? maleApp->pubicStyle : -1;
+    const bool needAnatomyPass  = hasWrongFemAnatomy ||
+        (wantAnatomyEquip && (fl.equipUpperAnatomy || fl.equipLowerAnatomy) &&
+         (isFemale
+             ? ((fl.equipUpperAnatomy && femWantNipples &&
+                 (!hasCategory(worn, kCatFemaleNipples) ||
+                  !hasCategory(worn, kCatAreolaA) ||
+                  !hasCategory(worn, kCatAreolaB))) ||
+                (fl.equipLowerAnatomy && femWantGenitals &&
+                 (!hasCategory(worn, kCatFemaleGenitals) ||
+                  (femPubic == 1 && !hasCategory(worn, kCatBodyHair)) ||
+                  ((femPubic == 2 || femPubic == 3) && !hasCategory(worn, kCatGenitalHair)))))
+             : (fl.equipLowerAnatomy && maleWantGenitals &&
+                (!hasCategory(worn, kCatMaleGenitals) ||
+                 ((malePubic == 1 || malePubic == 2) && !hasCategory(worn, kCatGenitalHair))))));
+
+    if (catsToRemove.empty() && !needAnatomyPass) {
+        return 0;
+    }
+
+    waitPedReadyToRender(ped, 800);
+    if (!nat::doesEntityExist(ped)) return 0;
+
+    const PedMapKey mapKey{ped.a, ped.b};
+    SavedWardrobe& saved = g_savedWardrobes[mapKey];
+    saved.keyGender = keyGender;
+    saved.isFemale  = isFemale;
+    if (!saved.hasSavedExprs && readAllExprs(ped, saved.savedExprs)) {
+        saved.hasSavedExprs = true;
+    }
+    const size_t addedBefore = saved.addedAnatomyCats.size();
+
+    int strippedCount = 0;
+    if (!catsToRemove.empty()) {
+        for (const auto& sp : newlyRemoved) {
+            bool exists = false;
+            for (const auto& prev : saved.removedItems) {
+                if (prev.item == sp.item && prev.cat == sp.cat) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) saved.removedItems.push_back(sp);
+        }
+
+        uint64_t cped = 0, meta = 0;
+        if (getObjects(ped, &cped, &meta)) {
+            const Slice sl{catsToRemove.data(), static_cast<uint32_t>(catsToRemove.size()), 0};
+            if (guardedRemove(cped, &sl)) {
+                strippedCount = static_cast<int>(catsToRemove.size());
+            }
+        }
+    }
+
+    if (needAnatomyPass) {
+        if (strippedCount > 0) {
+            waitPedReadyToRender(ped, 600);
+        }
+        if (nat::doesEntityExist(ped)) {
+            applyMatchedAnatomy(ped, saved.isFemale, isPlayer,
+                                wantAnatomyEquip && fl.equipUpperAnatomy,
+                                wantAnatomyEquip && fl.equipLowerAnatomy,
+                                saved.keyGender, saved.addedAnatomyCats,
+                                femApp, maleApp);
+        }
+    }
+
+    if ((strippedCount > 0 || needAnatomyPass) && saved.hasSavedExprs && !saved.savedExprs.empty() &&
+        nat::doesEntityExist(ped)) {
+        waitPedReadyToRender(ped, 600);
+        if (nat::doesEntityExist(ped)) {
+            applySavedExprs(ped, saved.savedExprs, /*resetFat=*/false, /*onlyIfChanged=*/true);
+        }
+    }
+
+    const int equippedCount = static_cast<int>(saved.addedAnatomyCats.size() - addedBefore);
+    {
+        char logBuf[256];
+        std::snprintf(logBuf, sizeof(logBuf),
+                      "[OStimGTA] VSU undress: ped=%016llX stage=%s(%u) bottomOnly=%d stripped=%d equipped=%d",
+                      static_cast<unsigned long long>(ped.a),
+                      vsu::vsuStageShortName(stage, false),
+                      static_cast<unsigned>(stage),
+                      bottomOnly ? 1 : 0,
+                      strippedCount,
+                      equippedCount);
+        logLine(logBuf);
+    }
+    return strippedCount;
+}
+
 // Returns true if `ped` currently has a tracked wardrobe / anatomy record.
 inline bool hasSavedWardrobe(Ped ped) {
     using namespace metaped_detail;
@@ -3218,6 +3454,24 @@ inline bool setBodyMorphChannel(Ped ped, int chIdx, float val,
     const float posV = ch.negHash ? ((clamped > 0.0f) ? clamped : 0.0f) : clamped;
     const float negV = ch.negHash ? ((clamped < 0.0f) ? -clamped : 0.0f) : 0.0f;
 
+    // If a transient morph offset (e.g. OInflation) is active on this channel, update its stored
+    // baseline and compose effective = clamp(clamped + transientDelta, -2, +2) for live CrExpressions.
+    float effVal = clamped;
+    const uint64_t lKey = pedLiftKey(ped);
+    auto tBaseIt = g_transientMorphBase.find(lKey);
+    if (tBaseIt != g_transientMorphBase.end() && tBaseIt->second.count(chIdx)) {
+        tBaseIt->second[chIdx] = clamped;
+    }
+    auto tOffIt = g_transientMorphOffsets.find(lKey);
+    if (tOffIt != g_transientMorphOffsets.end()) {
+        auto chOffIt = tOffIt->second.find(chIdx);
+        if (chOffIt != tOffIt->second.end()) {
+            effVal = std::clamp(clamped + chOffIt->second, -2.0f, 2.0f);
+        }
+    }
+    const float effPosV = ch.negHash ? ((effVal > 0.0f) ? effVal : 0.0f) : effVal;
+    const float effNegV = ch.negHash ? ((effVal < 0.0f) ? -effVal : 0.0f) : 0.0f;
+
     const uint64_t cped = guardedResolve(ped.a, ped.b);
     if (!cped || !readable(cped + kEcsOff, 4)) return false;
     uint32_t ecs = 0;
@@ -3225,14 +3479,14 @@ inline bool setBodyMorphChannel(Ped ped, int chIdx, float val,
     if (!ecs) return false;
 
     std::vector<SavedCharacterExpr> desired;
-    desired.push_back(SavedCharacterExpr{ch.posHash, posV});
-    if (ch.negHash) desired.push_back(SavedCharacterExpr{ch.negHash, negV});
+    desired.push_back(SavedCharacterExpr{ch.posHash, effPosV});
+    if (ch.negHash) desired.push_back(SavedCharacterExpr{ch.negHash, effNegV});
     const bool ok = applyExprTargets(ecs, desired, false);
 
     // Record in per-ped hold table so story peds (Lucia / Jason), whose CrExpressions are
     // periodically reset by the game's story/fitness system, keep the user's morph edits.
     {
-        auto& held = g_heldBodyMorphs[pedLiftKey(ped)];
+        auto& held = g_heldBodyMorphs[lKey];
         auto upsertHeld = [&](uint32_t h, float v) {
             if (!h) return;
             for (auto& e : held) {
@@ -3257,15 +3511,134 @@ inline bool setBodyMorphChannel(Ped ped, int chIdx, float val,
     return ok;
 }
 
-// Re-applies any user-edited body morphs that the game (e.g. Lucia/Jason story/fitness tick) reset.
+// Applies a transient additive offset to a CrExpressions body morph channel (used by OInflation)
+// without modifying g_savedWardrobes, g_heldBodyMorphs, or actor savedExprs.
+inline bool setTransientBodyMorphOffset(Ped ped, int chIdx, float delta) {
+    using namespace metaped_detail;
+    if (chIdx < 0 || chIdx >= kBodyMorphChannelCount || chIdx == kBreastLiftChannelIdx) return false;
+    if (!ped.valid() || !nat::doesEntityExist(ped)) return false;
+    if (!initMetaPed() || !g_canExpr) return false;
+
+    const uint64_t lKey = pedLiftKey(ped);
+    const auto& ch = kBodyMorphChannels[chIdx];
+    auto& baseMap = g_transientMorphBase[lKey];
+    if (baseMap.find(chIdx) == baseMap.end()) {
+        // Capture current ped baseline once before applying any transient offset
+        float baseVal = 0.0f;
+        bool foundInHeld = false;
+        auto hIt = g_heldBodyMorphs.find(lKey);
+        if (hIt != g_heldBodyMorphs.end()) {
+            float posV = 0.0f, negV = 0.0f;
+            for (const auto& e : hIt->second) {
+                if (e.hash == ch.posHash) { posV = e.val; foundInHeld = true; }
+                else if (ch.negHash && e.hash == ch.negHash) { negV = e.val; foundInHeld = true; }
+            }
+            if (foundInHeld) baseVal = std::clamp(ch.negHash ? (posV - negV) : posV, -2.0f, 2.0f);
+        }
+        if (!foundInHeld) {
+            std::vector<SavedCharacterExpr> exprs;
+            if (readAllExprs(ped, exprs)) {
+                float posV = 0.0f, negV = 0.0f;
+                for (const auto& e : exprs) {
+                    if (e.hash == ch.posHash) posV = e.val;
+                    else if (ch.negHash && e.hash == ch.negHash) negV = e.val;
+                }
+                baseVal = std::clamp(ch.negHash ? (posV - negV) : posV, -2.0f, 2.0f);
+            }
+        }
+        baseMap[chIdx] = baseVal;
+    }
+
+    const float clampedDelta = std::clamp(delta, -2.0f, 2.0f);
+    if (std::fabs(clampedDelta) > 0.0005f) {
+        g_transientMorphOffsets[lKey][chIdx] = clampedDelta;
+    } else {
+        auto oIt = g_transientMorphOffsets.find(lKey);
+        if (oIt != g_transientMorphOffsets.end()) {
+            oIt->second.erase(chIdx);
+            if (oIt->second.empty()) g_transientMorphOffsets.erase(oIt);
+        }
+    }
+
+    const float effVal = std::clamp(baseMap[chIdx] + clampedDelta, -2.0f, 2.0f);
+    const float posV = ch.negHash ? ((effVal > 0.0f) ? effVal : 0.0f) : effVal;
+    const float negV = ch.negHash ? ((effVal < 0.0f) ? -effVal : 0.0f) : 0.0f;
+
+    const uint64_t cped = guardedResolve(ped.a, ped.b);
+    if (!cped || !readable(cped + kEcsOff, 4)) return false;
+    uint32_t ecs = 0;
+    std::memcpy(&ecs, reinterpret_cast<const void*>(cped + kEcsOff), 4);
+    if (!ecs) return false;
+
+    std::vector<SavedCharacterExpr> desired;
+    desired.push_back(SavedCharacterExpr{ch.posHash, posV});
+    if (ch.negHash) desired.push_back(SavedCharacterExpr{ch.negHash, negV});
+    return applyExprTargets(ecs, desired, false);
+}
+
+// Clears a transient morph offset for `chIdx` and restores the ped's exact pre-offset baseline.
+inline void clearTransientBodyMorphOffset(Ped ped, int chIdx) {
+    using namespace metaped_detail;
+    if (chIdx < 0 || chIdx >= kBodyMorphChannelCount || chIdx == kBreastLiftChannelIdx) return;
+    if (!ped.valid()) return;
+
+    const uint64_t lKey = pedLiftKey(ped);
+    bool hadOffset = false;
+    auto oIt = g_transientMorphOffsets.find(lKey);
+    if (oIt != g_transientMorphOffsets.end()) {
+        if (oIt->second.erase(chIdx) > 0) hadOffset = true;
+        if (oIt->second.empty()) g_transientMorphOffsets.erase(oIt);
+    }
+
+    float baseVal = 0.0f;
+    bool hadBase = false;
+    auto bIt = g_transientMorphBase.find(lKey);
+    if (bIt != g_transientMorphBase.end()) {
+        auto cbIt = bIt->second.find(chIdx);
+        if (cbIt != bIt->second.end()) {
+            baseVal = cbIt->second;
+            hadBase = true;
+            bIt->second.erase(cbIt);
+        }
+        if (bIt->second.empty()) g_transientMorphBase.erase(bIt);
+    }
+
+    if (!hadOffset && !hadBase) return;
+    if (!nat::doesEntityExist(ped) || !g_canExpr || g_initState <= 0) return;
+
+    const auto& ch = kBodyMorphChannels[chIdx];
+    const float posV = ch.negHash ? ((baseVal > 0.0f) ? baseVal : 0.0f) : baseVal;
+    const float negV = ch.negHash ? ((baseVal < 0.0f) ? -baseVal : 0.0f) : 0.0f;
+
+    const uint64_t cped = guardedResolve(ped.a, ped.b);
+    if (!cped || !readable(cped + kEcsOff, 4)) return;
+    uint32_t ecs = 0;
+    std::memcpy(&ecs, reinterpret_cast<const void*>(cped + kEcsOff), 4);
+    if (!ecs) return;
+
+    std::vector<SavedCharacterExpr> desired;
+    desired.push_back(SavedCharacterExpr{ch.posHash, posV});
+    if (ch.negHash) desired.push_back(SavedCharacterExpr{ch.negHash, negV});
+    applyExprTargets(ecs, desired, false);
+}
+
+// Re-applies any user-edited body morphs and active transient morph offsets (e.g. OInflation)
+// that the game (e.g. Lucia/Jason story/fitness tick) reset.
 // Returns true if at least one control had drifted and was re-written.
 inline bool holdBodyMorphsForPed(Ped ped) {
     using namespace metaped_detail;
     if (!ped.valid() || !g_canExpr || g_initState <= 0) return false;
-    auto it = g_heldBodyMorphs.find(pedLiftKey(ped));
-    if (it == g_heldBodyMorphs.end() || it->second.empty()) return false;
+    const uint64_t lKey = pedLiftKey(ped);
+    auto it = g_heldBodyMorphs.find(lKey);
+    auto tIt = g_transientMorphOffsets.find(lKey);
+    const bool hasHeld = (it != g_heldBodyMorphs.end() && !it->second.empty());
+    const bool hasTrans = (tIt != g_transientMorphOffsets.end() && !tIt->second.empty());
+    if (!hasHeld && !hasTrans) return false;
+
     if (!nat::doesEntityExist(ped)) {
-        g_heldBodyMorphs.erase(it);
+        if (hasHeld) g_heldBodyMorphs.erase(it);
+        if (hasTrans) g_transientMorphOffsets.erase(tIt);
+        g_transientMorphBase.erase(lKey);
         return false;
     }
 
@@ -3288,10 +3661,44 @@ inline bool holdBodyMorphsForPed(Ped ped) {
         return 0.0f;
     };
 
+    // Compose effective target list: held user morphs + additive transient offsets
+    std::vector<SavedCharacterExpr> targets;
+    auto upsertTarget = [&](uint32_t h, float v) {
+        if (!h || h == kBreastLiftVirtHash || !std::isfinite(v)) return;
+        for (auto& e : targets) {
+            if (e.hash == h) { e.val = v; return; }
+        }
+        targets.push_back(SavedCharacterExpr{h, v});
+    };
+
+    if (hasHeld) {
+        targets.reserve(it->second.size() + 4);
+        for (const auto& d : it->second) {
+            upsertTarget(d.hash, d.val);
+        }
+    }
+    if (hasTrans) {
+        auto bIt = g_transientMorphBase.find(lKey);
+        for (const auto& kv : tIt->second) {
+            const int chIdx = kv.first;
+            if (chIdx < 0 || chIdx >= kBodyMorphChannelCount || chIdx == kBreastLiftChannelIdx) continue;
+            float baseVal = 0.0f;
+            if (bIt != g_transientMorphBase.end()) {
+                auto cbIt = bIt->second.find(chIdx);
+                if (cbIt != bIt->second.end()) baseVal = cbIt->second;
+            }
+            const float effVal = std::clamp(baseVal + kv.second, -2.0f, 2.0f);
+            const auto& ch = kBodyMorphChannels[chIdx];
+            const float posV = ch.negHash ? ((effVal > 0.0f) ? effVal : 0.0f) : effVal;
+            const float negV = ch.negHash ? ((effVal < 0.0f) ? -effVal : 0.0f) : 0.0f;
+            upsertTarget(ch.posHash, posV);
+            if (ch.negHash) upsertTarget(ch.negHash, negV);
+        }
+    }
+
     std::vector<SavedCharacterExpr> toWrite;
-    toWrite.reserve(it->second.size());
-    for (const auto& d : it->second) {
-        if (!d.hash || d.hash == kBreastLiftVirtHash || !std::isfinite(d.val)) continue;
+    toWrite.reserve(targets.size());
+    for (const auto& d : targets) {
         const float cur = findCur(d.hash);
         if (!std::isfinite(cur) || std::fabs(cur - d.val) > 0.002f) {
             toWrite.push_back(d);
@@ -3305,8 +3712,11 @@ inline bool holdBodyMorphsForPed(Ped ped) {
 inline bool resetBodyMorphs(Ped ped, std::vector<SavedCharacterExpr>* ioSavedExprs = nullptr) {
     using namespace metaped_detail;
     if (!ped.valid() || !nat::doesEntityExist(ped)) return false;
-    g_pedBreastLift.erase(pedLiftKey(ped));
-    g_heldBodyMorphs.erase(pedLiftKey(ped));
+    const uint64_t lKey = pedLiftKey(ped);
+    g_pedBreastLift.erase(lKey);
+    g_heldBodyMorphs.erase(lKey);
+    g_transientMorphOffsets.erase(lKey);
+    g_transientMorphBase.erase(lKey);
     if (!initMetaPed() || !g_canExpr) return false;
 
     const uint64_t cped = guardedResolve(ped.a, ped.b);
@@ -3351,9 +3761,12 @@ inline bool resetBodyMorphs(Ped ped, std::vector<SavedCharacterExpr>* ioSavedExp
 // Removes a ped's entry from g_savedWardrobes without redressing (used before deleting temporary spawned peds).
 inline void forgetSavedWardrobe(Ped ped) {
     if (!ped.valid()) return;
+    const uint64_t lKey = metaped_detail::pedLiftKey(ped);
     metaped_detail::g_savedWardrobes.erase(metaped_detail::PedMapKey{ped.a, ped.b});
-    metaped_detail::g_pedBreastLift.erase(metaped_detail::pedLiftKey(ped));
-    metaped_detail::g_heldBodyMorphs.erase(metaped_detail::pedLiftKey(ped));
+    metaped_detail::g_pedBreastLift.erase(lKey);
+    metaped_detail::g_heldBodyMorphs.erase(lKey);
+    metaped_detail::g_transientMorphOffsets.erase(lKey);
+    metaped_detail::g_transientMorphBase.erase(lKey);
 }
 
 // Lightweight periodic refresh of pinned donor kits when active (keeps anatomy assets resident).
@@ -3382,6 +3795,8 @@ inline void tickDonorPins() {
 inline void shutdownUndresser(bool processTerminating = false) {
     if (!processTerminating) {
         metaped_detail::g_savedWardrobes.clear();
+        metaped_detail::g_transientMorphOffsets.clear();
+        metaped_detail::g_transientMorphBase.clear();
     }
 }
 

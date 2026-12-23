@@ -72,9 +72,24 @@ struct OStimConfig {
     bool  autoUndress           = true;
     bool  undressAtStart        = false;
     bool  partialUndressing     = true;
+    int   vsuMode               = 1;      // VSU: 0=Off (classic), 1=Staged (Outerwear->Underwear->Nude), 2=BottomOnly (Quickie)
+    bool  enableUndressAnim     = true;   // VSU step transition cadence / intro cue
     bool  applyAnatomy          = true;
     bool  redressOnEnd          = true;
     bool  noDirt                = true;   // keep scene actors clean: wash env dirt + blood (start, each stage, every 1 s, end)
+
+    // ---- Physiology (Block 1: OCum Ascended, OSweat, OBlush, OInflation) ----
+    bool  enableCumEffects      = true;   // Directed PTFX jets synced with PPA climaxThrob
+    bool  enableCumDecals       = true;   // Context-aware body stain layers + ground decals
+    float cumStrength           = 1.0f;   // 0.0 .. 2.0
+    float cumDurationSec        = 180.0f; // 30.0 .. 600.0 (drying timer; washed earlier in water)
+    bool  enableSweat           = true;   // Continuous sweat & glossy skin wetness driven by arousal/stamina
+    float sweatStrength         = 1.0f;   // 0.0 .. 2.0
+    bool  enableBlush           = true;   // Dynamic facial blush overlay peaking at climax/afterglow
+    float blushStrength         = 1.0f;   // 0.0 .. 2.0
+    bool  enableInflation       = true;   // Smooth CrExpressions belly morph inflation on internal climaxes
+    float inflationStrength     = 1.0f;   // 0.0 .. 2.0
+    float inflationDurationSec  = 120.0f; // 20.0 .. 600.0 (smooth deflation back to ped baseline)
 
     // ---- Appearance ----
     bool             rememberAppearance = false;
@@ -165,9 +180,23 @@ struct OStimConfig {
         autoUndress                 = def.autoUndress;
         undressAtStart              = def.undressAtStart;
         partialUndressing           = def.partialUndressing;
+        vsuMode                     = def.vsuMode;
+        enableUndressAnim           = def.enableUndressAnim;
         applyAnatomy                = def.applyAnatomy;
         redressOnEnd                = def.redressOnEnd;
         noDirt                      = def.noDirt;
+
+        enableCumEffects            = def.enableCumEffects;
+        enableCumDecals             = def.enableCumDecals;
+        cumStrength                 = def.cumStrength;
+        cumDurationSec              = def.cumDurationSec;
+        enableSweat                 = def.enableSweat;
+        sweatStrength               = def.sweatStrength;
+        enableBlush                 = def.enableBlush;
+        blushStrength               = def.blushStrength;
+        enableInflation             = def.enableInflation;
+        inflationStrength           = def.inflationStrength;
+        inflationDurationSec        = def.inflationDurationSec;
 
         rememberAppearance          = def.rememberAppearance;
         defaultFemale               = def.defaultFemale;
@@ -584,9 +613,23 @@ struct OStimConfig {
                 if      (key == "AUTOUNDRESS")       autoUndress       = parseBool(val, autoUndress);
                 else if (key == "UNDRESSATSTART")    undressAtStart    = parseBool(val, undressAtStart);
                 else if (key == "PARTIALUNDRESSING") partialUndressing = parseBool(val, partialUndressing);
+                else if (key == "VSUMODE")           vsuMode           = parseInt(val, vsuMode, 0, 2);
+                else if (key == "ENABLEUNDRESSANIM") enableUndressAnim = parseBool(val, enableUndressAnim);
                 else if (key == "APPLYANATOMY")      applyAnatomy      = parseBool(val, applyAnatomy);
                 else if (key == "REDRESSONEND")      redressOnEnd      = parseBool(val, redressOnEnd);
                 else if (key == "NODIRT")            noDirt            = parseBool(val, noDirt);
+            } else if (section == "PHYSIOLOGY") {
+                if      (key == "ENABLECUMEFFECTS")     enableCumEffects     = parseBool(val, enableCumEffects);
+                else if (key == "ENABLECUMDECALS")      enableCumDecals      = parseBool(val, enableCumDecals);
+                else if (key == "CUMSTRENGTH")          cumStrength          = parseFloat(val, cumStrength, 0.0f, 2.0f);
+                else if (key == "CUMDURATIONSEC")       cumDurationSec       = parseFloat(val, cumDurationSec, 30.0f, 600.0f);
+                else if (key == "ENABLESWEAT")          enableSweat          = parseBool(val, enableSweat);
+                else if (key == "SWEATSTRENGTH")        sweatStrength        = parseFloat(val, sweatStrength, 0.0f, 2.0f);
+                else if (key == "ENABLEBLUSH")          enableBlush          = parseBool(val, enableBlush);
+                else if (key == "BLUSHSTRENGTH")        blushStrength        = parseFloat(val, blushStrength, 0.0f, 2.0f);
+                else if (key == "ENABLEINFLATION")      enableInflation      = parseBool(val, enableInflation);
+                else if (key == "INFLATIONSTRENGTH")    inflationStrength    = parseFloat(val, inflationStrength, 0.0f, 2.0f);
+                else if (key == "INFLATIONDURATIONSEC") inflationDurationSec = parseFloat(val, inflationDurationSec, 20.0f, 600.0f);
             } else if (section == "APPEARANCE") {
                 if      (key == "REMEMBERAPPEARANCE") rememberAppearance         = parseBool(val, rememberAppearance);
                 else if (key == "FEMALENIPPLES")      defaultFemale.nipples      = parseBool(val, defaultFemale.nipples);
@@ -718,9 +761,30 @@ struct OStimConfig {
         f << "autoUndress="       << bstr(autoUndress)       << "\n";
         f << "undressAtStart="    << bstr(undressAtStart)    << "\n";
         f << "partialUndressing=" << bstr(partialUndressing) << "\n";
+        f << "vsuMode="           << std::clamp(vsuMode, 0, 2) << " ; 0=Off (classic), 1=Staged (Outerwear->Underwear->Nude), 2=BottomOnly (Quickie)\n";
+        f << "enableUndressAnim=" << bstr(enableUndressAnim) << "\n";
         f << "applyAnatomy="      << bstr(applyAnatomy)      << "\n";
         f << "redressOnEnd="      << bstr(redressOnEnd)      << "\n";
         f << "noDirt="            << bstr(noDirt)            << " ; keep scene actors clean (wash ground dirt + blood; tattoos/makeup/wetness untouched)\n\n";
+
+        f << "[Physiology]\n";
+        f << "enableCumEffects=" << bstr(enableCumEffects) << "\n";
+        f << "enableCumDecals="  << bstr(enableCumDecals)  << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(cumStrength, 0.0f, 2.0f));
+        f << "cumStrength="      << fbuf << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(cumDurationSec, 30.0f, 600.0f));
+        f << "cumDurationSec="   << fbuf << "\n";
+        f << "enableSweat="      << bstr(enableSweat)      << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(sweatStrength, 0.0f, 2.0f));
+        f << "sweatStrength="    << fbuf << "\n";
+        f << "enableBlush="      << bstr(enableBlush)      << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(blushStrength, 0.0f, 2.0f));
+        f << "blushStrength="    << fbuf << "\n";
+        f << "enableInflation="  << bstr(enableInflation)  << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(inflationStrength, 0.0f, 2.0f));
+        f << "inflationStrength=" << fbuf << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(inflationDurationSec, 20.0f, 600.0f));
+        f << "inflationDurationSec=" << fbuf << "\n\n";
 
         {
             FemaleAppearance fem = defaultFemale;
