@@ -46,6 +46,7 @@ struct OStimConfig {
     DWORD keyPullout       = 'P';            // P (in-scene only)
     DWORD keyToggleHud     = VK_OEM_MINUS;   // '-'
     DWORD keyCinematicCam  = 'C';            // C (in-scene: cycle Director -> POV Actor 0..N -> Off)
+    DWORD keyHideAllUi     = 'H';            // H (toggle hiding ALL OStim UI: menus + HUD + hints)
 
     // ---- Gameplay ----
     char  language[16]          = "auto"; // "auto", "en", "fr", "de", "it", "es", "pt", "pl", "ru", "ko", "ja", "zh-cn", "zh-tw"
@@ -548,6 +549,7 @@ struct OStimConfig {
                 else if (key == "KEYPULLOUT")      keyPullout      = parseVk(val, keyPullout);
                 else if (key == "KEYTOGGLEHUD")    keyToggleHud    = parseVk(val, keyToggleHud);
                 else if (key == "KEYCINEMATICCAM") keyCinematicCam = parseVk(val, keyCinematicCam);
+                else if (key == "KEYHIDEALLUI")    keyHideAllUi    = parseVk(val, keyHideAllUi);
             } else if (section == "GAMEPLAY") {
                 if      (key == "LANGUAGE") {
                     std::string lv = trim(val);
@@ -684,7 +686,8 @@ struct OStimConfig {
         f << "keyAutoMode="   << vkToIniToken(keyAutoMode)   << " ; L - toggle Auto-Mode (in-scene)\n";
         f << "keyPullout="      << vkToIniToken(keyPullout)      << " ; P - pullout / climax action (in-scene)\n";
         f << "keyToggleHud="    << vkToIniToken(keyToggleHud)    << " ; '-' - toggle HUD overlay\n";
-        f << "keyCinematicCam=" << vkToIniToken(keyCinematicCam) << " ; C - cycle Cinematic Camera Director / First-Person POV (in-scene)\n\n";
+        f << "keyCinematicCam=" << vkToIniToken(keyCinematicCam) << " ; C - cycle Cinematic Camera Director / First-Person POV (in-scene)\n";
+        f << "keyHideAllUi="    << vkToIniToken(keyHideAllUi)    << " ; H - hide/show ALL OStim UI (menus + HUD + hints)\n\n";
 
         f << "[Gameplay]\n";
         f << "language="              << (language[0] ? language : "auto") << "\n";

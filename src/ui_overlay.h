@@ -78,17 +78,18 @@ enum class UiPanel : uint8_t {
     SETTINGS_MENU,
     KEYBINDS_MENU,
     APPEARANCE_MENU,
+    BODY_MORPH_MENU,
     ACTORS_MENU,
 };
 
 enum class SceneCategory : uint8_t {
     ALL = 0,
-    IDLE,
-    FOREPLAY,
-    ORAL,
     SEX,
+    ORAL,
     FURNITURE,
     SOLO,
+    FOREPLAY,
+    IDLE,
     COUNT,
 };
 
@@ -111,9 +112,9 @@ inline const char* categoryLabel(SceneCategory c) {
 // everything; as a per-scene value (SceneEntryView::stage) ALL means "not part of an ordered sequence".
 enum class SceneStage : uint8_t {
     ALL = 0,
+    LAST,
     FIRST,
     MIDDLE,
-    LAST,
     COUNT,
 };
 
@@ -166,6 +167,7 @@ struct ActorHudView {
     bool             isUndressed = false;
     FemaleAppearance femaleApp{};
     MaleAppearance   maleApp{};
+    float            bodyMorphs[12] = {};
 };
 
 struct NavItemView {
@@ -227,6 +229,7 @@ struct KeyHintLabels {
     std::string pullout      = "P";
     std::string toggleHud    = "-";
     std::string cinematicCam = "C";
+    std::string hideAllUi    = "H";
 
     static KeyHintLabels fromConfig(const OStimConfig& cfg) {
         KeyHintLabels k;
@@ -241,6 +244,7 @@ struct KeyHintLabels {
         k.pullout      = OStimConfig::vkToShortLabel(cfg.keyPullout);
         k.toggleHud    = OStimConfig::vkToShortLabel(cfg.keyToggleHud);
         k.cinematicCam = OStimConfig::vkToShortLabel(cfg.keyCinematicCam);
+        k.hideAllUi    = OStimConfig::vkToShortLabel(cfg.keyHideAllUi);
         return k;
     }
 };
@@ -317,6 +321,13 @@ struct UiViewState {
     };
     std::vector<SavedCharSummary> savedChars;
 
+    struct CastPresetSummary {
+        std::string name;
+        int         actorCount = 0;
+        std::string actorsDesc;  // e.g. "Jason (M), Niger (Ж)"
+    };
+    std::vector<CastPresetSummary> castPresets;
+
     // Transient status banner (e.g. "Скелет сохранён в skeleton_dump.json")
     std::string statusBanner;
     ULONGLONG   statusBannerUntilMs = 0;
@@ -372,6 +383,11 @@ enum class UiCommandType : uint8_t {
     RENAME_SAVED_CHARACTER,     // intValue = savedCharIdx, strArg = new name
     DELETE_SAVED_CHARACTER,     // intValue = savedCharIdx
     TOGGLE_SAVED_CHAR_GENDER,   // intValue = savedCharIdx (persists VicePeds override or saved char gender)
+    SET_ACTOR_BODY_MORPH,       // intValue = actorSlot, subArg = channelIdx (0..11 or -1 reset), floatArg = val
+    SAVE_CAST_PRESET,           // captures all current scene actors 1:1 into a cast preset
+    APPLY_CAST_PRESET,          // intValue = castPresetIdx
+    RENAME_CAST_PRESET,         // intValue = castPresetIdx, strArg = new name
+    DELETE_CAST_PRESET,         // intValue = castPresetIdx
 };
 
 struct UiCommand {
@@ -527,8 +543,9 @@ public:
         std::lock_guard<std::mutex> lk(stateMtx_);
         const bool wasActive = view_.sceneActive;
         const std::string prevSceneId = view_.sceneId;
-        const size_t prevPresetCount = view_.appearancePresets.size();
-        const size_t prevSavedCount  = view_.savedChars.size();
+        const size_t prevPresetCount     = view_.appearancePresets.size();
+        const size_t prevSavedCount      = view_.savedChars.size();
+        const size_t prevCastPresetCount = view_.castPresets.size();
         view_ = std::move(st);
         // Auto-transition panels cleanly when a scene starts or ends
         if (!wasActive && view_.sceneActive) {
@@ -540,7 +557,7 @@ public:
                 // Auto-Mode is ON: close menu so user watches unobstructed
                 if (panel_ == UiPanel::START_MENU || panel_ == UiPanel::FURNITURE_MENU ||
                     panel_ == UiPanel::SEARCH_MENU || panel_ == UiPanel::APPEARANCE_MENU ||
-                    panel_ == UiPanel::ACTORS_MENU) {
+                    panel_ == UiPanel::BODY_MORPH_MENU || panel_ == UiPanel::ACTORS_MENU) {
                     leaveSearchPanelLocked();
                     setRenamingSavedLocked(false);
                     panel_ = view_.hudVisible ? UiPanel::HUD_ONLY : UiPanel::NONE;
@@ -551,16 +568,39 @@ public:
         } else if (wasActive && !view_.sceneActive) {
             if (panel_ == UiPanel::SCENE_MENU || panel_ == UiPanel::ALIGN_MENU ||
                 panel_ == UiPanel::SEARCH_MENU || panel_ == UiPanel::APPEARANCE_MENU ||
-                panel_ == UiPanel::ACTORS_MENU || panel_ == UiPanel::HUD_ONLY) {
+                panel_ == UiPanel::BODY_MORPH_MENU || panel_ == UiPanel::ACTORS_MENU ||
+                panel_ == UiPanel::HUD_ONLY) {
                 leaveSearchPanelLocked();
                 setRenamingSavedLocked(false);
                 panel_ = UiPanel::NONE;
             }
         } else if (wasActive && view_.sceneActive && panel_ == UiPanel::SCENE_MENU &&
                    prevSceneId != view_.sceneId) {
-            // Reset SCENE_MENU cursor/scroll cleanly to top when switching to a new scene
+            // If user navigated via a "Back" transition, keep cursor on "Back" in the new scene;
+            // otherwise reset cursor/scroll cleanly to top.
             cursor_ = 0;
             scroll_ = 0;
+            if (preferBackNavOnNextScene_) {
+                int matchIdx = -1;
+                for (int i = 0; i < static_cast<int>(view_.navItems.size()); ++i) {
+                    const auto& nav = view_.navItems[static_cast<size_t>(i)];
+                    if (isBackNavItem(nav)) {
+                        if (!lastBackNavIcon_.empty() && nav.iconPath == lastBackNavIcon_) {
+                            matchIdx = i;
+                            break;
+                        }
+                        if (matchIdx < 0) matchIdx = i;
+                    }
+                }
+                if (matchIdx >= 0) {
+                    const int navCount = static_cast<int>(view_.navItems.size());
+                    const int total = (sceneMenuCompact_ && navCount > 0) ? navCount : (navCount + kSceneQuickActionCount);
+                    cursor_ = matchIdx;
+                    clampScroll(cursor_, scroll_, total);
+                }
+                preferBackNavOnNextScene_ = false;
+                lastBackNavIcon_.clear();
+            }
         }
         const int nPacks = view_.availablePacks ? static_cast<int>(view_.availablePacks->size()) : 0;
         if (searchPackIdx_ < 0 || (nPacks > 0 && searchPackIdx_ >= nPacks)) {
@@ -588,9 +628,20 @@ public:
         }
         if (nSaved <= 0) {
             selectedSavedIdx_ = 0;
-            setRenamingSavedLocked(false);
+            if (!renamingCastPreset_) setRenamingSavedLocked(false);
         } else {
             selectedSavedIdx_ = std::clamp(selectedSavedIdx_, 0, nSaved - 1);
+        }
+        const int nCastPresets = static_cast<int>(view_.castPresets.size());
+        if (actorsSelectNewestCastPreset_ && view_.castPresets.size() > prevCastPresetCount) {
+            selectedCastPresetIdx_ = nCastPresets - 1;
+            actorsSelectNewestCastPreset_ = false;
+        }
+        if (nCastPresets <= 0) {
+            selectedCastPresetIdx_ = 0;
+            if (renamingCastPreset_) setRenamingSavedLocked(false);
+        } else {
+            selectedCastPresetIdx_ = std::clamp(selectedCastPresetIdx_, 0, nCastPresets - 1);
         }
         const int actorCnt = static_cast<int>(view_.actors.size());
         if (actorCnt <= 0) {
@@ -635,7 +686,18 @@ public:
 
     bool isMenuOpen() const {
         std::lock_guard<std::mutex> lk(stateMtx_);
-        return panel_ != UiPanel::NONE && panel_ != UiPanel::HUD_ONLY;
+        return !allUiHidden_ && panel_ != UiPanel::NONE && panel_ != UiPanel::HUD_ONLY;
+    }
+
+    bool isAllUiHidden() const {
+        return allUiHiddenAtomic_.load(std::memory_order_relaxed);
+    }
+
+    bool toggleAllUiHidden() {
+        std::lock_guard<std::mutex> lk(stateMtx_);
+        allUiHidden_ = !allUiHidden_;
+        allUiHiddenAtomic_.store(allUiHidden_, std::memory_order_relaxed);
+        return allUiHidden_;
     }
 
     bool wantsKeyboardBlock() const {
@@ -716,6 +778,16 @@ public:
         const bool isNavRight = (vk == VK_RIGHT || vk == VK_GAMEPAD_DPAD_RIGHT);
         const bool isSelect   = (vk == VK_RETURN || vk == VK_SPACE || vk == VK_GAMEPAD_A);
         const bool isBack     = (vk == VK_ESCAPE || vk == VK_BACK || vk == VK_GAMEPAD_B);
+        const bool shiftDown  = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+
+        // SCENE_MENU compact mode toggle (Tab): keeps only the scene transitions list
+        if (panel_ == UiPanel::SCENE_MENU && vk == VK_TAB) {
+            sceneMenuCompact_ = !sceneMenuCompact_;
+            const int navCount = static_cast<int>(view_.navItems.size());
+            const int total = (sceneMenuCompact_ && navCount > 0) ? navCount : (navCount + kSceneQuickActionCount);
+            clampScroll(cursor_, scroll_, total);
+            return true;
+        }
 
         // SEARCH_MENU-only controls: text search (/ / F / Tab), quick clear (Del),
         // fast pack switching (Q/E) & fast paging (PgUp/PgDn/Home/End)
@@ -731,7 +803,7 @@ public:
             return true;
         }
         if (isSearchPanel && (vk == 'R' || vk == VK_GAMEPAD_Y)) {  // stage filter (Shift+R = back)
-            cycleSearchStageLocked((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ? -1 : +1);
+            cycleSearchStageLocked(shiftDown ? -1 : +1);
             return true;
         }
         if (isSearchPanel && (vk == 'X' || vk == VK_GAMEPAD_X)) {  // expand / fold a sequence
@@ -743,7 +815,7 @@ public:
         const bool isTabPrev       = isSettingsPanel && (vk == 'Q' || vk == VK_GAMEPAD_LEFT_SHOULDER);
         const bool isTabNext       = isSettingsPanel && (vk == 'E' || vk == VK_GAMEPAD_RIGHT_SHOULDER);
 
-        const bool isAppearancePanel = (panel_ == UiPanel::APPEARANCE_MENU);
+        const bool isAppearancePanel = (panel_ == UiPanel::APPEARANCE_MENU || panel_ == UiPanel::BODY_MORPH_MENU);
         const bool isAppPrev         = isAppearancePanel && (vk == 'Q' || vk == VK_GAMEPAD_LEFT_SHOULDER);
         const bool isAppNext         = isAppearancePanel && (vk == 'E' || vk == VK_GAMEPAD_RIGHT_SHOULDER);
 
@@ -765,10 +837,12 @@ public:
         }
 
         if (isBack) {
-            if (panel_ == UiPanel::ALIGN_MENU || panel_ == UiPanel::SEARCH_MENU ||
-                panel_ == UiPanel::FURNITURE_MENU || panel_ == UiPanel::SETTINGS_MENU ||
-                panel_ == UiPanel::KEYBINDS_MENU || panel_ == UiPanel::APPEARANCE_MENU ||
-                panel_ == UiPanel::ACTORS_MENU) {
+            if (panel_ == UiPanel::BODY_MORPH_MENU) {
+                setPanelLocked(UiPanel::APPEARANCE_MENU);
+            } else if (panel_ == UiPanel::ALIGN_MENU || panel_ == UiPanel::SEARCH_MENU ||
+                       panel_ == UiPanel::FURNITURE_MENU || panel_ == UiPanel::SETTINGS_MENU ||
+                       panel_ == UiPanel::KEYBINDS_MENU || panel_ == UiPanel::APPEARANCE_MENU ||
+                       panel_ == UiPanel::ACTORS_MENU) {
                 setPanelLocked(view_.sceneActive ? UiPanel::SCENE_MENU : UiPanel::START_MENU);
             } else {
                 panel_ = (view_.sceneActive && view_.hudVisible) ? UiPanel::HUD_ONLY : UiPanel::NONE;
@@ -782,10 +856,10 @@ public:
                 handleStartMenuInputLocked(isNavUp, isNavDown, isSelect);
                 break;
             case UiPanel::SCENE_MENU:
-                handleSceneMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect);
+                handleSceneMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect, shiftDown);
                 break;
             case UiPanel::ALIGN_MENU:
-                handleAlignMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect);
+                handleAlignMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect, shiftDown);
                 break;
             case UiPanel::SEARCH_MENU:
                 handleSearchMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect,
@@ -796,18 +870,22 @@ public:
                 break;
             case UiPanel::SETTINGS_MENU:
                 handleSettingsMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect,
-                                              isTabPrev, isTabNext);
+                                              isTabPrev, isTabNext, shiftDown);
                 break;
             case UiPanel::KEYBINDS_MENU:
-                handleKeybindsMenuInputLocked(isNavUp, isNavDown, isSelect);
+                handleKeybindsMenuInputLocked(isNavUp, isNavDown, isSelect, shiftDown);
                 break;
             case UiPanel::APPEARANCE_MENU:
                 handleAppearanceMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect,
-                                                isAppPrev, isAppNext);
+                                                isAppPrev, isAppNext, shiftDown);
+                break;
+            case UiPanel::BODY_MORPH_MENU:
+                handleBodyMorphMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect,
+                                               isAppPrev, isAppNext, shiftDown);
                 break;
             case UiPanel::ACTORS_MENU:
                 handleActorsMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect,
-                                            isActorsPrev, isActorsNext);
+                                            isActorsPrev, isActorsNext, shiftDown);
                 break;
             default:
                 break;
@@ -859,41 +937,51 @@ public:
         int         appPreset   = 0;
         int         actorsTarget = 0;
         int         savedIdx     = 0;
+        int         castPresetIdx = 0;
         bool        renaming     = false;
+        bool        renamingCast = false;
+        bool        sceneCompact = false;
         char        renameBuf[kRenameBufCap] = {};
 
         {
             std::lock_guard<std::mutex> lk(stateMtx_);
+            if (allUiHidden_) {
+                return view_.sceneActive;  // Master Hide-All-UI active: render nothing
+            }
             const bool hasBanner = (!view_.statusBanner.empty() && nowMs < view_.statusBannerUntilMs);
             if (panel_ == UiPanel::NONE && !hasBanner) {
                 return view_.sceneActive;  // Zero allocations & zero copies while idle!
             }
-            st           = view_;
-            curPanel     = panel_;
-            cursor       = cursor_;
-            scroll       = scroll_;
-            alignActor   = alignActorIdx_;
-            alignStep    = alignStepIdx_;
-            searchCat    = searchCategory_;
-            searchPack   = searchPackIdx_;
-            searchStg    = searchStage_;
-            searchExp    = searchExpandedIdx_;
+            st            = view_;
+            curPanel      = panel_;
+            cursor        = cursor_;
+            scroll        = scroll_;
+            alignActor    = alignActorIdx_;
+            alignStep     = alignStepIdx_;
+            searchCat     = searchCategory_;
+            searchPack    = searchPackIdx_;
+            searchStg     = searchStage_;
+            searchExp     = searchExpandedIdx_;
             std::memcpy(searchQ, searchQuery_, sizeof(searchQ));
-            searchQLen   = searchQueryLen_;
-            searchType   = searchTyping_;
-            settingsTab  = settingsTab_;
-            rebindCap    = rebindCapture_;
-            appTarget    = appTargetIdx_;
-            appPreset    = selectedPresetIdx_;
-            actorsTarget = actorsMenuTargetIdx_;
-            savedIdx     = selectedSavedIdx_;
-            renaming     = renamingSaved_;
+            searchQLen    = searchQueryLen_;
+            searchType    = searchTyping_;
+            settingsTab   = settingsTab_;
+            rebindCap     = rebindCapture_;
+            appTarget     = appTargetIdx_;
+            appPreset     = selectedPresetIdx_;
+            actorsTarget  = actorsMenuTargetIdx_;
+            savedIdx      = selectedSavedIdx_;
+            castPresetIdx = selectedCastPresetIdx_;
+            renaming      = renamingSaved_;
+            renamingCast  = renamingCastPreset_;
+            sceneCompact  = sceneMenuCompact_;
             std::memcpy(renameBuf, renameBuf_, sizeof(renameBuf));
         }
 
         HeadMarkerView hm{};
         if (st.sceneActive &&
             (curPanel == UiPanel::APPEARANCE_MENU ||
+             curPanel == UiPanel::BODY_MORPH_MENU ||
              curPanel == UiPanel::ACTORS_MENU ||
              curPanel == UiPanel::ALIGN_MENU)) {
             std::lock_guard<std::mutex> lk(headMarkerMtx_);
@@ -913,7 +1001,7 @@ public:
         // Always draw OStim Excitement HUD & hotkey strip while scene is active and HUD visible
         if (st.sceneActive && st.hudVisible && curPanel != UiPanel::NONE) {
             if (st.settings.showExcitementBars) {
-                drawExcitementHud(st, nowMs);
+                drawExcitementHud(st, nowMs, sceneCompact && curPanel == UiPanel::SCENE_MENU);
             }
             if (st.settings.showKeyHints) {
                 drawHotkeyStrip(st);
@@ -926,7 +1014,7 @@ public:
                 drawStartMenu(st, cursor);
                 break;
             case UiPanel::SCENE_MENU:
-                drawSceneMenu(st, cursor, scroll);
+                drawSceneMenu(st, cursor, scroll, sceneCompact);
                 break;
             case UiPanel::ALIGN_MENU:
                 drawAlignMenu(st, cursor, alignActor, alignStep);
@@ -947,8 +1035,12 @@ public:
             case UiPanel::APPEARANCE_MENU:
                 drawAppearanceMenu(st, cursor, scroll, appTarget, appPreset);
                 break;
+            case UiPanel::BODY_MORPH_MENU:
+                drawBodyMorphMenu(st, cursor, scroll, appTarget);
+                break;
             case UiPanel::ACTORS_MENU:
-                drawActorsMenu(st, cursor, scroll, actorsTarget, savedIdx, renaming, renameBuf, nowMs);
+                drawActorsMenu(st, cursor, scroll, actorsTarget, savedIdx, castPresetIdx,
+                               renaming, renamingCast, renameBuf, nowMs);
                 break;
             default:
                 break;
@@ -1085,25 +1177,28 @@ private:
     }
 
     // ---- Rebindable keys (KEYBINDS_MENU) ----
-    static constexpr int kKeybindCount = 11;
+    static constexpr int kKeybindCount = 12;
     struct KeybindRow {
         i18n::Str            labelId;
         DWORD OStimConfig::* field;
+        const char*          customRu;
+        const char*          customEn;
     };
     static const KeybindRow* keybindRows() {
         using i18n::Str;
         static const KeybindRow rows[kKeybindCount] = {
-            {Str::KbMenuStart,    &OStimConfig::keyMenuStart},
-            {Str::KbEndScene,     &OStimConfig::keyEndScene},
-            {Str::KbFreeCam,      &OStimConfig::keyFreeCam},
-            {Str::KbCinematicCam, &OStimConfig::keyCinematicCam},
-            {Str::KbSpeedDown,    &OStimConfig::keySpeedDown},
-            {Str::KbSpeedUp,      &OStimConfig::keySpeedUp},
-            {Str::KbAlignMenu,    &OStimConfig::keyAlignMenu},
-            {Str::KbSearchMenu,   &OStimConfig::keySearchMenu},
-            {Str::KbAutoMode,     &OStimConfig::keyAutoMode},
-            {Str::KbPullout,      &OStimConfig::keyPullout},
-            {Str::KbToggleHud,    &OStimConfig::keyToggleHud},
+            {Str::KbMenuStart,    &OStimConfig::keyMenuStart,    nullptr, nullptr},
+            {Str::KbEndScene,     &OStimConfig::keyEndScene,     nullptr, nullptr},
+            {Str::KbFreeCam,      &OStimConfig::keyFreeCam,      nullptr, nullptr},
+            {Str::KbCinematicCam, &OStimConfig::keyCinematicCam, nullptr, nullptr},
+            {Str::KbSpeedDown,    &OStimConfig::keySpeedDown,    nullptr, nullptr},
+            {Str::KbSpeedUp,      &OStimConfig::keySpeedUp,      nullptr, nullptr},
+            {Str::KbAlignMenu,    &OStimConfig::keyAlignMenu,    nullptr, nullptr},
+            {Str::KbSearchMenu,   &OStimConfig::keySearchMenu,   nullptr, nullptr},
+            {Str::KbAutoMode,     &OStimConfig::keyAutoMode,     nullptr, nullptr},
+            {Str::KbPullout,      &OStimConfig::keyPullout,      nullptr, nullptr},
+            {Str::KbToggleHud,    &OStimConfig::keyToggleHud,    nullptr, nullptr},
+            {Str::KbToggleHud,    &OStimConfig::keyHideAllUi,    "Скрыть весь UI", "Hide All UI"},
         };
         return rows;
     }
@@ -1157,9 +1252,19 @@ private:
         return targetH / std::clamp(aspect, 1.0f, 4.0f);
     }
 
+    // Converts a 16:9-reference normalized X width to the current screen's aspect ratio
+    // so menus & HUD stay compact and never stretch across 21:9 / 32:9 ultrawide screens.
+    static float panelWidth(float w16x9) {
+        const int cx = GetSystemMetrics(SM_CXSCREEN);
+        const int cy = GetSystemMetrics(SM_CYSCREEN);
+        const float aspect = (cx > 0 && cy > 0) ? (static_cast<float>(cx) / static_cast<float>(cy)) : (16.0f / 9.0f);
+        constexpr float kRefAspect = 16.0f / 9.0f;
+        return w16x9 * (kRefAspect / std::clamp(aspect, 1.25f, 4.0f));
+    }
+
     static void drawFrameBox(float x, float y, float w, float h, uint32_t bg, uint32_t border = col::kBorder) {
         drawRect(x, y, w, h, bg);
-        constexpr float bx = 0.0012f;
+        const float bx = panelWidth(0.0012f);
         constexpr float by = 0.0020f;
         drawRect(x, y, w, by, border);
         drawRect(x, y + h - by, w, by, border);
@@ -1185,6 +1290,47 @@ private:
         if (up)   cursor = (cursor - 1 + total) % total;
         if (down) cursor = (cursor + 1) % total;
         clampScroll(cursor, scroll, total);
+    }
+
+    // Moves cursor normally, or jumps between divider-separated sections when Shift is held.
+    static void stepCursorSection(int& cursor, int& scroll, int total, bool up, bool down,
+                                  bool shiftDown, const int* secStarts, int secCount) {
+        if (total <= 0) return;
+        if (!shiftDown || (!up && !down) || secStarts == nullptr || secCount < 2) {
+            stepCursor(cursor, scroll, total, up, down);
+            return;
+        }
+        int curSec = 0;
+        for (int s = secCount - 1; s >= 0; --s) {
+            if (cursor >= secStarts[s]) {
+                curSec = s;
+                break;
+            }
+        }
+        if (down) curSec = (curSec + 1) % secCount;
+        else if (up) curSec = (curSec - 1 + secCount) % secCount;
+        cursor = std::clamp(secStarts[curSec], 0, total - 1);
+        clampScroll(cursor, scroll, total);
+    }
+
+    static bool isBackNavItem(const NavItemView& nav) {
+        if (!nav.label.empty()) {
+            const char* trLbl = i18n::translateNavLabel(nav.label.c_str());
+            if (trLbl && std::strcmp(trLbl, i18n::tr(i18n::Str::NavBack)) == 0) return true;
+            if (containsIgnoreCaseAscii(nav.label, "back", 4) ||
+                containsIgnoreCaseAscii(nav.label, "return", 6) ||
+                containsIgnoreCaseAscii(nav.label, "prev", 4)) {
+                return true;
+            }
+        }
+        if (!nav.iconPath.empty()) {
+            if (containsIgnoreCaseAscii(nav.iconPath, "back", 4) ||
+                containsIgnoreCaseAscii(nav.iconPath, "return", 6) ||
+                containsIgnoreCaseAscii(nav.iconPath, "prev", 4)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static inline unsigned char toLowerAscii(unsigned char c) {
@@ -1370,7 +1516,7 @@ private:
         int hi = -1;
         if (view_.sceneActive && !view_.actors.empty()) {
             const int n = static_cast<int>(view_.actors.size());
-            if (panel_ == UiPanel::APPEARANCE_MENU) {
+            if (panel_ == UiPanel::APPEARANCE_MENU || panel_ == UiPanel::BODY_MORPH_MENU) {
                 hi = std::clamp(appTargetIdx_, 0, n - 1);
             } else if (panel_ == UiPanel::ACTORS_MENU) {
                 hi = std::clamp(actorsMenuTargetIdx_, 0, n - 1);
@@ -1418,7 +1564,7 @@ private:
                 alignActorIdx_ = 0;
             }
         }
-        if (p == UiPanel::APPEARANCE_MENU) {
+        if (p == UiPanel::APPEARANCE_MENU || p == UiPanel::BODY_MORPH_MENU) {
             const int targetCount = (view_.sceneActive && !view_.actors.empty())
                                         ? static_cast<int>(view_.actors.size())
                                         : 2;
@@ -1431,6 +1577,8 @@ private:
             actorsMenuTargetIdx_ = (nActors > 0) ? std::clamp(actorsMenuTargetIdx_, 0, nActors - 1) : 0;
             const int nSaved = static_cast<int>(view_.savedChars.size());
             selectedSavedIdx_ = (nSaved > 0) ? std::clamp(selectedSavedIdx_, 0, nSaved - 1) : 0;
+            const int nCast = static_cast<int>(view_.castPresets.size());
+            selectedCastPresetIdx_ = (nCast > 0) ? std::clamp(selectedCastPresetIdx_, 0, nCast - 1) : 0;
         }
         updateHighlightedActorLocked();
     }
@@ -1482,9 +1630,10 @@ private:
     }
 
     // KEYBINDS_MENU: Enter on a key row -> capture mode; last row resets all to defaults.
-    void handleKeybindsMenuInputLocked(bool up, bool down, bool select) {
+    void handleKeybindsMenuInputLocked(bool up, bool down, bool select, bool shiftDown) {
         const int total = kKeybindCount + 1;  // +1 = "reset to defaults" row
-        stepCursor(cursor_, scroll_, total, up, down);
+        const int secs[2] = {0, kKeybindCount};
+        stepCursorSection(cursor_, scroll_, total, up, down, shiftDown, secs, 2);
         if (!select) return;
 
         if (cursor_ < kKeybindCount) {
@@ -1508,16 +1657,30 @@ private:
         pushCommand(std::move(cmd));
     }
 
-    void handleSceneMenuInputLocked(bool up, bool down, bool left, bool right, bool select) {
-        const int navCount = static_cast<int>(view_.navItems.size());
-        const int total    = navCount + kSceneQuickActionCount;
-        stepCursor(cursor_, scroll_, total, up, down);
+    void handleSceneMenuInputLocked(bool up, bool down, bool left, bool right, bool select, bool shiftDown) {
+        const int  navCount      = static_cast<int>(view_.navItems.size());
+        const bool compactActive = sceneMenuCompact_ && navCount > 0;
+        const int  total         = compactActive ? navCount : (navCount + kSceneQuickActionCount);
+        if (!compactActive && navCount > 0) {
+            const int secs[2] = {0, navCount};
+            stepCursorSection(cursor_, scroll_, total, up, down, shiftDown, secs, 2);
+        } else {
+            stepCursor(cursor_, scroll_, total, up, down);
+        }
 
         if (cursor_ < navCount) {
             if (select) {
+                const NavItemView& nav = view_.navItems[static_cast<size_t>(cursor_)];
+                if (isBackNavItem(nav)) {
+                    preferBackNavOnNextScene_ = true;
+                    lastBackNavIcon_          = nav.iconPath;
+                } else {
+                    preferBackNavOnNextScene_ = false;
+                    lastBackNavIcon_.clear();
+                }
                 UiCommand cmd;
                 cmd.type   = UiCommandType::NAVIGATE_SCENE;
-                cmd.strArg = view_.navItems[static_cast<size_t>(cursor_)].destinationId;
+                cmd.strArg = nav.destinationId;
                 pushCommand(std::move(cmd));
             }
             return;
@@ -1548,9 +1711,9 @@ private:
 
         if (!select) return;
         switch (actionIdx) {
-            case 1: pushCommand({UiCommandType::TOGGLE_UNDRESS}); break;
-            case 2: setPanelLocked(UiPanel::APPEARANCE_MENU); break;
-            case 3: setPanelLocked(UiPanel::ACTORS_MENU); break;
+            case 1: setPanelLocked(UiPanel::ACTORS_MENU); break;
+            case 2: pushCommand({UiCommandType::TOGGLE_UNDRESS}); break;
+            case 3: setPanelLocked(UiPanel::APPEARANCE_MENU); break;
             case 5: pushCommand({UiCommandType::TOGGLE_FREECAM}); break;
             case 6: pushCommand({UiCommandType::TOGGLE_CINEMATIC_CAM}); break;
             case 7: setPanelLocked(UiPanel::ALIGN_MENU); break;
@@ -1572,10 +1735,11 @@ private:
         }
     }
 
-    void handleAlignMenuInputLocked(bool up, bool down, bool left, bool right, bool select) {
+    void handleAlignMenuInputLocked(bool up, bool down, bool left, bool right, bool select, bool shiftDown) {
         // Rows: 0=Actor, 1=Step, 2=X, 3=Y, 4=Z, 5=Rot, 6=Scale, 7=SoS Bend, 8=Reset, 9=Save
         constexpr int kCount = 10;
-        stepCursor(cursor_, scroll_, kCount, up, down);
+        const int secs[2] = {0, 8};
+        stepCursorSection(cursor_, scroll_, kCount, up, down, shiftDown, secs, 2);
 
         const int actorCount = std::max(1, static_cast<int>(view_.alignSlots.size()));
         alignActorIdx_ = std::clamp(alignActorIdx_, 0, actorCount - 1);
@@ -1779,7 +1943,7 @@ private:
     }
 
     void handleSettingsMenuInputLocked(bool up, bool down, bool left, bool right, bool select,
-                                       bool tabPrev, bool tabNext) {
+                                       bool tabPrev, bool tabNext, bool shiftDown) {
         if (tabPrev || tabNext) {
             constexpr int nTabs = static_cast<int>(SettingsTab::COUNT);
             int cur = static_cast<int>(settingsTab_);
@@ -1794,7 +1958,8 @@ private:
         const SettingItemDesc* items = settingsTabItems(settingsTab_, itemCount);
         const int totalRows = itemCount + 2;  // +2 footer actions: Save INI, Reset Defaults
 
-        stepCursor(cursor_, scroll_, totalRows, up, down);
+        const int secs[2] = {0, itemCount};
+        stepCursorSection(cursor_, scroll_, totalRows, up, down, shiftDown, secs, 2);
         const int dir = right ? +1 : (left ? -1 : 0);
         if (dir == 0 && !select) return;
 
@@ -1853,6 +2018,7 @@ private:
         Genitals,
         GenitalPack,
         PubicHair,
+        BodyMorphs,
         Remember,
         Preset,
         SaveNewPreset,
@@ -1861,7 +2027,7 @@ private:
         ApplyAllGender,
     };
 
-    static int buildAppearanceRows(bool isFemale, bool hasApplyAll, AppRowKind outRows[12]) {
+    static int buildAppearanceRows(bool isFemale, bool hasApplyAll, AppRowKind outRows[13]) {
         int n = 0;
         outRows[n++] = AppRowKind::Actor;
         if (isFemale) {
@@ -1874,6 +2040,7 @@ private:
             outRows[n++] = AppRowKind::Genitals;
             outRows[n++] = AppRowKind::PubicHair;
         }
+        outRows[n++] = AppRowKind::BodyMorphs;
         outRows[n++] = AppRowKind::Remember;
         outRows[n++] = AppRowKind::Preset;
         outRows[n++] = AppRowKind::SaveNewPreset;
@@ -1960,7 +2127,7 @@ private:
     }
 
     void handleAppearanceMenuInputLocked(bool up, bool down, bool left, bool right, bool select,
-                                         bool targetPrev, bool targetNext) {
+                                         bool targetPrev, bool targetNext, bool shiftDown) {
         const bool inScene     = view_.sceneActive && !view_.actors.empty();
         const int  targetCount = inScene ? static_cast<int>(view_.actors.size()) : 2;
         appTargetIdx_          = std::clamp(appTargetIdx_, 0, std::max(0, targetCount - 1));
@@ -1995,7 +2162,7 @@ private:
             MaleAppearance   ma{};
             int slot = -1;
             resolveTarget(f, pl, applyAll, fa, ma, slot);
-            AppRowKind tmpRows[12];
+            AppRowKind tmpRows[13];
             const int newTotal = buildAppearanceRows(f, applyAll, tmpRows);
             clampScroll(cursor_, scroll_, newTotal);
         };
@@ -2012,9 +2179,16 @@ private:
         int targetSlot = -1;
         resolveTarget(isFemale, isPlayer, hasApplyAll, femApp, maleApp, targetSlot);
 
-        AppRowKind rows[12];
+        AppRowKind rows[13];
         const int totalRows = buildAppearanceRows(isFemale, hasApplyAll, rows);
-        stepCursor(cursor_, scroll_, totalRows, up, down);
+        int secs[3] = {0, 0, 0};
+        int nSecs = 1;
+        for (int i = 1; i < totalRows && nSecs < 3; ++i) {
+            if (rows[i] == AppRowKind::Remember || rows[i] == AppRowKind::ApplyAllGender) {
+                secs[nSecs++] = i;
+            }
+        }
+        stepCursorSection(cursor_, scroll_, totalRows, up, down, shiftDown, secs, nSecs);
 
         const int dir = right ? +1 : (left ? -1 : 0);
         if (dir == 0 && !select) return;
@@ -2109,6 +2283,12 @@ private:
                 break;
             }
 
+            case AppRowKind::BodyMorphs:
+                if (select) {
+                    setPanelLocked(UiPanel::BODY_MORPH_MENU);
+                }
+                break;
+
             case AppRowKind::Remember: {
                 view_.rememberAppearance = !view_.rememberAppearance;
                 UiCommand cmd{};
@@ -2174,9 +2354,104 @@ private:
         }
     }
 
+    // ---- BODY_MORPH_MENU (Advanced Appearance: Basic + Advanced Body Morphs) ----
+    struct BodyMorphRowDesc {
+        int         channelIdx;  // 0..11 (kFatChannels index), or -1 for Reset
+        const char* labelRu;
+        const char* labelEn;
+    };
+
+    static constexpr int kBodyMorphBasicCount = 5;
+    static constexpr int kBodyMorphTotalRows  = 13;  // 5 basic + 7 advanced + 1 reset
+
+    static const BodyMorphRowDesc* bodyMorphRows() {
+        static constexpr BodyMorphRowDesc kRows[kBodyMorphTotalRows] = {
+            // Top group: Basic settings (Базовые настройки)
+            {0,  "Грудь",           "Chest / Breasts"},
+            {3,  "Таз / Бёдра",     "Hips / Pelvis"},
+            {4,  "Ягодицы",         "Butt / Glutes"},
+            {2,  "Талия (бока)",    "Waist"},
+            {1,  "Живот",           "Belly"},
+            // Bottom group: Advanced settings (Продвинутые настройки)
+            {5,  "Бёдра (ноги)",    "Thighs"},
+            {6,  "Икры",            "Calves"},
+            {7,  "Плечи",           "Shoulders"},
+            {8,  "Верх рук",        "Upper Arms"},
+            {9,  "Предплечья",      "Forearms"},
+            {10, "Спина",           "Back"},
+            {11, "Шея",             "Neck"},
+            {-1, "Сбросить форму",  "Reset Body Morphs"},
+        };
+        return kRows;
+    }
+
+    void handleBodyMorphMenuInputLocked(bool up, bool down, bool left, bool right, bool select,
+                                        bool targetPrev, bool targetNext, bool shiftDown) {
+        const bool inScene     = view_.sceneActive && !view_.actors.empty();
+        const int  targetCount = inScene ? static_cast<int>(view_.actors.size()) : 1;
+        appTargetIdx_          = std::clamp(appTargetIdx_, 0, std::max(0, targetCount - 1));
+
+        if (inScene && (targetPrev || targetNext) && targetCount > 1) {
+            appTargetIdx_ = (appTargetIdx_ + (targetNext ? +1 : -1) + targetCount) % targetCount;
+            updateHighlightedActorLocked();
+            return;
+        }
+
+        const int secs[2] = {0, kBodyMorphBasicCount};
+        stepCursorSection(cursor_, scroll_, kBodyMorphTotalRows, up, down, shiftDown, secs, 2);
+
+        const int dir = right ? +1 : (left ? -1 : 0);
+        if (dir == 0 && !select) return;
+        if (cursor_ < 0 || cursor_ >= kBodyMorphTotalRows) return;
+
+        const int targetSlot = inScene ? appTargetIdx_ : -1;  // -1 = player ped outside scene
+        const BodyMorphRowDesc& desc = bodyMorphRows()[cursor_];
+
+        if (desc.channelIdx < 0) {
+            if (select) {
+                if (inScene) {
+                    for (int i = 0; i < 12; ++i) {
+                        view_.actors[static_cast<size_t>(appTargetIdx_)].bodyMorphs[i] = 0.0f;
+                    }
+                }
+                UiCommand cmd{};
+                cmd.type     = UiCommandType::SET_ACTOR_BODY_MORPH;
+                cmd.intValue = targetSlot;
+                cmd.subArg   = -1;
+                cmd.floatArg = 0.0f;
+                pushCommand(std::move(cmd));
+            }
+            return;
+        }
+
+        if (dir == 0) return;
+        const float step = shiftDown ? 0.20f : 0.05f;
+        float curVal = 0.0f;
+        if (inScene) {
+            curVal = view_.actors[static_cast<size_t>(appTargetIdx_)].bodyMorphs[desc.channelIdx];
+        }
+        float nextVal = std::clamp(curVal + step * static_cast<float>(dir), -1.0f, 2.0f);
+        nextVal = std::round(nextVal * 20.0f) / 20.0f;
+        if (std::fabs(nextVal) < 0.001f) nextVal = 0.0f;
+        if (inScene) {
+            view_.actors[static_cast<size_t>(appTargetIdx_)].bodyMorphs[desc.channelIdx] = nextVal;
+        }
+        UiCommand cmd{};
+        cmd.type     = UiCommandType::SET_ACTOR_BODY_MORPH;
+        cmd.intValue = targetSlot;
+        cmd.subArg   = desc.channelIdx;
+        cmd.floatArg = nextVal;
+        pushCommand(std::move(cmd));
+    }
+
     // ---- ACTORS_MENU Helpers & Input Handler ----
     enum class ActorsRowKind : uint8_t {
-        SceneChar = 0,
+        CastPreset = 0,
+        ApplyCastPreset,
+        SaveCastPreset,
+        RenameCastPreset,
+        DeleteCastPreset,
+        SceneChar,
         Save1to1,
         SavePlayer1to1,
         RemoveFromScene,
@@ -2189,8 +2464,17 @@ private:
         DeleteSaved,
     };
 
-    static int buildActorsRows(bool inScene, bool playerHidden, ActorsRowKind outRows[11]) {
+    static int buildActorsRows(bool inScene, bool playerHidden, ActorsRowKind outRows[16]) {
         int n = 0;
+        // Top group: Scene Cast Presets (at the very top for convenience!)
+        outRows[n++] = ActorsRowKind::CastPreset;
+        if (inScene) {
+            outRows[n++] = ActorsRowKind::ApplyCastPreset;
+            outRows[n++] = ActorsRowKind::SaveCastPreset;
+        }
+        outRows[n++] = ActorsRowKind::RenameCastPreset;
+        outRows[n++] = ActorsRowKind::DeleteCastPreset;
+
         if (inScene) {
             outRows[n++] = ActorsRowKind::SceneChar;
             outRows[n++] = ActorsRowKind::Save1to1;
@@ -2217,6 +2501,7 @@ private:
     void handleActorsRenameKeyLocked(DWORD vk) {
         if (vk == VK_ESCAPE) {
             setRenamingSavedLocked(false);
+            renamingCastPreset_ = false;
             return;
         }
         if (vk == VK_RETURN) {
@@ -2224,16 +2509,29 @@ private:
             std::string trimmed(renameBuf_, static_cast<size_t>(renameBufLen_));
             while (!trimmed.empty() && trimmed.front() == ' ') trimmed.erase(trimmed.begin());
             while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
-            const int nSaved = static_cast<int>(view_.savedChars.size());
-            if (!trimmed.empty() && nSaved > 0 && selectedSavedIdx_ >= 0 && selectedSavedIdx_ < nSaved) {
-                view_.savedChars[static_cast<size_t>(selectedSavedIdx_)].name = trimmed;
-                UiCommand cmd{};
-                cmd.type     = UiCommandType::RENAME_SAVED_CHARACTER;
-                cmd.intValue = selectedSavedIdx_;
-                cmd.strArg   = trimmed;
-                pushCommand(std::move(cmd));
+            if (renamingCastPreset_) {
+                const int nCast = static_cast<int>(view_.castPresets.size());
+                if (!trimmed.empty() && nCast > 0 && selectedCastPresetIdx_ >= 0 && selectedCastPresetIdx_ < nCast) {
+                    view_.castPresets[static_cast<size_t>(selectedCastPresetIdx_)].name = trimmed;
+                    UiCommand cmd{};
+                    cmd.type     = UiCommandType::RENAME_CAST_PRESET;
+                    cmd.intValue = selectedCastPresetIdx_;
+                    cmd.strArg   = trimmed;
+                    pushCommand(std::move(cmd));
+                }
+            } else {
+                const int nSaved = static_cast<int>(view_.savedChars.size());
+                if (!trimmed.empty() && nSaved > 0 && selectedSavedIdx_ >= 0 && selectedSavedIdx_ < nSaved) {
+                    view_.savedChars[static_cast<size_t>(selectedSavedIdx_)].name = trimmed;
+                    UiCommand cmd{};
+                    cmd.type     = UiCommandType::RENAME_SAVED_CHARACTER;
+                    cmd.intValue = selectedSavedIdx_;
+                    cmd.strArg   = trimmed;
+                    pushCommand(std::move(cmd));
+                }
             }
             setRenamingSavedLocked(false);
+            renamingCastPreset_ = false;
             return;
         }
         if (vk == VK_DELETE) {
@@ -2285,10 +2583,11 @@ private:
     }
 
     void handleActorsMenuInputLocked(bool up, bool down, bool left, bool right, bool select,
-                                     bool targetPrev, bool targetNext) {
+                                     bool targetPrev, bool targetNext, bool shiftDown) {
         const bool inScene    = view_.sceneActive && !view_.actors.empty();
         const int  actorCount = static_cast<int>(view_.actors.size());
         const int  savedCount = static_cast<int>(view_.savedChars.size());
+        const int  castCount  = static_cast<int>(view_.castPresets.size());
 
         if (actorCount > 0) {
             actorsMenuTargetIdx_ = std::clamp(actorsMenuTargetIdx_, 0, actorCount - 1);
@@ -2300,6 +2599,11 @@ private:
         } else {
             selectedSavedIdx_ = 0;
         }
+        if (castCount > 0) {
+            selectedCastPresetIdx_ = std::clamp(selectedCastPresetIdx_, 0, castCount - 1);
+        } else {
+            selectedCastPresetIdx_ = 0;
+        }
 
         // Q/E (or LB/RB) switches scene character from ANY row
         if (inScene && (targetPrev || targetNext)) {
@@ -2310,9 +2614,18 @@ private:
             return;
         }
 
-        ActorsRowKind rows[11];
+        ActorsRowKind rows[16];
         const int totalRows = buildActorsRows(inScene, view_.playerHiddenForScene, rows);
-        stepCursor(cursor_, scroll_, totalRows, up, down);
+        int secs[3] = {0, 0, 0};
+        int nSecs = 1;
+        for (int i = 1; i < totalRows && nSecs < 3; ++i) {
+            if (rows[i] == ActorsRowKind::SceneChar ||
+                rows[i] == ActorsRowKind::SavePlayer1to1 ||
+                rows[i] == ActorsRowKind::SavedChar) {
+                secs[nSecs++] = i;
+            }
+        }
+        stepCursorSection(cursor_, scroll_, totalRows, up, down, shiftDown, secs, nSecs);
 
         const int dir = right ? +1 : (left ? -1 : 0);
         if (dir == 0 && !select) return;
@@ -2320,6 +2633,56 @@ private:
 
         const ActorsRowKind row = rows[cursor_];
         switch (row) {
+            case ActorsRowKind::CastPreset:
+                if (castCount > 0) {
+                    if (dir != 0) {
+                        selectedCastPresetIdx_ = (selectedCastPresetIdx_ + dir + castCount) % castCount;
+                    } else if (select && inScene) {
+                        UiCommand cmd{};
+                        cmd.type     = UiCommandType::APPLY_CAST_PRESET;
+                        cmd.intValue = selectedCastPresetIdx_;
+                        pushCommand(std::move(cmd));
+                    }
+                }
+                break;
+
+            case ActorsRowKind::ApplyCastPreset:
+                if (select && inScene && castCount > 0) {
+                    UiCommand cmd{};
+                    cmd.type     = UiCommandType::APPLY_CAST_PRESET;
+                    cmd.intValue = selectedCastPresetIdx_;
+                    pushCommand(std::move(cmd));
+                }
+                break;
+
+            case ActorsRowKind::SaveCastPreset:
+                if (select && inScene) {
+                    actorsSelectNewestCastPreset_ = true;
+                    pushCommand({UiCommandType::SAVE_CAST_PRESET});
+                }
+                break;
+
+            case ActorsRowKind::RenameCastPreset:
+                if (select && castCount > 0) {
+                    const std::string& curName = view_.castPresets[static_cast<size_t>(selectedCastPresetIdx_)].name;
+                    const size_t copyLen = std::min<size_t>(curName.size(), static_cast<size_t>(kRenameBufMaxLen));
+                    std::memcpy(renameBuf_, curName.data(), copyLen);
+                    renameBuf_[copyLen] = '\0';
+                    renameBufLen_ = static_cast<int>(copyLen);
+                    renamingCastPreset_ = true;
+                    setRenamingSavedLocked(true);
+                }
+                break;
+
+            case ActorsRowKind::DeleteCastPreset:
+                if (select && castCount > 0) {
+                    UiCommand cmd{};
+                    cmd.type     = UiCommandType::DELETE_CAST_PRESET;
+                    cmd.intValue = selectedCastPresetIdx_;
+                    pushCommand(std::move(cmd));
+                }
+                break;
+
             case ActorsRowKind::SceneChar:
                 if (inScene && actorCount > 1) {
                     const int d = (dir != 0) ? dir : +1;
@@ -2405,6 +2768,7 @@ private:
                     std::memcpy(renameBuf_, curName.data(), copyLen);
                     renameBuf_[copyLen] = '\0';
                     renameBufLen_ = static_cast<int>(copyLen);
+                    renamingCastPreset_ = false;
                     setRenamingSavedLocked(true);
                 }
                 break;
@@ -2425,49 +2789,51 @@ private:
     // ========================================================================
 
     // 1. HUD_ONLY: Top-Right OStim Excitement Bars + Scene Info Card (scales cleanly for 1P-8P)
-    void drawExcitementHud(const UiViewState& st, ULONGLONG nowMs) {
+    void drawExcitementHud(const UiViewState& st, ULONGLONG nowMs, bool compactHud = false) {
         const int nActors = std::min<int>(static_cast<int>(st.actors.size()), 8);
         const bool compact = (nActors >= 4);
-        const float w = 0.245f;
-        const float x = 1.0f - w - 0.018f;
+        const float w = panelWidth(compactHud ? 0.195f : 0.290f);
+        const float x = 1.0f - w - panelWidth(0.014f);
         const float y = 0.028f;
-        const float headerH = 0.054f;
-        const float rowH    = compact ? 0.030f : 0.036f;
-        const float padB    = 0.010f;
+        const float headerH = 0.052f;
+        const float rowH    = compact ? 0.028f : 0.034f;
+        const float padB    = 0.008f;
         const float h       = headerH + static_cast<float>(std::max(1, nActors)) * rowH + padB;
+        const float padX    = panelWidth(0.008f);
 
         drawFrameBox(x, y, w, h, col::kPanelBg, col::kBorder);
         drawRect(x, y, w, 0.0032f, col::kAccentPink);
 
         // Scene title + speed badge
-        const std::string title = truncateUtf8(st.sceneTitle.empty() ? st.sceneId : st.sceneTitle, 30);
-        drawText(title.c_str(), x + 0.010f, y + 0.008f, 0.0155f, col::kTextPrimary, 0);
+        const std::string title = truncateUtf8(st.sceneTitle.empty() ? st.sceneId : st.sceneTitle, 22);
+        drawText(title.c_str(), x + padX, y + 0.007f, 0.0142f, col::kTextPrimary, 0);
 
         char metaBuf[128];
         std::snprintf(metaBuf, sizeof(metaBuf), "%dP • S%d/%d (%.2fx)",
                       std::max(1, st.actorCount), st.speedIndex + 1, std::max(1, st.speedCount), st.speedMultiplier);
-        drawText(metaBuf, x + 0.010f, y + 0.029f, 0.0128f, col::kTextSecondary, 0);
+        drawText(metaBuf, x + padX, y + 0.027f, 0.0118f, col::kTextSecondary, 0);
 
         // Compact right-aligned badges: AutoMode / FreeCam / Cinematic-POV / Edging / Furniture
-        float badgeX = x + w - 0.008f;
+        float badgeX = x + w - panelWidth(0.007f);
+        const float badgeGap = panelWidth(0.004f);
         if (st.autoModeActive) {
-            constexpr float bw = 0.044f;
+            const float bw = panelWidth(0.034f);
             badgeX -= bw;
-            drawRect(badgeX, y + 0.027f, bw, 0.018f, 0x22C55E38u);
-            drawText(i18n::tr(i18n::Str::BadgeAuto), badgeX + bw * 0.5f, y + 0.028f, 0.0120f, col::kAccentGreen, 1);
-            badgeX -= 0.005f;
+            drawRect(badgeX, y + 0.026f, bw, 0.017f, 0x22C55E38u);
+            drawText(i18n::tr(i18n::Str::BadgeAuto), badgeX + bw * 0.5f, y + 0.027f, 0.0108f, col::kAccentGreen, 1);
+            badgeX -= badgeGap;
         }
         if (st.freeCamActive) {
-            constexpr float bw = 0.056f;
+            const float bw = panelWidth(0.042f);
             badgeX -= bw;
-            drawRect(badgeX, y + 0.027f, bw, 0.018f, 0x3B82F638u);
-            drawText(i18n::tr(i18n::Str::BadgeCam), badgeX + bw * 0.5f, y + 0.028f, 0.0120f, col::kAccentBlue, 1);
-            badgeX -= 0.005f;
+            drawRect(badgeX, y + 0.026f, bw, 0.017f, 0x3B82F638u);
+            drawText(i18n::tr(i18n::Str::BadgeCam), badgeX + bw * 0.5f, y + 0.027f, 0.0108f, col::kAccentBlue, 1);
+            badgeX -= badgeGap;
         } else if (st.cinematicCamMode != 0) {
-            constexpr float bw = 0.064f;
+            const float bw = panelWidth(0.042f);
             badgeX -= bw;
             const bool isPov = (st.cinematicCamMode == 2);
-            drawRect(badgeX, y + 0.027f, bw, 0.018f, isPov ? 0xA855F740u : 0xEC489940u);
+            drawRect(badgeX, y + 0.026f, bw, 0.017f, isPov ? 0xA855F740u : 0xEC489940u);
             char cb[24];
             if (isPov) {
                 std::snprintf(cb, sizeof(cb), "%s %d", i18n::tr(i18n::Str::BadgePov), st.cinematicPovIdx + 1);
@@ -2476,27 +2842,27 @@ private:
             } else {
                 std::snprintf(cb, sizeof(cb), "%s", i18n::tr(i18n::Str::BadgeCine));
             }
-            drawText(cb, badgeX + bw * 0.5f, y + 0.028f, 0.0115f, isPov ? col::kAccentPurple : col::kAccentPink, 1);
-            badgeX -= 0.005f;
+            drawText(cb, badgeX + bw * 0.5f, y + 0.027f, 0.0105f, isPov ? col::kAccentPurple : col::kAccentPink, 1);
+            badgeX -= badgeGap;
         }
         if (st.edgingActive) {
-            constexpr float bw = 0.048f;
+            const float bw = panelWidth(0.038f);
             badgeX -= bw;
-            drawRect(badgeX, y + 0.027f, bw, 0.018f, 0xF59E0B38u);
-            drawText(i18n::tr(i18n::Str::BadgeEdge), badgeX + bw * 0.5f, y + 0.028f, 0.0115f, col::kAccentAmber, 1);
-            badgeX -= 0.005f;
+            drawRect(badgeX, y + 0.026f, bw, 0.017f, 0xF59E0B38u);
+            drawText(i18n::tr(i18n::Str::BadgeEdge), badgeX + bw * 0.5f, y + 0.027f, 0.0105f, col::kAccentAmber, 1);
+            badgeX -= badgeGap;
         }
         if (!st.furnitureLabel.empty()) {
-            drawText(st.furnitureLabel.c_str(), badgeX, y + 0.028f, 0.0120f, col::kAccentAmber, 2);
+            drawText(st.furnitureLabel.c_str(), badgeX, y + 0.027f, 0.0108f, col::kAccentAmber, 2);
         }
 
-        drawRect(x + 0.008f, y + headerH - 0.004f, w - 0.016f, 0.0014f, col::kSeparator);
+        drawRect(x + padX, y + headerH - 0.004f, w - padX * 2.0f, 0.0014f, col::kSeparator);
 
         // Actor Excitement Bars (OstimBar)
         const float pulse   = 0.5f + 0.5f * std::sin(static_cast<float>(nowMs % 100000ULL) * 0.009f);
-        const float txtSize = compact ? 0.0118f : 0.0128f;
-        const float barYOff = compact ? 0.0160f : 0.0190f;
-        const float bh      = compact ? 0.0090f : 0.0105f;
+        const float txtSize = compact ? 0.0110f : 0.0118f;
+        const float barYOff = compact ? 0.0150f : 0.0180f;
+        const float bh      = compact ? 0.0085f : 0.0098f;
         for (int i = 0; i < nActors; ++i) {
             const ActorHudView& a = st.actors[static_cast<size_t>(i)];
             const float ry = y + headerH + static_cast<float>(i) * rowH;
@@ -2505,10 +2871,11 @@ private:
                                         ? (a.isFemale ? col::kAccentPink : col::kAccentBlue)
                                         : actorAccentColor(a.slotIndex);
 
-            const std::string actorName = a.label.empty()
-                                              ? (std::string(i18n::tr(i18n::Str::ActorLabel)) + " " + std::to_string(a.slotIndex))
-                                              : a.label;
-            drawText(actorName.c_str(), x + 0.010f, ry + 0.0015f, txtSize, col::kTextPrimary, 0);
+            const std::string actorName = truncateUtf8(
+                a.label.empty()
+                    ? (std::string(i18n::tr(i18n::Str::ActorLabel)) + " " + std::to_string(a.slotIndex))
+                    : a.label, 16);
+            drawText(actorName.c_str(), x + padX, ry + 0.0015f, txtSize, col::kTextPrimary, 0);
 
             char pctBuf[48];
             if (a.isClimaxing) {
@@ -2521,11 +2888,11 @@ private:
             const uint32_t pctCol = (a.isClimaxing || pct >= 90.0f)
                                         ? col::kAccentPink
                                         : (a.isAfterglow ? col::kAccentPurple : col::kTextSecondary);
-            drawText(pctBuf, x + w - 0.010f, ry + 0.0015f, txtSize, pctCol, 2);
+            drawText(pctBuf, x + w - padX, ry + 0.0015f, txtSize, pctCol, 2);
 
-            const float bx = x + 0.010f;
+            const float bx = x + padX;
             const float by = ry + barYOff;
-            const float bw = w - 0.020f;
+            const float bw = w - padX * 2.0f;
             drawRect(bx, by, bw, bh, col::kBarTrackBg);
             if (pct > 0.2f) {
                 const float fillW = bw * (pct / 100.0f);
@@ -2604,7 +2971,7 @@ private:
         // ---- 2. General Scene Controls Bar (Bottom Center) ----
         char strip[384];
         std::snprintf(strip, sizeof(strip),
-                      "[%s] %s  [%s] %s  [%s] FreeCam  [%s][%s] %s  [%s] %s  [%s] %s  [%s] %s  [%s] %s  [%s] HUD  [%s] %s",
+                      "[%s] %s  [%s] %s  [%s] FreeCam  [%s][%s] %s  [%s] %s  [%s] %s  [%s] %s  [%s] %s  [%s] HUD  [%s] %s  [%s] %s",
                       k.menuStart.c_str(), tr(Str::HudMenu),
                       k.cinematicCam.c_str(), tr(Str::HudCine),
                       k.freeCam.c_str(),
@@ -2614,6 +2981,7 @@ private:
                       k.autoMode.c_str(), tr(Str::HudAuto),
                       k.pullout.c_str(), tr(Str::HudPullout),
                       k.toggleHud.c_str(),
+                      k.hideAllUi.c_str(), ru ? "Скрыть UI" : "Hide UI",
                       k.endScene.c_str(), tr(Str::HudStop));
 
         const float pad   = iconWidthForHeight(0.026f) * 1.1f;
@@ -2652,7 +3020,7 @@ private:
     // Scrollbar Helper
     static void drawScrollbar(float x, float y, float h, int scroll, int visible, int total) {
         if (total <= visible || total <= 0) return;
-        constexpr float sw = 0.0035f;
+        const float sw = panelWidth(0.0035f);
         drawRect(x, y, sw, h, 0x1F293799u);
         const float thumbH = std::max(0.020f, h * (static_cast<float>(visible) / static_cast<float>(total)));
         const float maxScroll = static_cast<float>(std::max(1, total - visible));
@@ -2662,9 +3030,9 @@ private:
 
     // 2. START_MENU
     void drawStartMenu(const UiViewState& st, int cursor) {
-        constexpr float x = 0.022f;
+        const float x = panelWidth(0.018f);
         constexpr float y = 0.045f;
-        constexpr float w = 0.300f;
+        const float w = panelWidth(0.340f);
         constexpr float headerH = 0.056f;
         constexpr float rowH    = 0.036f;
         constexpr float footerH = 0.030f;
@@ -2763,31 +3131,34 @@ private:
     }
 
     // 3. SCENE_MENU (Main OStim In-Scene Navigation Panel)
-    void drawSceneMenu(const UiViewState& st, int cursor, int scroll) {
-        constexpr float x = 0.022f;
+    void drawSceneMenu(const UiViewState& st, int cursor, int scroll, bool compactMode) {
+        const int  navCount      = static_cast<int>(st.navItems.size());
+        const bool compactActive = compactMode && navCount > 0;
+        const float x = panelWidth(0.018f);
         constexpr float y = 0.045f;
-        constexpr float w = 0.295f;
-        constexpr float headerH = 0.072f;
-        constexpr float rowH    = 0.034f;
-        constexpr float footerH = 0.030f;
+        const float w = panelWidth(compactActive ? 0.255f : 0.385f);
+        constexpr float headerH = 0.070f;
+        constexpr float rowH    = 0.033f;
+        constexpr float footerH = 0.028f;
 
-        const int navCount = static_cast<int>(st.navItems.size());
-        const int total    = navCount + kSceneQuickActionCount;
-        const int visible  = std::min(total, kMaxVisibleRows);
-        const bool hasDivider = (navCount > 0 && scroll < navCount && (scroll + visible) > navCount);
-        constexpr float sepGap = 0.009f;
-        const float listH  = static_cast<float>(std::max(1, visible)) * rowH + (hasDivider ? sepGap : 0.0f) + 0.010f;
-        const float h      = headerH + listH + footerH;
+        const int  total         = compactActive ? navCount : (navCount + kSceneQuickActionCount);
+        clampScroll(cursor, scroll, total);
+        const int  visible       = std::min(total, kMaxVisibleRows);
+        const bool hasDivider    = (!compactActive && navCount > 0 && scroll < navCount && (scroll + visible) > navCount);
+        constexpr float sepGap   = 0.009f;
+        const float listH        = static_cast<float>(std::max(1, visible)) * rowH + (hasDivider ? sepGap : 0.0f) + 0.010f;
+        const float h            = headerH + listH + footerH;
 
         drawFrameBox(x, y, w, h, col::kPanelBg, col::kBorder);
 
         using i18n::Str;
         using i18n::tr;
-        const std::string title = st.sceneTitle.empty() ? st.sceneId : st.sceneTitle;
+        const std::string title = truncateUtf8(st.sceneTitle.empty() ? st.sceneId : st.sceneTitle,
+                                               compactActive ? 24 : 36);
         char sub[160];
-        std::snprintf(sub, sizeof(sub), "%s  •  %s S%d/%d (%.2fx)",
+        std::snprintf(sub, sizeof(sub), "%s  •  S%d/%d (%.2fx)",
                       st.furnitureLabel.empty() ? tr(Str::OnGround) : st.furnitureLabel.c_str(),
-                      tr(Str::SceneSubSpeed), st.speedIndex + 1, std::max(1, st.speedCount), st.speedMultiplier);
+                      st.speedIndex + 1, std::max(1, st.speedCount), st.speedMultiplier);
         drawPanelHeader(x, y, w, headerH, title.c_str(), sub);
 
         // Speed segmented progress bar inside header
@@ -2858,17 +3229,7 @@ private:
                         rightTxt = speedVal;
                         rightCol = col::kAccentPink;
                         break;
-                    case 1:
-                        label = tr(Str::SceneUndressToggle);
-                        rightTxt = st.actorsUndressed ? tr(Str::StateUndressed) : tr(Str::StateDressed);
-                        rightCol = st.actorsUndressed ? col::kAccentPink : col::kTextDim;
-                        break;
-                    case 2:
-                        label = tr(Str::SceneAppearance);
-                        rightTxt = "▸";
-                        rightCol = col::kAccentPink;
-                        break;
-                    case 3: {
+                    case 1: {
                         label = tr(Str::SceneActors);
                         char actBuf[32];
                         std::snprintf(actBuf, sizeof(actBuf), "[%dP] ▸", std::max(1, st.actorCount));
@@ -2876,6 +3237,16 @@ private:
                         rightCol = col::kAccentPink;
                         break;
                     }
+                    case 2:
+                        label = tr(Str::SceneUndressToggle);
+                        rightTxt = st.actorsUndressed ? tr(Str::StateUndressed) : tr(Str::StateDressed);
+                        rightCol = st.actorsUndressed ? col::kAccentPink : col::kTextDim;
+                        break;
+                    case 3:
+                        label = tr(Str::SceneAppearance);
+                        rightTxt = "▸";
+                        rightCol = col::kAccentPink;
+                        break;
                     case 4:
                         label = tr(Str::SceneSwapRoles);
                         if (st.rolePermTotal > 1) {
@@ -2947,26 +3318,34 @@ private:
                     default:
                         break;
                 }
-                drawText(label, x + 0.016f, ry + 0.008f, 0.0138f, labelCol, 0);
-                drawText(rightTxt.c_str(), x + w - 0.016f, ry + 0.0085f, 0.0125f, rightCol, 2);
+                drawText(truncateUtf8(label, 38).c_str(), x + 0.012f, ry + 0.008f, 0.0132f, labelCol, 0);
+                drawText(rightTxt.c_str(), x + w - 0.012f, ry + 0.0085f, 0.0114f, rightCol, 2);
             }
         }
 
-        drawScrollbar(x + w - 0.007f, listY, listH - 0.010f, scroll, visible, total);
+        drawScrollbar(x + w - 0.006f, listY, listH - 0.010f, scroll, visible, total);
 
         const float fy = y + h - footerH;
         drawRect(x, fy, w, footerH, col::kFooterBg);
+        const bool ru = (i18n::getLang() == i18n::Lang::RU);
         char foot[128];
-        std::snprintf(foot, sizeof(foot), tr(Str::SceneFooterFmt),
-                      cursor + 1, std::max(1, total));
-        drawText(foot, x + 0.010f, fy + 0.007f, 0.0115f, col::kTextDim, 0);
+        if (compactActive) {
+            std::snprintf(foot, sizeof(foot),
+                          ru ? "Enter Выбор  Tab Полное  %d/%d" : "Enter Select  Tab Full  %d/%d",
+                          cursor + 1, std::max(1, total));
+        } else {
+            std::snprintf(foot, sizeof(foot),
+                          ru ? "Shift+↑/↓ Группа  Tab Компакт  %d/%d" : "Shift+↑/↓ Group  Tab Compact  %d/%d",
+                          cursor + 1, std::max(1, total));
+        }
+        drawText(foot, x + 0.008f, fy + 0.0065f, 0.0105f, col::kTextDim, 0);
     }
 
     // 4. ALIGN_MENU (6-DOF Real-Time Alignment Editor)
     void drawAlignMenu(const UiViewState& st, int cursor, int actorIdx, int stepIdx) {
-        constexpr float x = 0.022f;
+        const float x = panelWidth(0.018f);
         constexpr float y = 0.045f;
-        constexpr float w = 0.295f;
+        const float w = panelWidth(0.265f);
         constexpr float headerH = 0.056f;
         constexpr float rowH    = 0.036f;
         constexpr float footerH = 0.030f;
@@ -3053,16 +3432,16 @@ private:
     void drawSearchMenu(const UiViewState& st, int cursor, int scroll, SceneCategory cat, int packIdx,
                         const char* searchQuery, int searchQueryLen, bool searchTyping, ULONGLONG nowMs,
                         SceneStage stage = SceneStage::ALL, int expandedIdx = -1) {
-        constexpr float x = 0.022f;
+        const float x = panelWidth(0.018f);
         constexpr float y = 0.045f;
-        constexpr float w = 0.390f;
-        constexpr float headerH    = 0.054f;
-        constexpr float searchBarH = 0.030f;
-        constexpr float tabsH      = 0.030f;
-        constexpr float packBarH   = 0.028f;
-        constexpr float stageBarH  = 0.028f;
-        constexpr float rowH       = 0.034f;
-        constexpr float footerH    = 0.030f;
+        const float w = panelWidth(0.320f);
+        constexpr float headerH    = 0.052f;
+        constexpr float searchBarH = 0.028f;
+        constexpr float tabsH      = 0.028f;
+        constexpr float packBarH   = 0.026f;
+        constexpr float stageBarH  = 0.026f;
+        constexpr float rowH       = 0.032f;
+        constexpr float footerH    = 0.028f;
 
         const int nPacks = st.availablePacks ? static_cast<int>(st.availablePacks->size()) : 0;
         const int safePackIdx = (nPacks > 0) ? std::clamp(packIdx, 0, nPacks - 1) : 0;
@@ -3133,24 +3512,24 @@ private:
         // Category Tabs bar
         const float ty = y + headerH + searchBarH + 0.003f;
         constexpr int nTabs = static_cast<int>(SceneCategory::COUNT);
-        const float tabW = (w - 0.016f) / static_cast<float>(nTabs);
+        const float tabW = (w - 0.012f) / static_cast<float>(nTabs);
         for (int t = 0; t < nTabs; ++t) {
             const SceneCategory sc = static_cast<SceneCategory>(t);
             const bool active = (sc == cat);
-            const float tx = x + 0.008f + static_cast<float>(t) * tabW;
+            const float tx = x + 0.006f + static_cast<float>(t) * tabW;
             drawRect(tx + 0.001f, ty, tabW - 0.002f, tabsH - 0.006f,
                      active ? col::kTabActiveBg : col::kTabInactiveBg);
             if (active) {
                 drawRect(tx + 0.001f, ty + tabsH - 0.0085f, tabW - 0.002f, 0.0025f, col::kAccentPink);
             }
-            drawText(categoryLabel(sc), tx + tabW * 0.5f, ty + 0.0045f, 0.0112f,
+            drawText(categoryLabel(sc), tx + tabW * 0.5f, ty + 0.0045f, 0.0096f,
                      active ? col::kTextPrimary : col::kTextSecondary, 1);
         }
 
         // Compact Pack Filter Bar right under Category Tabs
         const float py = y + headerH + searchBarH + tabsH + 0.002f;
-        drawRect(x + 0.008f, py, w - 0.016f, packBarH - 0.004f, col::kFooterBg);
-        drawRect(x + 0.008f, py, 0.0028f, packBarH - 0.004f,
+        drawRect(x + 0.006f, py, w - 0.012f, packBarH - 0.004f, col::kFooterBg);
+        drawRect(x + 0.006f, py, 0.0028f, packBarH - 0.004f,
                  (safePackIdx > 0) ? col::kAccentTeal : col::kAccentPurple);
 
         // "◄ Пак: OARE — 12 (289) ►": scenes found with the current query/filters, the pack's total in parentheses
@@ -3164,19 +3543,19 @@ private:
             std::snprintf(packLeft, sizeof(packLeft), tr(Str::SearchPackFallbackFmt),
                           tr(Str::CatAll), found, st.loadedSceneCount);
         }
-        drawText(packLeft, x + 0.016f, py + 0.0045f, 0.0122f,
+        drawText(truncateUtf8(packLeft, 28).c_str(), x + 0.013f, py + 0.0040f, 0.0108f,
                  (safePackIdx > 0) ? col::kAccentTeal : col::kTextPrimary, 0);
-        drawText(tr(Str::SearchPackHint), x + w - 0.014f, py + 0.0055f, 0.0108f,
+        drawText(tr(Str::SearchPackHint), x + w - 0.010f, py + 0.0048f, 0.0096f,
                  col::kTextDim, 2);
 
-        // Stage filter tabs (R): first / middle / last scene of the packs' ordered "Next" sequences
+        // Stage filter tabs (R): All / Endings / First / Middle
         const float gy = y + headerH + searchBarH + tabsH + packBarH + 0.001f;
         constexpr int nStages = static_cast<int>(SceneStage::COUNT);
-        const float stW = (w - 0.016f) / static_cast<float>(nStages);
+        const float stW = (w - 0.012f) / static_cast<float>(nStages);
         for (int t = 0; t < nStages; ++t) {
             const SceneStage sg = static_cast<SceneStage>(t);
             const bool active = (sg == stage);
-            const float tx = x + 0.008f + static_cast<float>(t) * stW;
+            const float tx = x + 0.006f + static_cast<float>(t) * stW;
             drawRect(tx + 0.001f, gy, stW - 0.002f, stageBarH - 0.006f, active ? 0x14B8A655u : col::kTabInactiveBg);
             if (active) {
                 drawRect(tx + 0.001f, gy + stageBarH - 0.0085f, stW - 0.002f, 0.0025f, col::kAccentTeal);
@@ -3279,23 +3658,23 @@ private:
 
                 // Name; "[+]" / "[-]" marks the first scene of a sequence (X unfolds / folds it).
                 // Cut only where it would run into the tag on the right (widths estimated: no text metrics API).
-                const float nameCharW = iconWidthForHeight(0.0132f) * 0.54f;
-                const float tagCharW  = iconWidthForHeight(0.0114f) * 0.54f;
-                const float tagLeft   = (x + w - 0.015f) - static_cast<float>(utf8Codepoints(tag)) * tagCharW;
-                const float room      = tagLeft - 0.012f - tx;
+                const float nameCharW = iconWidthForHeight(0.0120f) * 0.54f;
+                const float tagCharW  = iconWidthForHeight(0.0104f) * 0.54f;
+                const float tagLeft   = (x + w - 0.012f) - static_cast<float>(utf8Codepoints(tag)) * tagCharW;
+                const float room      = tagLeft - 0.009f - tx;
                 const size_t maxNameChars =
-                    static_cast<size_t>(std::clamp(room / std::max(nameCharW, 1e-4f), 10.0f, 200.0f));
+                    static_cast<size_t>(std::clamp(room / std::max(nameCharW, 1e-4f), 8.0f, 200.0f));
                 const std::string& baseName = sc.name.empty() ? sc.sceneId : sc.name;
                 std::string nm;
                 if (sc.stage == SceneStage::FIRST && !seqChild) {
                     const bool open = (st.allScenes && expandedIdx >= 0 &&
                                        expandedIdx < static_cast<int>(st.allScenes->size()) &&
                                        &sc == &(*st.allScenes)[static_cast<size_t>(expandedIdx)]);
-                    nm = std::string(open ? "[-] " : "[+] ") + truncateUtf8(baseName, maxNameChars - 4u);
+                    nm = std::string(open ? "[-] " : "[+] ") + truncateUtf8(baseName, maxNameChars > 4u ? maxNameChars - 4u : 4u);
                 } else {
                     nm = truncateUtf8(baseName, maxNameChars);
                 }
-                drawText(nm.c_str(), tx, ry + 0.008f, 0.0132f,
+                drawText(nm.c_str(), tx, ry + 0.008f, 0.0120f,
                          sel ? col::kTextPrimary : col::kTextSecondary, 0);
                 uint32_t tagCol = col::kTextDim;
                 if (hasFurn) {
@@ -3307,7 +3686,7 @@ private:
                 } else if (showPackTag) {
                     tagCol = col::kTextSecondary;
                 }
-                drawText(tag, x + w - 0.015f, ry + 0.0085f, 0.0114f, tagCol, 2);
+                drawText(tag, x + w - 0.012f, ry + 0.0085f, 0.0104f, tagCol, 2);
             }
             drawScrollbar(x + w - 0.007f, listY, listH - 0.010f, scroll, visible, total);
         }
@@ -3324,14 +3703,14 @@ private:
             std::snprintf(foot, sizeof(foot), tr(Str::SearchFooterDefaultFmt),
                           total > 0 ? (cursor + 1) : 0, total);
         }
-        drawText(foot, x + 0.010f, fy + 0.007f, 0.0110f, searchTyping ? col::kAccentPink : col::kTextDim, 0);
+        drawText(foot, x + 0.008f, fy + 0.0065f, 0.0096f, searchTyping ? col::kAccentPink : col::kTextDim, 0);
     }
 
     // 6. FURNITURE_MENU
     void drawFurnitureMenu(const UiViewState& st, int cursor, int scroll) {
-        constexpr float x = 0.022f;
+        const float x = panelWidth(0.018f);
         constexpr float y = 0.045f;
-        constexpr float w = 0.295f;
+        const float w = panelWidth(0.265f);
         constexpr float headerH = 0.056f;
         constexpr float rowH    = 0.036f;
         constexpr float footerH = 0.030f;
@@ -3395,9 +3774,9 @@ private:
 
     // 7. SETTINGS_MENU (Categorized 6-Tab OStim MCM-Style Configuration)
     void drawSettingsMenu(const UiViewState& st, int cursor, int scroll, SettingsTab tab) {
-        constexpr float x = 0.022f;
+        const float x = panelWidth(0.018f);
         constexpr float y = 0.045f;
-        constexpr float w = 0.375f;
+        const float w = panelWidth(0.335f);
         constexpr float headerH = 0.056f;
         constexpr float tabsH   = 0.030f;
         constexpr float rowH    = 0.034f;
@@ -3540,9 +3919,9 @@ private:
 
     // KEYBINDS_MENU: list of rebindable keys + their current key labels, with inline capture prompt.
     void drawKeybindsMenu(const UiViewState& st, int cursor, int scroll, int rebindCap) {
-        constexpr float x = 0.022f;
+        const float x = panelWidth(0.018f);
         constexpr float y = 0.045f;
-        constexpr float w = 0.315f;
+        const float w = panelWidth(0.285f);
         constexpr float headerH = 0.056f;
         constexpr float rowH    = 0.034f;
         constexpr float footerH = 0.030f;
@@ -3575,11 +3954,15 @@ private:
             }
 
             if (idx < kKeybindCount) {
-                const DWORD vk = c.*(keybindRows()[idx].field);
+                const auto& kr = keybindRows()[idx];
+                const DWORD vk = c.*(kr.field);
                 const bool capturing = (rebindCap == idx);
                 const std::string keyLbl = capturing ? std::string(tr(Str::KbPressKey))
                                                      : ("[ " + OStimConfig::vkToShortLabel(vk) + " ]");
-                drawText(tr(keybindRows()[idx].labelId), x + 0.014f, ry + 0.008f, 0.0136f,
+                const char* rowLbl = kr.customRu
+                                         ? ((i18n::getLang() == i18n::Lang::RU) ? kr.customRu : kr.customEn)
+                                         : tr(kr.labelId);
+                drawText(rowLbl, x + 0.014f, ry + 0.008f, 0.0136f,
                          sel ? col::kTextPrimary : col::kTextSecondary, 0);
                 drawText(keyLbl.c_str(), x + w - 0.016f, ry + 0.0085f, 0.0130f,
                          capturing ? col::kAccentAmber : (sel ? col::kTextPrimary : col::kAccentTeal), 2);
@@ -3640,7 +4023,7 @@ private:
             targetLabel = tr(isFemale ? Str::AppTargetFemale : Str::AppTargetMale);
         }
 
-        AppRowKind rows[12];
+        AppRowKind rows[13];
         const int totalRows = buildAppearanceRows(isFemale, hasApplyAll, rows);
         clampScroll(cursor, scroll, totalRows);
 
@@ -3649,9 +4032,9 @@ private:
         const AppearancePreset* curPreset = (nPresets > 0) ? &st.appearancePresets[static_cast<size_t>(safePreset)] : nullptr;
         const bool isBuiltinPreset = (curPreset != nullptr && curPreset->builtin);
 
-        constexpr float x        = 0.022f;
+        const float x            = panelWidth(0.018f);
         constexpr float y        = 0.045f;
-        constexpr float w        = 0.395f;
+        const float w            = panelWidth(0.355f);
         constexpr float headerH  = 0.056f;
         constexpr float rowH     = 0.032f;
         constexpr float descBoxH = 0.054f;
@@ -3733,6 +4116,14 @@ private:
                     lbl = tr(Str::AppRowPubicHair);
                     std::snprintf(val, sizeof(val), "◄ %s ►", pubicStyleLabel(isFemale, ps));
                     valCol = isFemale ? col::kAccentPink : col::kAccentBlue;
+                    break;
+                }
+
+                case AppRowKind::BodyMorphs: {
+                    const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                    lbl = ru ? "Продвинутая внешность" : "Advanced Body Morphs";
+                    std::snprintf(val, sizeof(val), "▸");
+                    valCol = col::kAccentPurple;
                     break;
                 }
 
@@ -3819,6 +4210,11 @@ private:
                 case AppRowKind::Genitals:        d = tr(Str::AppDescGenitals); break;
                 case AppRowKind::GenitalPack:     d = tr(Str::AppDescGenitalPack); break;
                 case AppRowKind::PubicHair:       d = tr(Str::AppDescPubicHair); break;
+                case AppRowKind::BodyMorphs:
+                    d = (i18n::getLang() == i18n::Lang::RU)
+                            ? "Настройка пропорций тела: базовые (грудь, таз, ягодицы) и продвинутые"
+                            : "Adjust body proportions: basic (chest, hips, butt) and advanced morphs";
+                    break;
                 case AppRowKind::Remember:        d = tr(Str::AppDescRemember); break;
                 case AppRowKind::SaveNewPreset:   d = tr(Str::AppDescSaveNew); break;
                 case AppRowKind::OverwritePreset: d = tr(Str::AppDescOverwrite); break;
@@ -3847,29 +4243,135 @@ private:
         drawText(tr(Str::AppFooter), x + 0.010f, fy + 0.007f, 0.0112f, col::kTextDim, 0);
     }
 
-    // 9. ACTORS_MENU (Scene Characters & Saved 1:1 Characters)
-    void drawActorsMenu(const UiViewState& st, int cursor, int scroll,
-                        int targetIdx, int savedIdx,
-                        bool renaming, const char* renameBuf, ULONGLONG nowMs) {
+    // 8b. BODY_MORPH_MENU (Advanced Body Proportions: Basic Group + Advanced Group)
+    void drawBodyMorphMenu(const UiViewState& st, int cursor, int scroll, int targetIdx) {
         using i18n::Str;
         using i18n::tr;
+        const bool ru          = (i18n::getLang() == i18n::Lang::RU);
+        const bool inScene     = st.sceneActive && !st.actors.empty();
+        const int  targetCount = inScene ? static_cast<int>(st.actors.size()) : 1;
+        const int  safeTarget  = std::clamp(targetIdx, 0, std::max(0, targetCount - 1));
+
+        float morphs[12] = {};
+        std::string targetLabel;
+        if (inScene) {
+            const ActorHudView& a = st.actors[static_cast<size_t>(safeTarget)];
+            std::memcpy(morphs, a.bodyMorphs, sizeof(morphs));
+            char tbuf[128];
+            const std::string fallbackNm = std::string(tr(Str::ActorLabel)) + " " + std::to_string(safeTarget + 1);
+            std::snprintf(tbuf, sizeof(tbuf), "[%d/%d] %s",
+                          safeTarget + 1, targetCount,
+                          a.label.empty() ? fallbackNm.c_str() : a.label.c_str());
+            targetLabel = tbuf;
+        } else {
+            targetLabel = ru ? "Игрок" : "Player";
+        }
+
+        const BodyMorphRowDesc* rows = bodyMorphRows();
+        clampScroll(cursor, scroll, kBodyMorphTotalRows);
+
+        const float x            = panelWidth(0.018f);
+        constexpr float y        = 0.045f;
+        const float w            = panelWidth(0.355f);
+        constexpr float headerH  = 0.056f;
+        constexpr float rowH     = 0.032f;
+        constexpr float sepGap   = 0.009f;
+        constexpr float footerH  = 0.030f;
+
+        const int  visible    = std::min(kBodyMorphTotalRows, kMaxVisibleRows);
+        const bool hasDivider = (scroll < kBodyMorphBasicCount && (scroll + visible) > kBodyMorphBasicCount);
+        const float listH     = static_cast<float>(visible) * rowH + (hasDivider ? sepGap : 0.0f) + 0.012f;
+        const float h         = headerH + listH + footerH;
+
+        drawFrameBox(x, y, w, h, col::kPanelBg, col::kBorder);
+        char sub[160];
+        std::snprintf(sub, sizeof(sub), "%s  •  %s",
+                      targetLabel.c_str(),
+                      (cursor < kBodyMorphBasicCount)
+                          ? (ru ? "Базовые" : "Basic")
+                          : (ru ? "Продвинутые" : "Advanced"));
+        drawPanelHeader(x, y, w, headerH,
+                        ru ? "Продвинутая внешность" : "Advanced Appearance",
+                        sub, col::kAccentPurple);
+
+        const float listY = y + headerH + 0.006f;
+        for (int vi = 0; vi < visible; ++vi) {
+            const int idx = scroll + vi;
+            if (idx >= kBodyMorphTotalRows) break;
+            const float sepOff = (hasDivider && idx >= kBodyMorphBasicCount) ? sepGap : 0.0f;
+            const float ry = listY + static_cast<float>(vi) * rowH + sepOff;
+            const bool sel = (idx == cursor);
+
+            if (hasDivider && idx == kBodyMorphBasicCount) {
+                drawRect(x + 0.010f, ry - sepGap * 0.5f - 0.0007f, w - 0.020f, 0.0014f, col::kSeparator);
+            }
+            if (sel) {
+                drawRect(x + 0.006f, ry + 0.0015f, w - 0.016f, rowH - 0.003f, 0xA855F738u);
+                drawRect(x + 0.006f, ry + 0.0015f, 0.0032f, rowH - 0.003f, col::kAccentPurple);
+            }
+
+            const BodyMorphRowDesc& desc = rows[idx];
+            const char* lbl = ru ? desc.labelRu : desc.labelEn;
+            char val[48] = {};
+            uint32_t lblCol = sel ? col::kTextPrimary : col::kTextSecondary;
+            uint32_t valCol = col::kTextSecondary;
+
+            if (desc.channelIdx < 0) {
+                std::snprintf(val, sizeof(val), "[Enter]");
+                valCol = col::kAccentAmber;
+            } else {
+                const float v = morphs[desc.channelIdx];
+                const int pct = static_cast<int>(std::lround(v * 100.0f));
+                if (pct > 0) {
+                    std::snprintf(val, sizeof(val), "◄ +%d%% ►", pct);
+                    valCol = col::kAccentPink;
+                } else if (pct < 0) {
+                    std::snprintf(val, sizeof(val), "◄ %d%% ►", pct);
+                    valCol = col::kAccentBlue;
+                } else {
+                    std::snprintf(val, sizeof(val), "◄ 0%% ►");
+                    valCol = col::kTextDim;
+                }
+            }
+            drawText(lbl, x + 0.014f, ry + 0.007f, 0.0130f, lblCol, 0);
+            drawText(val, x + w - 0.016f, ry + 0.0075f, 0.0124f, valCol, 2);
+        }
+
+        drawScrollbar(x + w - 0.007f, listY, listH - 0.010f, scroll, visible, kBodyMorphTotalRows);
+
+        const float fy = y + h - footerH;
+        drawRect(x, fy, w, footerH, col::kFooterBg);
+        drawText(ru ? "Shift+↑/↓ Группа  ◄/► ±5% (Shift ±20%)  Q/E Актёр  Esc"
+                    : "Shift+↑/↓ Group  ◄/► ±5% (Shift ±20%)  Q/E Actor  Esc",
+                 x + 0.008f, fy + 0.007f, 0.0102f, col::kTextDim, 0);
+    }
+
+    // 9. ACTORS_MENU (Scene Cast Presets + Scene Characters & Saved 1:1 Characters)
+    void drawActorsMenu(const UiViewState& st, int cursor, int scroll,
+                        int targetIdx, int savedIdx, int castPresetIdx,
+                        bool renaming, bool renamingCast, const char* renameBuf, ULONGLONG nowMs) {
+        using i18n::Str;
+        using i18n::tr;
+        const bool ru = (i18n::getLang() == i18n::Lang::RU);
 
         const bool inScene    = st.sceneActive && !st.actors.empty();
         const int  actorCount = static_cast<int>(st.actors.size());
         const int  savedCount = static_cast<int>(st.savedChars.size());
+        const int  castCount  = static_cast<int>(st.castPresets.size());
         const int  safeTarget = (actorCount > 0) ? std::clamp(targetIdx, 0, actorCount - 1) : 0;
         const int  safeSaved  = (savedCount > 0) ? std::clamp(savedIdx, 0, savedCount - 1) : 0;
+        const int  safeCast   = (castCount > 0)  ? std::clamp(castPresetIdx, 0, castCount - 1) : 0;
 
-        ActorsRowKind rows[11];
+        ActorsRowKind rows[16];
         const int totalRows = buildActorsRows(inScene, st.playerHiddenForScene, rows);
         clampScroll(cursor, scroll, totalRows);
 
-        constexpr float x        = 0.022f;
+        const float x            = panelWidth(0.018f);
         constexpr float y        = 0.045f;
-        constexpr float w        = 0.395f;
+        const float w            = panelWidth(0.355f);
         constexpr float headerH  = 0.056f;
-        constexpr float rowH     = 0.033f;
-        constexpr float descBoxH = 0.054f;
+        constexpr float rowH     = 0.032f;
+        constexpr float descBoxH = 0.052f;
         constexpr float footerH  = 0.030f;
 
         const int   visible = std::min(totalRows, kMaxVisibleRows);
@@ -3896,7 +4398,9 @@ private:
             const float ry = listY + static_cast<float>(vi) * rowH;
             const bool sel = (idx == cursor);
 
-            if (rk == ActorsRowKind::SavedChar) {
+            if (rk == ActorsRowKind::SceneChar ||
+                rk == ActorsRowKind::SavePlayer1to1 ||
+                rk == ActorsRowKind::SavedChar) {
                 drawRect(x + 0.010f, ry - 0.001f, w - 0.020f, 0.0014f, col::kSeparator);
             }
             if (sel) {
@@ -3910,6 +4414,67 @@ private:
             uint32_t valCol = sel ? col::kTextPrimary : col::kAccentPink;
 
             switch (rk) {
+                case ActorsRowKind::CastPreset:
+                    lbl = ru ? "Пресет состава" : "Cast Preset";
+                    if (castCount > 0) {
+                        const auto& cp = st.castPresets[static_cast<size_t>(safeCast)];
+                        const std::string nm = truncateUtf8(cp.name, 16);
+                        std::snprintf(val, sizeof(val), "◄ [%d/%d] %s (%dP) ►",
+                                      safeCast + 1, castCount, nm.c_str(), cp.actorCount);
+                        valCol = col::kAccentPurple;
+                    } else {
+                        std::snprintf(val, sizeof(val), "%s", ru ? "Нет пресетов" : "No presets");
+                        valCol = col::kTextDim;
+                    }
+                    break;
+
+                case ActorsRowKind::ApplyCastPreset:
+                    lbl = ru ? "Загрузить состав" : "Spawn Cast Preset";
+                    std::snprintf(val, sizeof(val), "[Enter]");
+                    if (castCount == 0) {
+                        lblCol = col::kTextDim;
+                        valCol = col::kTextDim;
+                    } else {
+                        valCol = col::kAccentTeal;
+                    }
+                    break;
+
+                case ActorsRowKind::SaveCastPreset:
+                    lbl = ru ? "Сохранить текущий состав" : "Save Current Cast";
+                    std::snprintf(val, sizeof(val), "[Enter]");
+                    valCol = col::kAccentGreen;
+                    break;
+
+                case ActorsRowKind::RenameCastPreset:
+                    lbl = ru ? "Переименовать пресет" : "Rename Cast Preset";
+                    if (renaming && renamingCast) {
+                        const bool blink = ((nowMs / 450ULL) % 2ULL) == 0ULL;
+                        std::snprintf(val, sizeof(val), "[ %s%s ]",
+                                      renameBuf ? renameBuf : "", blink ? "_" : " ");
+                        lblCol = col::kAccentPink;
+                        valCol = col::kTextPrimary;
+                    } else {
+                        std::snprintf(val, sizeof(val), "[Enter]");
+                        if (castCount == 0) {
+                            lblCol = col::kTextDim;
+                            valCol = col::kTextDim;
+                        } else {
+                            valCol = col::kAccentAmber;
+                        }
+                    }
+                    break;
+
+                case ActorsRowKind::DeleteCastPreset:
+                    lbl = ru ? "Удалить пресет" : "Delete Cast Preset";
+                    std::snprintf(val, sizeof(val), "[Enter]");
+                    if (castCount == 0) {
+                        lblCol = col::kTextDim;
+                        valCol = col::kTextDim;
+                    } else {
+                        valCol = col::kAccentRed;
+                    }
+                    break;
+
                 case ActorsRowKind::SceneChar: {
                     lbl = tr(Str::ActorsRowSceneChar);
                     const ActorHudView& a = st.actors[static_cast<size_t>(safeTarget)];
@@ -4003,7 +4568,7 @@ private:
 
                 case ActorsRowKind::RenameSaved:
                     lbl = tr(Str::ActorsRowRenameSaved);
-                    if (renaming) {
+                    if (renaming && !renamingCast) {
                         const bool blink = ((nowMs / 450ULL) % 2ULL) == 0ULL;
                         std::snprintf(val, sizeof(val), "[ %s%s ]",
                                       renameBuf ? renameBuf : "", blink ? "_" : " ");
@@ -4051,6 +4616,34 @@ private:
             desc1 = tr(Str::ActorsRenamePrompt);
         } else {
             switch (curRow) {
+                case ActorsRowKind::CastPreset:
+                    if (castCount > 0) {
+                        desc1 = st.castPresets[static_cast<size_t>(safeCast)].actorsDesc.c_str();
+                        if (!desc1 || !desc1[0]) {
+                            desc1 = ru ? "◄/► выбор пресета • Enter загрузить состав в сцену"
+                                       : "◄/► pick preset • Enter spawn cast into scene";
+                        }
+                    } else {
+                        desc1 = ru ? "Сохраните текущий состав сцены с настройками всех актёров"
+                                   : "Save current scene cast with all actors' settings";
+                    }
+                    break;
+                case ActorsRowKind::ApplyCastPreset:
+                    desc1 = ru ? "Заменить текущих участников сцены на состав из выбранного пресета"
+                               : "Replace current scene actors with the selected cast preset";
+                    break;
+                case ActorsRowKind::SaveCastPreset:
+                    desc1 = ru ? "Запомнить всех текущих участников сцены 1:1 (без сохранения по отдельности)"
+                               : "Save all current scene actors 1:1 as a reusable cast preset";
+                    break;
+                case ActorsRowKind::RenameCastPreset:
+                    desc1 = ru ? "Переименовать выбранный пресет состава"
+                               : "Rename the selected cast preset";
+                    break;
+                case ActorsRowKind::DeleteCastPreset:
+                    desc1 = ru ? "Удалить выбранный пресет состава"
+                               : "Delete the selected cast preset";
+                    break;
                 case ActorsRowKind::SceneChar:       desc1 = tr(Str::ActorsDescSceneChar); break;
                 case ActorsRowKind::Save1to1:        desc1 = tr(Str::ActorsDescSave1to1); break;
                 case ActorsRowKind::SavePlayer1to1:  desc1 = tr(Str::ActorsDescSavePlayer1to1); break;
@@ -4130,9 +4723,9 @@ private:
     }
 
     static void drawStatusBanner(const std::string& msg) {
-        constexpr float w = 0.36f;
+        const float w = panelWidth(0.32f);
         constexpr float h = 0.032f;
-        constexpr float x = 0.5f - w * 0.5f;
+        const float x = 0.5f - w * 0.5f;
         constexpr float y = 0.025f;
         drawFrameBox(x, y, w, h, 0x0D1117E8u, col::kAccentPink);
         drawText(msg.c_str(), 0.5f, y + 0.0065f, 0.0140f, col::kTextPrimary, 1);
@@ -4161,10 +4754,18 @@ private:
     int                   appTargetIdx_          = 0;
     int                   selectedPresetIdx_     = 0;
     bool                  appSelectNewestPreset_ = false;
-    int                   actorsMenuTargetIdx_     = 0;
-    int                   selectedSavedIdx_        = 0;
-    bool                  actorsSelectNewestSaved_ = false;
-    bool                  renamingSaved_           = false;
+    int                   actorsMenuTargetIdx_         = 0;
+    int                   selectedSavedIdx_            = 0;
+    bool                  actorsSelectNewestSaved_     = false;
+    int                   selectedCastPresetIdx_       = 0;
+    bool                  actorsSelectNewestCastPreset_= false;
+    bool                  renamingSaved_               = false;
+    bool                  renamingCastPreset_          = false;
+    bool                  sceneMenuCompact_            = false;
+    bool                  allUiHidden_                 = false;
+    std::atomic<bool>     allUiHiddenAtomic_{false};
+    bool                  preferBackNavOnNextScene_    = false;
+    std::string           lastBackNavIcon_;
     std::atomic<bool>     renamingSavedAtomic_{false};
     char                  renameBuf_[kRenameBufCap] = {};
     int                   renameBufLen_            = 0;

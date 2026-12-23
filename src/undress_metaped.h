@@ -3066,6 +3066,118 @@ inline void reapplySavedExprs(Ped ped, const std::vector<SavedCharacterExpr>& ex
     metaped_detail::applySavedExprs(ped, exprs, true, false);
 }
 
+// Body morph channels (12 CrExpressions fat/proportion channels from metaped_detail::kFatChannels).
+constexpr int kBodyMorphChannelCount = 12;
+
+// Reads the current signed body morph values [-1..+2] for all 12 channels from live CrExpressions.
+inline bool readBodyMorphs(Ped ped, float out[kBodyMorphChannelCount]) {
+    for (int i = 0; i < kBodyMorphChannelCount; ++i) out[i] = 0.0f;
+    if (!ped.valid() || !nat::doesEntityExist(ped)) return false;
+    std::vector<SavedCharacterExpr> exprs;
+    if (!metaped_detail::readAllExprs(ped, exprs)) return false;
+    for (int i = 0; i < kBodyMorphChannelCount; ++i) {
+        const auto& ch = metaped_detail::kFatChannels[i];
+        float posV = 0.0f;
+        float negV = 0.0f;
+        for (const auto& e : exprs) {
+            if (e.hash == ch.posHash) posV = e.val;
+            else if (e.hash == ch.negHash) negV = e.val;
+        }
+        out[i] = std::clamp(posV - negV, -1.0f, 2.0f);
+    }
+    return true;
+}
+
+// Updates a single body morph channel live on the ped AND keeps saved wardrobes & actor savedExprs in sync.
+inline bool setBodyMorphChannel(Ped ped, int chIdx, float val,
+                                std::vector<SavedCharacterExpr>* ioSavedExprs = nullptr) {
+    using namespace metaped_detail;
+    if (chIdx < 0 || chIdx >= kBodyMorphChannelCount) return false;
+    if (!ped.valid() || !nat::doesEntityExist(ped)) return false;
+    if (!initMetaPed() || !g_canExpr) return false;
+
+    const float clamped = std::clamp(val, -1.0f, 2.0f);
+    const float posV    = (clamped > 0.0f) ? clamped : 0.0f;
+    const float negV    = (clamped < 0.0f) ? -clamped : 0.0f;
+    const auto& ch      = kFatChannels[chIdx];
+
+    auto upsertVec = [&](std::vector<SavedCharacterExpr>& vec, uint32_t h, float v) {
+        if (!h) return;
+        for (auto& e : vec) {
+            if (e.hash == h) {
+                e.val = v;
+                return;
+            }
+        }
+        if (std::fabs(v) > 0.0005f) {
+            vec.push_back(SavedCharacterExpr{h, v});
+        }
+    };
+
+    const uint64_t cped = guardedResolve(ped.a, ped.b);
+    if (!cped || !readable(cped + kEcsOff, 4)) return false;
+    uint32_t ecs = 0;
+    std::memcpy(&ecs, reinterpret_cast<const void*>(cped + kEcsOff), 4);
+    if (!ecs) return false;
+
+    std::vector<SavedCharacterExpr> desired;
+    desired.push_back(SavedCharacterExpr{ch.posHash, posV});
+    desired.push_back(SavedCharacterExpr{ch.negHash, negV});
+    const bool ok = applyExprTargets(ecs, desired, false);
+
+    // Keep saved wardrobe exprs in sync so undress/redress never reverts user morph edits
+    auto it = g_savedWardrobes.find(PedMapKey{ped.a, ped.b});
+    if (it != g_savedWardrobes.end() && it->second.hasSavedExprs) {
+        upsertVec(it->second.savedExprs, ch.posHash, posV);
+        upsertVec(it->second.savedExprs, ch.negHash, negV);
+    }
+    if (ioSavedExprs) {
+        upsertVec(*ioSavedExprs, ch.posHash, posV);
+        upsertVec(*ioSavedExprs, ch.negHash, negV);
+    }
+    return ok;
+}
+
+// Resets all 12 body morph channels to 0.0f on the ped AND in saved wardrobes / actor savedExprs.
+inline bool resetBodyMorphs(Ped ped, std::vector<SavedCharacterExpr>* ioSavedExprs = nullptr) {
+    using namespace metaped_detail;
+    if (!ped.valid() || !nat::doesEntityExist(ped)) return false;
+    if (!initMetaPed() || !g_canExpr) return false;
+
+    const uint64_t cped = guardedResolve(ped.a, ped.b);
+    if (!cped || !readable(cped + kEcsOff, 4)) return false;
+    uint32_t ecs = 0;
+    std::memcpy(&ecs, reinterpret_cast<const void*>(cped + kEcsOff), 4);
+    if (!ecs) return false;
+
+    std::vector<SavedCharacterExpr> desired;
+    desired.reserve(kBodyMorphChannelCount * 2);
+    for (int i = 0; i < kBodyMorphChannelCount; ++i) {
+        desired.push_back(SavedCharacterExpr{kFatChannels[i].posHash, 0.0f});
+        desired.push_back(SavedCharacterExpr{kFatChannels[i].negHash, 0.0f});
+    }
+    const bool ok = applyExprTargets(ecs, desired, false);
+
+    auto zeroFatIn = [&](std::vector<SavedCharacterExpr>& vec) {
+        for (auto& e : vec) {
+            for (int i = 0; i < kBodyMorphChannelCount; ++i) {
+                if (e.hash == kFatChannels[i].posHash || e.hash == kFatChannels[i].negHash) {
+                    e.val = 0.0f;
+                    break;
+                }
+            }
+        }
+    };
+    auto it = g_savedWardrobes.find(PedMapKey{ped.a, ped.b});
+    if (it != g_savedWardrobes.end() && it->second.hasSavedExprs) {
+        zeroFatIn(it->second.savedExprs);
+    }
+    if (ioSavedExprs) {
+        zeroFatIn(*ioSavedExprs);
+    }
+    return ok;
+}
+
 // Removes a ped's entry from g_savedWardrobes without redressing (used before deleting temporary spawned peds).
 inline void forgetSavedWardrobe(Ped ped) {
     if (!ped.valid()) return;

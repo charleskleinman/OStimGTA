@@ -690,7 +690,7 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     /* CatAll */
     {"All", "Tous", "Alle", "Tutti", "Todos", "Todos", "Wszyst.", "Все", "전체", "すべて", "全部", "全部"},
     /* CatIdle */
-    {"Idle", "Idle", "Idle", "Idle", "Idle", "Idle", "Idle", "Idle", "대기", "待機", "待机", "待機"},
+    {"Idle", "Attente", "Ruhe", "Attesa", "Espera", "Espera", "Spocz.", "Ожидание", "대기", "待機", "待机", "待機"},
     /* CatForeplay */
     {"Foreplay", "Prél.", "Vorsp.", "Prelim.", "Previo", "Prelim.", "Wstęp", "Прелюдия", "전희", "前戯", "前戏", "前戲"},
     /* CatOral */

@@ -93,6 +93,7 @@ struct AtomicKeyMap {
     std::atomic<DWORD> pullout{'P'};
     std::atomic<DWORD> toggleHud{VK_OEM_MINUS};
     std::atomic<DWORD> cinematicCam{'C'};
+    std::atomic<DWORD> hideAllUi{'H'};
 
     void loadFrom(const OStimConfig& c) {
         menuStart.store(c.keyMenuStart, std::memory_order_relaxed);
@@ -106,6 +107,7 @@ struct AtomicKeyMap {
         pullout.store(c.keyPullout, std::memory_order_relaxed);
         toggleHud.store(c.keyToggleHud, std::memory_order_relaxed);
         cinematicCam.store(c.keyCinematicCam, std::memory_order_relaxed);
+        hideAllUi.store(c.keyHideAllUi, std::memory_order_relaxed);
     }
 };
 
@@ -136,6 +138,7 @@ static std::atomic<ULONGLONG> g_navRepeatNextMs{0};
 static OStimConfig                  g_cfg;
 static AppearancePresetStore        g_appearancePresets;
 static SavedCharacterStore          g_savedChars;
+static SceneCastPresetStore         g_castPresets;
 static GraphTable                   g_graph;
 static AlignmentDB                  g_alignDB;
 static OAnimCache                   g_animCache;
@@ -275,7 +278,8 @@ static bool kbFilterCustomPred(int vk) {
             k == g_keys.cinematicCam.load(std::memory_order_relaxed) ||
             k == g_keys.autoMode.load(std::memory_order_relaxed) ||
             k == g_keys.pullout.load(std::memory_order_relaxed) ||
-            k == g_keys.toggleHud.load(std::memory_order_relaxed)) {
+            k == g_keys.toggleHud.load(std::memory_order_relaxed) ||
+            k == g_keys.hideAllUi.load(std::memory_order_relaxed)) {
             return true;
         }
         if (g_searchMenuOpen.load(std::memory_order_relaxed)) {
@@ -2409,6 +2413,7 @@ static void processUiCommands() {
                 g_cfg.keyAutoMode     = p.keyAutoMode;
                 g_cfg.keyPullout      = p.keyPullout;
                 g_cfg.keyToggleHud    = p.keyToggleHud;
+                g_cfg.keyHideAllUi    = p.keyHideAllUi;
 
                 applyAllConfigToEngines();
 
@@ -2861,6 +2866,200 @@ static void processUiCommands() {
                 break;
             }
 
+            case ui::UiCommandType::SET_ACTOR_BODY_MORPH: {
+                Ped targetPed{};
+                std::vector<SavedCharacterExpr>* exprVec = nullptr;
+                if (cmd.intValue >= 0 && g_thread.isActive() && cmd.intValue < g_thread.actorCount()) {
+                    targetPed = g_thread.actors()[static_cast<size_t>(cmd.intValue)].ped;
+                    exprVec   = g_thread.mutableActorSavedExprs(cmd.intValue);
+                } else if (cmd.intValue == -1) {
+                    targetPed = nat::playerPedId();
+                }
+                if (targetPed.valid() && nat::doesEntityExist(targetPed)) {
+                    if (cmd.subArg < 0) {
+                        resetBodyMorphs(targetPed, exprVec);
+                        setBanner((i18n::getLang() == i18n::Lang::RU) ? "Форма тела сброшена" : "Body morphs reset",
+                                  2200ULL, false);
+                    } else {
+                        setBodyMorphChannel(targetPed, cmd.subArg, cmd.floatArg, exprVec);
+                    }
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::SAVE_CAST_PRESET: {
+                if (!g_thread.isActive() || g_thread.actorCount() <= 0) break;
+                SceneCastPreset pr{};
+                const int nActors = g_thread.actorCount();
+                pr.actors.reserve(static_cast<size_t>(nActors));
+                for (int i = 0; i < nActors; ++i) {
+                    Ped ped{};
+                    bool isPlayer = false;
+                    bool isFemale = true;
+                    std::string name;
+                    FemaleAppearance femApp{};
+                    MaleAppearance   maleApp{};
+                    if (g_thread.getActorInfo(i, ped, isPlayer, isFemale, name, femApp, maleApp)) {
+                        SavedCharacter sc{};
+                        if (capturePedCharacter1to1(ped, femApp, maleApp, name, sc)) {
+                            sc.isPlayer = isPlayer;
+                            sc.isFemale = isFemale;
+                            pr.actors.push_back(std::move(sc));
+                        }
+                    }
+                }
+                const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                if (!pr.actors.empty()) {
+                    const int newIdx = g_castPresets.add(std::move(pr));
+                    const SceneCastPreset* added = (newIdx >= 0) ? g_castPresets.get(static_cast<size_t>(newIdx)) : nullptr;
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg),
+                                  ru ? "Пресет состава сохранён: %s" : "Cast preset saved: %s",
+                                  added ? added->name.c_str() : "");
+                    setBanner(msg, 3000ULL, true);
+                } else {
+                    setBanner(ru ? "Не удалось сохранить состав" : "Failed to save cast preset", 3000ULL, true);
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::APPLY_CAST_PRESET: {
+                if (!g_thread.isActive() || cmd.intValue < 0) break;
+                const SceneCastPreset* pr = g_castPresets.get(static_cast<size_t>(cmd.intValue));
+                if (!pr || pr->actors.empty()) break;
+
+                const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                std::vector<bool> sexes;
+                sexes.reserve(pr->actors.size());
+                for (const auto& sc : pr->actors) sexes.push_back(sc.isFemale);
+
+                const SceneNode* nextNode = nullptr;
+                if (static_cast<int>(pr->actors.size()) != g_thread.actorCount()) {
+                    nextNode = pickBestStartNodeBySexes(sexes, g_thread.furniture().type);
+                    if (!nextNode) {
+                        setBanner(i18n::tr(i18n::Str::MsgNoCompatScene), 3200ULL, true);
+                        break;
+                    }
+                }
+
+                const Ped playerPed = nat::playerPedId();
+                const Vector3 spawnPos = g_thread.anchorPos();
+                const float   heading  = g_thread.anchorHeadingRad();
+
+                std::vector<OStimThread::NewCastActorSpec> specs;
+                specs.reserve(pr->actors.size());
+                std::vector<Ped> newlySpawned;
+                bool usedPlayer = false;
+                bool spawnOk    = true;
+
+                for (const SavedCharacter& sc : pr->actors) {
+                    OStimThread::NewCastActorSpec sp{};
+                    sp.customName = sc.name;
+                    sp.femaleApp  = sc.femaleApp;
+                    sp.maleApp    = sc.maleApp;
+                    sp.exprs      = sc.exprs;
+
+                    if (sc.isPlayer && !usedPlayer && safety::isAdultLivingHumanPed(playerPed)) {
+                        sp.ped            = playerPed;
+                        sp.spawnedByOStim = false;
+                        usedPlayer        = true;
+                    } else {
+                        Ped newPed{};
+                        if (!spawnSavedCharacter1to1(sc, spawnPos, heading, newPed)) {
+                            spawnOk = false;
+                            break;
+                        }
+                        sp.ped            = newPed;
+                        sp.spawnedByOStim = true;
+                        newlySpawned.push_back(newPed);
+                    }
+                    specs.push_back(std::move(sp));
+                }
+
+                if (!spawnOk) {
+                    for (Ped p : newlySpawned) {
+                        forgetSavedWardrobe(p);
+                        if (nat::doesEntityExist(p)) nat::deletePed(&p);
+                    }
+                    setBanner(i18n::tr(i18n::Str::MsgCharSpawnErr), 3200ULL, true);
+                    publishUiViewState();
+                    g_viewDirty = false;
+                    break;
+                }
+
+                if (usedPlayer && g_playerHiddenForScene) {
+                    nat::setEntityVisible(playerPed, true);
+                    g_playerHiddenForScene = false;
+                }
+
+                std::vector<OStimThread::ReplacedActorInfo> oldActors;
+                if (!g_thread.replaceAllActors(specs, nextNode, oldActors)) {
+                    for (Ped p : newlySpawned) {
+                        forgetSavedWardrobe(p);
+                        if (nat::doesEntityExist(p)) nat::deletePed(&p);
+                    }
+                    setBanner(i18n::tr(i18n::Str::MsgCharSpawnErr), 3200ULL, true);
+                } else {
+                    for (const auto& sp : specs) {
+                        refreshRecentAnatomy(sp.ped);
+                    }
+                    for (const auto& old : oldActors) {
+                        if (old.wasPlayer) {
+                            hidePlayerAtSceneCenter(old.ped, old.savedPos, old.savedHeading);
+                        } else if (!old.spawnedByOStim && nat::doesEntityExist(old.ped)) {
+                            trackHiddenSceneNpc(old.ped);
+                        }
+                    }
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg),
+                                  ru ? "Применён пресет состава: %s" : "Applied cast preset: %s",
+                                  pr->name.c_str());
+                    setBanner(msg, 3000ULL, true);
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::RENAME_CAST_PRESET: {
+                if (cmd.intValue >= 0 && g_castPresets.rename(static_cast<size_t>(cmd.intValue), cmd.strArg)) {
+                    const SceneCastPreset* pr = g_castPresets.get(static_cast<size_t>(cmd.intValue));
+                    const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg),
+                                  ru ? "Пресет переименован: %s" : "Cast preset renamed: %s",
+                                  pr ? pr->name.c_str() : cmd.strArg.c_str());
+                    setBanner(msg, 2800ULL, false);
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
+            case ui::UiCommandType::DELETE_CAST_PRESET: {
+                if (cmd.intValue >= 0) {
+                    const SceneCastPreset* pr = g_castPresets.get(static_cast<size_t>(cmd.intValue));
+                    if (pr) {
+                        const std::string delName = pr->name;
+                        if (g_castPresets.remove(static_cast<size_t>(cmd.intValue))) {
+                            const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                            char msg[160];
+                            std::snprintf(msg, sizeof(msg),
+                                          ru ? "Пресет удалён: %s" : "Cast preset deleted: %s",
+                                          delName.c_str());
+                            setBanner(msg, 2800ULL, false);
+                        }
+                    }
+                }
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
             default:
                 break;
         }
@@ -2914,6 +3113,21 @@ static void publishUiViewState() {
         v.savedChars.push_back(std::move(sum));
     }
 
+    v.castPresets.reserve(g_castPresets.count());
+    for (const SceneCastPreset& pr : g_castPresets.presets()) {
+        ui::UiViewState::CastPresetSummary csum{};
+        csum.name       = pr.name;
+        csum.actorCount = static_cast<int>(pr.actors.size());
+        for (size_t ai = 0; ai < pr.actors.size(); ++ai) {
+            if (ai > 0) csum.actorsDesc += ", ";
+            csum.actorsDesc += pr.actors[ai].name;
+            csum.actorsDesc += " (";
+            csum.actorsDesc += i18n::tr(pr.actors[ai].isFemale ? i18n::Str::GenderShortF : i18n::Str::GenderShortM);
+            csum.actorsDesc += ")";
+        }
+        v.castPresets.push_back(std::move(csum));
+    }
+
     v.statusBanner        = g_statusBanner;
     v.statusBannerUntilMs = g_statusBannerUntilMs;
 
@@ -2962,6 +3176,9 @@ static void publishUiViewState() {
             hv.isUndressed = as.undressed;
             hv.femaleApp   = as.femaleApp;
             hv.maleApp     = as.maleApp;
+            if (i < g_thread.actors().size()) {
+                readBodyMorphs(g_thread.actors()[i].ped, hv.bodyMorphs);
+            }
             v.actors.push_back(std::move(hv));
 
             ui::AlignSlotView av{};
@@ -3123,6 +3340,15 @@ static void onKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExten
     const DWORD kPullout      = g_keys.pullout.load(std::memory_order_relaxed);
     const DWORD kToggleHud    = g_keys.toggleHud.load(std::memory_order_relaxed);
     const DWORD kCinematicCam = g_keys.cinematicCam.load(std::memory_order_relaxed);
+    const DWORD kHideAllUi    = g_keys.hideAllUi.load(std::memory_order_relaxed);
+
+    // ---- 0b. Master Hide/Show ALL UI key (default 'H'; works even when a menu is open) ----
+    if (!isUpNow && !wasDownBefore && kHideAllUi != 0 && key == kHideAllUi &&
+        g_ui.rebindCaptureIndex() < 0) {
+        g_ui.toggleAllUiHidden();
+        syncKbFilterMode();
+        return;
+    }
 
     // ---- 1. Primary Menu / Start / Solo-Hold / RAlt+Dump key (default ';') ----
     if (kMenuStart != 0 && key == kMenuStart) {
@@ -3374,6 +3600,10 @@ static void scriptMain() {
     const std::string savedCharsPath = (!g_cfg.dataDir.empty() ? pjoin(g_cfg.dataDir, "saved_characters.ini")
                                                                : pjoin(g_dllDir, "saved_characters.ini"));
     g_savedChars.load(savedCharsPath);
+
+    const std::string castPresetsPath = (!g_cfg.dataDir.empty() ? pjoin(g_cfg.dataDir, "scene_cast_presets.ini")
+                                                                : pjoin(g_dllDir, "scene_cast_presets.ini"));
+    g_castPresets.load(castPresetsPath);
 
     // 6b. Detect VicePeds custom imported characters (carrier-garment protection + Actors Menu)
     const std::string vpGendersPath = (!g_cfg.dataDir.empty() ? pjoin(g_cfg.dataDir, "vicepeds_genders.ini")

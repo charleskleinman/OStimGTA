@@ -35,6 +35,7 @@ struct SavedCharacterExpr {
 struct SavedCharacter {
     std::string                      name;
     bool                             isFemale  = true;
+    bool                             isPlayer  = false;
     uint64_t                         modelKey  = 0;
     int                              lookIdx   = -1;
     uint32_t                         lookId    = 0;
@@ -44,6 +45,11 @@ struct SavedCharacter {
     std::vector<SavedCharacterExpr>  exprs;
     FemaleAppearance                 femaleApp{};
     MaleAppearance                   maleApp{};
+};
+
+struct SceneCastPreset {
+    std::string                 name;
+    std::vector<SavedCharacter> actors;
 };
 
 class SavedCharacterStore {
@@ -114,6 +120,7 @@ public:
 
             if      (key == "NAME")              cur.name                  = sanitizeName(val);
             else if (key == "ISFEMALE")          cur.isFemale              = parseBool(val, cur.isFemale);
+            else if (key == "ISPLAYER")          cur.isPlayer              = parseBool(val, cur.isPlayer);
             else if (key == "MODELKEY")          cur.modelKey              = parseHex64(val, cur.modelKey);
             else if (key == "LOOKIDX")           cur.lookIdx               = parseInt(val, cur.lookIdx, -1, 1024);
             else if (key == "LOOKID")            cur.lookId                = parseHex32(val, cur.lookId);
@@ -376,6 +383,267 @@ private:
             if (end == vStr.c_str() || !std::isfinite(v)) continue;
             out.push_back(SavedCharacterExpr{h, v});
         }
+    }
+
+    friend class SceneCastPresetStore;
+};
+
+// ============================================================================
+//  SceneCastPresetStore — Saved multi-actor cast presets (self-contained 1:1)
+// ============================================================================
+class SceneCastPresetStore {
+public:
+    SceneCastPresetStore() = default;
+
+    size_t count() const { return presets_.size(); }
+    const std::vector<SceneCastPreset>& presets() const { return presets_; }
+    const std::string& filePath() const { return filePath_; }
+
+    const SceneCastPreset* get(size_t idx) const {
+        return (idx < presets_.size()) ? &presets_[idx] : nullptr;
+    }
+
+    bool load(const std::string& path) {
+        filePath_ = path;
+        presets_.clear();
+        if (path.empty()) return false;
+
+        std::ifstream f(path);
+        if (!f.is_open()) return false;
+
+        enum class SecKind { None, Preset, Actor };
+        SecKind secKind = SecKind::None;
+        SceneCastPreset curPreset{};
+        bool hasPreset = false;
+        SavedCharacter curActor{};
+        bool hasActor = false;
+
+        auto flushActor = [&]() {
+            if (!hasActor) return;
+            if (curActor.modelKey != 0 || curActor.isPlayer) {
+                curActor.femaleApp.clamp();
+                curActor.maleApp.clamp();
+                curActor.name = SavedCharacterStore::sanitizeName(curActor.name);
+                if (curActor.name.empty()) {
+                    curActor.name = curActor.isFemale ? "Female" : "Male";
+                }
+                curPreset.actors.push_back(std::move(curActor));
+            }
+            curActor = SavedCharacter{};
+            hasActor = false;
+        };
+
+        auto flushPreset = [&]() {
+            flushActor();
+            if (!hasPreset) return;
+            if (!curPreset.actors.empty()) {
+                curPreset.name = SavedCharacterStore::sanitizeName(curPreset.name);
+                if (curPreset.name.empty()) {
+                    curPreset.name = nextAutoName(static_cast<int>(curPreset.actors.size()));
+                }
+                presets_.push_back(std::move(curPreset));
+            }
+            curPreset = SceneCastPreset{};
+            hasPreset = false;
+        };
+
+        std::string line;
+        bool firstLine = true;
+        while (std::getline(f, line)) {
+            if (firstLine) {
+                firstLine = false;
+                if (line.size() >= 3 &&
+                    static_cast<unsigned char>(line[0]) == 0xEF &&
+                    static_cast<unsigned char>(line[1]) == 0xBB &&
+                    static_cast<unsigned char>(line[2]) == 0xBF) {
+                    line.erase(0, 3);
+                }
+            }
+            const std::string s = SavedCharacterStore::trim(line);
+            if (s.empty() || s[0] == ';' || s[0] == '#') continue;
+
+            if (s.front() == '[' && s.back() == ']') {
+                const std::string hdr = SavedCharacterStore::toUpperAscii(
+                    SavedCharacterStore::trim(s.substr(1, s.size() - 2)));
+                if (hdr.find(".ACTOR.") != std::string::npos) {
+                    flushActor();
+                    curActor = SavedCharacter{};
+                    hasActor = hasPreset;
+                    secKind  = hasPreset ? SecKind::Actor : SecKind::None;
+                } else if (hdr.rfind("PRESET.", 0) == 0) {
+                    flushPreset();
+                    curPreset = SceneCastPreset{};
+                    hasPreset = true;
+                    secKind   = SecKind::Preset;
+                } else {
+                    flushActor();
+                    secKind = SecKind::None;
+                }
+                continue;
+            }
+            if (secKind == SecKind::None) continue;
+
+            const size_t eq = s.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string key = SavedCharacterStore::toUpperAscii(SavedCharacterStore::trim(s.substr(0, eq)));
+            const std::string val = SavedCharacterStore::trim(s.substr(eq + 1));
+
+            if (secKind == SecKind::Preset) {
+                if (key == "NAME") curPreset.name = SavedCharacterStore::sanitizeName(val);
+            } else if (secKind == SecKind::Actor) {
+                if      (key == "NAME")              curActor.name                  = SavedCharacterStore::sanitizeName(val);
+                else if (key == "ISFEMALE")          curActor.isFemale              = SavedCharacterStore::parseBool(val, curActor.isFemale);
+                else if (key == "ISPLAYER")          curActor.isPlayer              = SavedCharacterStore::parseBool(val, curActor.isPlayer);
+                else if (key == "MODELKEY")          curActor.modelKey              = SavedCharacterStore::parseHex64(val, curActor.modelKey);
+                else if (key == "LOOKIDX")           curActor.lookIdx               = SavedCharacterStore::parseInt(val, curActor.lookIdx, -1, 1024);
+                else if (key == "LOOKID")            curActor.lookId                = SavedCharacterStore::parseHex32(val, curActor.lookId);
+                else if (key == "FILEDHASH")         curActor.filedHash             = SavedCharacterStore::parseHex32(val, curActor.filedHash);
+                else if (key == "KEYGENDER")         curActor.keyGender             = static_cast<uint32_t>(SavedCharacterStore::parseInt(val, static_cast<int>(curActor.keyGender), 0, 1));
+                else if (key == "PIECES")            SavedCharacterStore::parsePieces(val, curActor.pieces);
+                else if (key == "EXPRS")             SavedCharacterStore::parseExprs(val, curActor.exprs);
+                else if (key == "FEMALENIPPLES")     curActor.femaleApp.nipples     = SavedCharacterStore::parseBool(val, curActor.femaleApp.nipples);
+                else if (key == "FEMALEAREOLASTYLE") curActor.femaleApp.areolaStyle = SavedCharacterStore::parseInt(val, curActor.femaleApp.areolaStyle, -1, 5);
+                else if (key == "FEMALEGENITALS")    curActor.femaleApp.genitals    = SavedCharacterStore::parseBool(val, curActor.femaleApp.genitals);
+                else if (key == "FEMALEGENITALPACK") curActor.femaleApp.genitalPack = SavedCharacterStore::parseInt(val, curActor.femaleApp.genitalPack, -1, 2);
+                else if (key == "FEMALEPUBICSTYLE")  curActor.femaleApp.pubicStyle  = SavedCharacterStore::parseInt(val, curActor.femaleApp.pubicStyle, -1, 3);
+                else if (key == "MALEGENITALS")      curActor.maleApp.genitals      = SavedCharacterStore::parseBool(val, curActor.maleApp.genitals);
+                else if (key == "MALEPUBICSTYLE")    curActor.maleApp.pubicStyle    = SavedCharacterStore::parseInt(val, curActor.maleApp.pubicStyle, -1, 2);
+            }
+        }
+        flushPreset();
+        return true;
+    }
+
+    bool save(const std::string& path = {}) const {
+        const std::string outPath = path.empty() ? filePath_ : path;
+        if (outPath.empty()) return false;
+
+        std::ofstream f(outPath, std::ios::trunc);
+        if (!f.is_open()) return false;
+
+        auto bstr = [](bool v) { return v ? "true" : "false"; };
+        f << "; OStimGTA scene cast presets (UTF-8)\n\n";
+
+        char hexBuf[64];
+        for (size_t i = 0; i < presets_.size(); ++i) {
+            const SceneCastPreset& pr = presets_[i];
+            f << "[Preset." << i << "]\n";
+            f << "name=" << SavedCharacterStore::sanitizeName(pr.name) << "\n";
+            f << "count=" << pr.actors.size() << "\n\n";
+
+            for (size_t ai = 0; ai < pr.actors.size(); ++ai) {
+                const SavedCharacter& sc = pr.actors[ai];
+                FemaleAppearance fem = sc.femaleApp;
+                MaleAppearance   mal = sc.maleApp;
+                fem.clamp();
+                mal.clamp();
+
+                f << "[Preset." << i << ".Actor." << ai << "]\n";
+                f << "name=" << SavedCharacterStore::sanitizeName(sc.name) << "\n";
+                f << "isFemale=" << bstr(sc.isFemale) << "\n";
+                f << "isPlayer=" << bstr(sc.isPlayer) << "\n";
+
+                std::snprintf(hexBuf, sizeof(hexBuf), "0x%016llX",
+                              static_cast<unsigned long long>(sc.modelKey));
+                f << "modelKey=" << hexBuf << "\n";
+                f << "lookIdx=" << sc.lookIdx << "\n";
+
+                std::snprintf(hexBuf, sizeof(hexBuf), "0x%08X", sc.lookId);
+                f << "lookId=" << hexBuf << "\n";
+
+                std::snprintf(hexBuf, sizeof(hexBuf), "0x%08X", sc.filedHash);
+                f << "filedHash=" << hexBuf << "\n";
+                f << "keyGender=" << sc.keyGender << "\n";
+
+                f << "pieces=";
+                for (size_t pi = 0; pi < sc.pieces.size(); ++pi) {
+                    const auto& p = sc.pieces[pi];
+                    if (pi > 0) f << ",";
+                    std::snprintf(hexBuf, sizeof(hexBuf), "%08X:%08X:%016llX:%08X:%d",
+                                  p.item, p.cat,
+                                  static_cast<unsigned long long>(p.keyLo),
+                                  p.keyHi, p.hasKey ? 1 : 0);
+                    f << hexBuf;
+                }
+                f << "\n";
+
+                f << "exprs=";
+                bool firstExpr = true;
+                for (const auto& e : sc.exprs) {
+                    if (!e.hash || !std::isfinite(e.val)) continue;
+                    if (!firstExpr) f << ",";
+                    firstExpr = false;
+                    std::snprintf(hexBuf, sizeof(hexBuf), "%08X=%.5g", e.hash, e.val);
+                    f << hexBuf;
+                }
+                f << "\n";
+
+                f << "femaleNipples="     << bstr(fem.nipples)  << "\n";
+                f << "femaleAreolaStyle=" << fem.areolaStyle    << "\n";
+                f << "femaleGenitals="    << bstr(fem.genitals) << "\n";
+                f << "femaleGenitalPack=" << fem.genitalPack    << "\n";
+                f << "femalePubicStyle="  << fem.pubicStyle     << "\n";
+                f << "maleGenitals="      << bstr(mal.genitals) << "\n";
+                f << "malePubicStyle="    << mal.pubicStyle     << "\n\n";
+            }
+        }
+        return f.good();
+    }
+
+    int add(SceneCastPreset pr) {
+        if (pr.actors.empty()) return -1;
+        pr.name = SavedCharacterStore::sanitizeName(pr.name);
+        if (pr.name.empty()) {
+            pr.name = nextAutoName(static_cast<int>(pr.actors.size()));
+        }
+        for (auto& a : pr.actors) {
+            a.femaleApp.clamp();
+            a.maleApp.clamp();
+        }
+        presets_.push_back(std::move(pr));
+        if (!filePath_.empty()) {
+            save(filePath_);
+        }
+        return static_cast<int>(presets_.size()) - 1;
+    }
+
+    bool rename(size_t idx, const std::string& newName) {
+        if (idx >= presets_.size()) return false;
+        const std::string clean = SavedCharacterStore::sanitizeName(newName);
+        if (clean.empty()) return false;
+        presets_[idx].name = clean;
+        if (!filePath_.empty()) {
+            save(filePath_);
+        }
+        return true;
+    }
+
+    bool remove(size_t idx) {
+        if (idx >= presets_.size()) return false;
+        presets_.erase(presets_.begin() + static_cast<std::ptrdiff_t>(idx));
+        if (!filePath_.empty()) {
+            save(filePath_);
+        }
+        return true;
+    }
+
+private:
+    std::vector<SceneCastPreset> presets_;
+    std::string                  filePath_;
+
+    std::string nextAutoName(int actorCount) const {
+        for (int n = 1; n < 10000; ++n) {
+            const std::string cand = "Cast " + std::to_string(actorCount) + "P #" + std::to_string(n);
+            bool taken = false;
+            for (const auto& p : presets_) {
+                if (p.name == cand) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (!taken) return cand;
+        }
+        return "Cast";
     }
 };
 

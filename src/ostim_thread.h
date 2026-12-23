@@ -1123,6 +1123,126 @@ public:
         return true;
     }
 
+    struct ReplacedActorInfo {
+        Ped     ped{};
+        bool    wasPlayer      = false;
+        bool    spawnedByOStim = false;
+        Vector3 savedPos{};
+        float   savedHeading   = 0.0f;
+    };
+
+    struct NewCastActorSpec {
+        Ped                             ped{};
+        bool                            spawnedByOStim = true;
+        std::string                     customName;
+        FemaleAppearance                femaleApp{};
+        MaleAppearance                  maleApp{};
+        std::vector<SavedCharacterExpr> exprs;
+    };
+
+    // Atomically replaces the entire active cast with newSpecs (1..kMaxActors).
+    // Any old actor ped NOT present in newSpecs is released and returned in outOldActors.
+    bool replaceAllActors(const std::vector<NewCastActorSpec>& newSpecs,
+                          const SceneNode* nextNodeOpt,
+                          std::vector<ReplacedActorInfo>& outOldActors) {
+        outOldActors.clear();
+        if (!active_ || newSpecs.empty() || static_cast<int>(newSpecs.size()) > kMaxActors) return false;
+        const bool countChanged = (newSpecs.size() != actors_.size());
+        if (countChanged && (!nextNodeOpt || !nextNodeOpt->hasAnimation ||
+                             nextNodeOpt->actorCount() != static_cast<int>(newSpecs.size()))) {
+            return false;
+        }
+        for (const auto& s : newSpecs) {
+            if (!safety::isAdultLivingHumanPed(s.ped)) return false;
+        }
+
+        const bool shouldUndress = hasAnyActorUndressed() || undressAtStart_;
+
+        // Preserve saved positions/headings for any ped that is reused (e.g. player staying in cast)
+        std::vector<ThreadActorState> oldActors = std::move(actors_);
+        actors_.clear();
+
+        auto isReused = [&](Ped p) {
+            for (const auto& s : newSpecs) {
+                if (s.ped == p) return true;
+            }
+            return false;
+        };
+
+        for (const ThreadActorState& old : oldActors) {
+            if (!isReused(old.ped)) {
+                ReplacedActorInfo info{};
+                info.ped            = old.ped;
+                info.wasPlayer      = old.isPlayer;
+                info.spawnedByOStim = old.spawnedByOStim;
+                info.savedPos       = old.savedPos;
+                info.savedHeading   = old.savedHeading;
+                outOldActors.push_back(info);
+                releaseRemovedActor(old);
+            }
+        }
+
+        actors_.reserve(newSpecs.size());
+        for (size_t i = 0; i < newSpecs.size(); ++i) {
+            const auto& sp = newSpecs[i];
+            ThreadActorState st = initActorState(
+                sp.ped, static_cast<int>(i), sp.spawnedByOStim, sp.customName,
+                &sp.femaleApp, &sp.maleApp, sp.exprs.empty() ? nullptr : &sp.exprs,
+                static_cast<int>(i) + 1, newSpecs.size());
+            // Restore original pre-scene position/heading if this ped was already in the scene
+            for (const auto& old : oldActors) {
+                if (old.ped == sp.ped) {
+                    st.savedPos     = old.savedPos;
+                    st.savedHeading = old.savedHeading;
+                    st.undressed    = old.undressed;
+                    st.strippedMask = old.strippedMask;
+                    break;
+                }
+            }
+            lockPedForScene(sp.ped);
+            if (shouldUndress && cb_.onUndress) {
+                st.undressed    = true;
+                st.strippedMask = 0xFFFFFFFFu;
+                cb_.onUndress(sp.ped, 0xFFFFFFFFu, true, st.femaleApp, st.maleApp);
+                if (!st.savedExprs.empty() && cb_.onReapplyExprs) {
+                    cb_.onReapplyExprs(sp.ped, st.savedExprs);
+                }
+                st.hasAppliedPos = false;
+            } else if (!st.savedExprs.empty() && cb_.onReapplyExprs) {
+                cb_.onReapplyExprs(sp.ped, st.savedExprs);
+            }
+            actors_.push_back(std::move(st));
+        }
+
+        resetRolePermutations();
+        nodeQueue_.clear();
+        holdAutoFloorLift();
+        for (ThreadActorState& a : actors_) {
+            a.hasSceneTransform = false;
+            a.sosOffset         = 0;
+        }
+        rebuildComboKey();
+        if (countChanged || (nextNodeOpt && nextNodeOpt != currentNode_)) {
+            enterNode(nextNodeOpt ? nextNodeOpt : currentNode_, true);
+        } else if (currentNode_) {
+            recomputeActorRolesFromNode();
+            startAnimationsForCurrentSpeed(true);
+            recomputeActorScales(true);
+            pushAllActorSosBend();
+            applyAllActorTransforms();
+            holdAllActorBodySizes();
+            publishHairFloors();
+            pushFacialUpdates();
+        }
+        publishSnapshot();
+        return true;
+    }
+
+    std::vector<SavedCharacterExpr>* mutableActorSavedExprs(int slotIdx) {
+        if (!active_ || slotIdx < 0 || slotIdx >= static_cast<int>(actors_.size())) return nullptr;
+        return &actors_[static_cast<size_t>(slotIdx)].savedExprs;
+    }
+
     int applyAppearanceToGender(bool isFemale, const FemaleAppearance& f, const MaleAppearance& m, bool applyLive = true) {
         if (!active_ || actors_.empty()) return 0;
         FemaleAppearance fc = f;
