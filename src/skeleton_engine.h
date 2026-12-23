@@ -1407,6 +1407,11 @@ static constexpr float kPenFacingFull     = 0.35f;  // ... full above
 static constexpr float kPenMaxPitchDeg    = 70.0f;  // correction limits on top of sosBend (reverse cowgirl needs -30..-60)
 static constexpr float kPenMaxYawDeg      = 20.0f;
 static constexpr float kPenFadeDeg        = 35.0f;  // wanted correction this far past a limit = target not plausible
+// Anterior belly wall ceiling (+Y in receiver hipQ, scaled by hipSpan/kRefHipSpan):
+// GTA female pubic front GM_L01_C_Pelvis_CF is at +0.085m, lower belly BM_Stomach_low at +0.095m;
+// +0.055m leaves ~3.0-3.5cm margin for glans radius (~18mm) + PPA arch/1-frame thrust velocity while
+// staying >2cm in front of the natural canal centerline (+0.034m at full insertion).
+static constexpr float kPenBellyMaxY      = 0.055f;
 
 struct PenisRig {
     static constexpr int kBoneCount = 6;
@@ -5628,7 +5633,8 @@ __declspec(noinline) inline void calcPenetrationAim(const ActivePoseState* state
                                                     float& outPitchDeltaDeg,
                                                     float& outYawRad,
                                                     float* outDist = nullptr,
-                                                    bool*  outEngaged = nullptr) {
+                                                    bool*  outEngaged = nullptr,
+                                                    bool*  outHardBelly = nullptr) {
     const int ti = actor.facial.penisTargetIdx;
     if (!g_enablePenetrationAim.load(std::memory_order_relaxed) || !state || ti < 0 || ti == actorIdx ||
         ti >= std::min(state->actorCount, kMaxActors) || parIdx < 0 ||
@@ -5672,6 +5678,36 @@ __declspec(noinline) inline void calcPenetrationAim(const ActivePoseState* state
     for (int k = 0; k < 3; ++k) v[k] += dirW[k] * inner;
     if (!math::vnorm(v)) return;
 
+    // Priority 1 (no-exit constraint, analog of oral kChinFloor):
+    // Keep the inserted shaft's tip strictly behind the receiver's anterior belly wall (+Y in hipQ)
+    // so the glans never pokes out through the lower abdomen in missionary / deep-thrust poses.
+    bool hitBelly = false;
+    if (dist < len - 0.01f) {
+        const float tipRelW[3] = {
+            base[0] + v[0] * len - hip[0],
+            base[1] + v[1] * len - hip[1],
+            base[2] + v[2] * len - hip[2],
+        };
+        float hipQInv[4], tipLoc[3];
+        math::qconj(hipQ, hipQInv);
+        math::qrot(hipQInv, tipRelW, tipLoc);  // receiver pelvis char frame: +X right, +Y forward (belly), +Z up
+        const float bellyMaxY = kPenBellyMaxY * sc;
+        if (tipLoc[2] > pt[2] + 0.01f * sc && tipLoc[1] > bellyMaxY) {
+            tipLoc[1] = bellyMaxY;
+            float clampedRelW[3];
+            math::qrot(hipQ, tipLoc, clampedRelW);
+            float adj[3] = {
+                hip[0] + clampedRelW[0] - base[0],
+                hip[1] + clampedRelW[1] - base[1],
+                hip[2] + clampedRelW[2] - base[2],
+            };
+            if (math::vnorm(adj)) {
+                std::memcpy(v, adj, 12);
+                hitBelly = true;
+            }
+        }
+    }
+
     float w = 1.0f - math::smoothstep(len + kPenRangeFull, len + kPenRangeZero, dist);
     w *= math::smoothstep(kPenFacingZero, kPenFacingFull, math::vdot(v, dirW));
     if (outDist) *outDist = dist;
@@ -5691,6 +5727,7 @@ __declspec(noinline) inline void calcPenetrationAim(const ActivePoseState* state
     w *= 1.0f - math::smoothstep(kPenMaxYawDeg, kPenMaxYawDeg + kPenFadeDeg, std::fabs(dYaw));
     outPitchDeltaDeg = std::clamp(dPitch, -kPenMaxPitchDeg, kPenMaxPitchDeg) * w;
     outYawRad        = std::clamp(dYaw, -kPenMaxYawDeg, kPenMaxYawDeg) * w / kRadToDeg;
+    if (outHardBelly) *outHardBelly = hitBelly && (w > 0.25f);
 }
 
 inline void applyPoseToActor(const ActivePoseState* state,
@@ -6384,6 +6421,7 @@ inline void applyPoseToActor(const ActivePoseState* state,
 
             bool  oralHardRim        = false;  // lips physically push the shaft when mouth is already on it
             bool  oralHardChin       = false;  // chin/neck floor hit: zero EMA lag on pitch so tip never peeks out
+            bool  penHardBelly       = false;  // belly wall hit: zero EMA lag on pitch so tip never peeks out of abdomen
             float oralMaxLagPitchDeg = 0.0f;
             float oralMaxLagYawRad   = 0.0f;
 
@@ -6403,7 +6441,7 @@ inline void applyPoseToActor(const ActivePoseState* state,
             const bool penetration = (mode == PenisTargetMode::Vaginal || mode == PenisTargetMode::Anal);
             if (penetration) {
                 calcPenetrationAim(state, actorIdx, actor, skelObj, parIdx, nowSec,
-                                   tgtPitchDelta, tgtYawRad, &penDistOut, &penEngOut);
+                                   tgtPitchDelta, tgtYawRad, &penDistOut, &penEngOut, &penHardBelly);
                 if (penEngOut) penPartOut = fc.penisTargetIdx;
             } else if (mode != PenisTargetMode::Other && actor.penis.sosBend > -10 &&
                 state && actor.penis.boneIdx[0] >= 0 && parIdx >= 0) {
@@ -6802,6 +6840,8 @@ inline void applyPoseToActor(const ActivePoseState* state,
                 aim.yawRad        = std::clamp(aim.yawRad,
                                                tgtYawRad - oralMaxLagYawRad,
                                                tgtYawRad + oralMaxLagYawRad);
+            } else if (penHardBelly) {
+                aim.pitchDeltaDeg = tgtPitchDelta;
             }
         }
     }
