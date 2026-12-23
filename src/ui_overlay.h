@@ -350,6 +350,7 @@ enum class UiCommandType : uint8_t {
     START_3P_SCENE,
     START_1P_SOLO,
     START_PHOTO_SCENE,
+    START_CAST_PRESET,          // intValue = castPresetIdx (starts scene directly from saved cast preset)
     END_SCENE,
     NAVIGATE_SCENE,         // strArg = destination sceneId
     JUMP_TO_SCENE,          // strArg = sceneId
@@ -853,7 +854,7 @@ public:
 
         switch (panel_) {
             case UiPanel::START_MENU:
-                handleStartMenuInputLocked(isNavUp, isNavDown, isSelect);
+                handleStartMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect);
                 break;
             case UiPanel::SCENE_MENU:
                 handleSceneMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect, shiftDown);
@@ -1011,7 +1012,7 @@ public:
         // Draw active interactive panel
         switch (curPanel) {
             case UiPanel::START_MENU:
-                drawStartMenu(st, cursor);
+                drawStartMenu(st, cursor, castPresetIdx);
                 break;
             case UiPanel::SCENE_MENU:
                 drawSceneMenu(st, cursor, scroll, sceneCompact);
@@ -1584,9 +1585,26 @@ private:
     }
 
     // ---- Input Handlers (called with stateMtx_ held) ----
-    void handleStartMenuInputLocked(bool up, bool down, bool select) {
-        constexpr int kCount = 11;
+    void handleStartMenuInputLocked(bool up, bool down, bool left, bool right, bool select) {
+        constexpr int kCount = 12;
         stepCursor(cursor_, scroll_, kCount, up, down);
+
+        if (cursor_ == 7) {  // Cast Preset selector & quick-start
+            const int castCount = static_cast<int>(view_.castPresets.size());
+            if (castCount > 0) {
+                selectedCastPresetIdx_ = std::clamp(selectedCastPresetIdx_, 0, castCount - 1);
+                if (left || right) {
+                    selectedCastPresetIdx_ = (selectedCastPresetIdx_ + (right ? +1 : -1) + castCount) % castCount;
+                } else if (select) {
+                    UiCommand cmd{};
+                    cmd.type     = UiCommandType::START_CAST_PRESET;
+                    cmd.intValue = selectedCastPresetIdx_;
+                    pushCommand(std::move(cmd));
+                }
+            }
+            return;
+        }
+
         if (!select) return;
 
         switch (cursor_) {
@@ -1612,16 +1630,16 @@ private:
             case 6:
                 setPanelLocked(UiPanel::APPEARANCE_MENU);
                 break;
-            case 7:
+            case 8:
                 setPanelLocked(UiPanel::ACTORS_MENU);
                 break;
-            case 8:
+            case 9:
                 setPanelLocked(UiPanel::SETTINGS_MENU);
                 break;
-            case 9:
+            case 10:
                 setPanelLocked(UiPanel::KEYBINDS_MENU);
                 break;
-            case 10:
+            case 11:
                 pushCommand({UiCommandType::DUMP_SKELETON});
                 break;
             default:
@@ -3029,14 +3047,14 @@ private:
     }
 
     // 2. START_MENU
-    void drawStartMenu(const UiViewState& st, int cursor) {
+    void drawStartMenu(const UiViewState& st, int cursor, int castPresetIdx) {
         const float x = panelWidth(0.018f);
         constexpr float y = 0.045f;
         const float w = panelWidth(0.340f);
         constexpr float headerH = 0.056f;
         constexpr float rowH    = 0.036f;
         constexpr float footerH = 0.030f;
-        constexpr int   kRows   = 11;
+        constexpr int   kRows   = 12;
         constexpr float h       = headerH + kRows * rowH + footerH + 0.012f;
 
         drawFrameBox(x, y, w, h, col::kPanelBg, col::kBorder);
@@ -3081,6 +3099,18 @@ private:
             std::snprintf(savedHint, sizeof(savedHint), "▸");
         }
 
+        const bool ru = (i18n::getLang() == i18n::Lang::RU);
+        const int castCount = static_cast<int>(st.castPresets.size());
+        const int safeCast  = (castCount > 0) ? std::clamp(castPresetIdx, 0, castCount - 1) : 0;
+        char castHint[96];
+        if (castCount > 0) {
+            const auto& cp = st.castPresets[static_cast<size_t>(safeCast)];
+            std::snprintf(castHint, sizeof(castHint), "◄ %s (%dP) ►",
+                          truncateUtf8(cp.name, 14).c_str(), cp.actorCount);
+        } else {
+            std::snprintf(castHint, sizeof(castHint), "%s", ru ? "Нет пресетов" : "No presets");
+        }
+
         struct StartRow {
             const char* title;
             const char* rightBadge;
@@ -3091,10 +3121,11 @@ private:
             {tr(Str::Start2P),           npcHint,     st.hasNearestNpc ? col::kAccentGreen : col::kTextDim, "OStim/symbols/gender_mf"},
             {tr(Str::Start3P),           npc3pHint,   (st.nearbyAdultNpcCount >= 2) ? col::kAccentPurple : col::kTextDim, "OStim/symbols/gender_mff"},
             {tr(Str::Start1P),           "1P",        col::kAccentBlue,  "OStim/symbols/gender_f"},
-            {i18n::getLang() == i18n::Lang::RU ? "Фото-сцена (4 актора)" : "Photo Shoot Scene (4P)", "4P • F6", col::kAccentPink, "OStim/symbols/gender_mff"},
+            {ru ? "Фото-сцена (4 актора)" : "Photo Shoot Scene (4P)", "4P • F6", col::kAccentPink, "OStim/symbols/gender_mff"},
             {tr(Str::StartCatalog),      catalogHint, col::kAccentPurple, ""},
             {tr(Str::StartFurniture),    furnHint,    col::kAccentAmber, "OStim/positional/squatting_f"},
             {tr(Str::StartAppearance),   "▸",         col::kAccentPink,  ""},
+            {ru ? "Пресет состава" : "Cast Preset",   castHint, castCount > 0 ? col::kAccentPurple : col::kTextDim, ""},
             {tr(Str::StartSavedChars),   savedHint,   col::kAccentPink,  ""},
             {tr(Str::StartSettings),     "INI",       col::kTextSecondary, ""},
             {tr(Str::StartKeybinds),     "KEY",       col::kAccentTeal, ""},

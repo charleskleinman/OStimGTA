@@ -2048,6 +2048,95 @@ static void processUiCommands() {
                 start1PSolo(nullptr);
                 break;
 
+            case ui::UiCommandType::START_CAST_PRESET: {
+                if (g_thread.isActive() || cmd.intValue < 0) break;
+                const SceneCastPreset* pr = g_castPresets.get(static_cast<size_t>(cmd.intValue));
+                if (!pr || pr->actors.empty()) break;
+
+                const Ped playerPed = nat::playerPedId();
+                if (!nat::doesEntityExist(playerPed)) break;
+                const Vector3 playerPos = nat::getEntityCoords(playerPed);
+                const float   playerHdg = nat::getEntityHeading(playerPed);
+                const float   playerRad = playerHdg * FreeCam::kDeg2Rad;
+
+                std::vector<bool> sexes;
+                sexes.reserve(pr->actors.size());
+                for (const auto& sc : pr->actors) sexes.push_back(sc.isFemale);
+                const std::string furnType = (g_hasSelectedFurniture && g_selectedFurniture.valid)
+                                                 ? g_selectedFurniture.type
+                                                 : "";
+                const SceneNode* startNode = pickBestStartNodeBySexes(sexes, furnType);
+                if (!startNode) {
+                    setBanner(i18n::tr(i18n::Str::MsgNoCompatScene), 3500ULL, true);
+                    break;
+                }
+
+                std::vector<Ped> peds;
+                peds.reserve(pr->actors.size());
+                std::vector<OStimThread::NewCastActorSpec> specs;
+                specs.reserve(pr->actors.size());
+                std::vector<Ped> newlySpawned;
+                bool usedPlayer = false;
+                bool spawnOk    = true;
+
+                for (const SavedCharacter& sc : pr->actors) {
+                    OStimThread::NewCastActorSpec sp{};
+                    sp.customName = sc.name;
+                    sp.femaleApp  = sc.femaleApp;
+                    sp.maleApp    = sc.maleApp;
+                    sp.exprs      = sc.exprs;
+
+                    if (sc.isPlayer && !usedPlayer && safety::isAdultLivingHumanPed(playerPed)) {
+                        sp.ped            = playerPed;
+                        sp.spawnedByOStim = false;
+                        usedPlayer        = true;
+                    } else {
+                        Ped newPed{};
+                        if (!spawnSavedCharacter1to1(sc, playerPos, playerRad, newPed)) {
+                            spawnOk = false;
+                            break;
+                        }
+                        sp.ped            = newPed;
+                        sp.spawnedByOStim = true;
+                        newlySpawned.push_back(newPed);
+                    }
+                    peds.push_back(sp.ped);
+                    specs.push_back(std::move(sp));
+                }
+
+                if (!spawnOk || !startSceneWithPeds(peds, startNode, true)) {
+                    for (Ped p : newlySpawned) {
+                        forgetSavedWardrobe(p);
+                        if (nat::doesEntityExist(p)) nat::deletePed(&p);
+                    }
+                    if (!spawnOk) {
+                        setBanner(i18n::tr(i18n::Str::MsgCharSpawnErr), 3200ULL, true);
+                    }
+                    publishUiViewState();
+                    g_viewDirty = false;
+                    break;
+                }
+
+                if (!usedPlayer) {
+                    hidePlayerAtSceneCenter(playerPed, playerPos, playerHdg);
+                }
+
+                std::vector<OStimThread::ReplacedActorInfo> oldActors;
+                g_thread.replaceAllActors(specs, nullptr, oldActors);
+                for (const auto& sp : specs) {
+                    refreshRecentAnatomy(sp.ped);
+                }
+                const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                char msg[160];
+                std::snprintf(msg, sizeof(msg),
+                              ru ? "Запущен пресет состава: %s" : "Started cast preset: %s",
+                              pr->name.c_str());
+                setBanner(msg, 3000ULL, true);
+                publishUiViewState();
+                g_viewDirty = false;
+                break;
+            }
+
             case ui::UiCommandType::END_SCENE:
                 stopActiveScene(g_cfg.redressOnEnd);
                 break;
