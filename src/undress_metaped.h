@@ -2970,6 +2970,67 @@ inline bool spawnSavedCharacter1to1(const SavedCharacter& sc, Vector3 pos, float
         return false;
     }
 
+    // 4b. Equip saved anatomy (nipples/areolas/genitals/pubic hair) whenever the spawned
+    // character has an exposed torso or lower body (e.g. saved nude/topless and spawned into
+    // an idle scene where undressPed() has not been triggered yet). Done BEFORE step 5 so
+    // applySavedExprs() restores any CrExpressions morphs reset by the MetaPed rebuild.
+    int anatomyCnt = 0;
+    if (mpOk) {
+        std::vector<WornItem> cur;
+        if (readWorn(outPed, cur)) {
+            const bool skinBody = hasSkinBody(cur);
+            const bool bodySafe = hasBodyLayers(cur);
+            bool torsoCovered = false;
+            bool lowerCovered = false;
+            for (const auto& w : cur) {
+                if (inList(kTorsoCats, std::size(kTorsoCats), w.cat)) torsoCovered = true;
+                if (inList(kLowerCats, std::size(kLowerCats), w.cat)) lowerCovered = true;
+                if (skinBody) {
+                    if (inList(kSkinBackedFullCats, std::size(kSkinBackedFullCats), w.cat)) {
+                        torsoCovered = true;
+                        lowerCovered = true;
+                    }
+                    if (inList(kSkinBackedUpperCats, std::size(kSkinBackedUpperCats), w.cat)) torsoCovered = true;
+                    if (inList(kSkinBackedLowerCats, std::size(kSkinBackedLowerCats), w.cat)) lowerCovered = true;
+                }
+            }
+
+            if (bodySafe && (!torsoCovered || !lowerCovered)) {
+                patchIntimateGate();
+                waitPedReadyToRender(outPed, 800);
+                if (nat::doesEntityExist(outPed)) {
+                    const uint32_t kg = (sc.keyGender == 1u)
+                        ? 1u
+                        : static_cast<uint32_t>(readBodyGender(outPed) == 1 ? 1 : 0);
+                    FemaleAppearance femClamped = sc.femaleApp;
+                    femClamped.clamp();
+                    MaleAppearance maleClamped = sc.maleApp;
+                    maleClamped.clamp();
+
+                    SavedWardrobe& saved = g_savedWardrobes[PedMapKey{outPed.a, outPed.b}];
+                    saved.keyGender = kg;
+                    saved.isFemale  = sc.isFemale;
+                    const size_t beforeCnt = saved.addedAnatomyCats.size();
+
+                    applyMatchedAnatomy(outPed, sc.isFemale, /*isPlayer=*/false,
+                                        !torsoCovered, !lowerCovered,
+                                        kg, saved.addedAnatomyCats,
+                                        &femClamped, &maleClamped);
+
+                    anatomyCnt = static_cast<int>(saved.addedAnatomyCats.size() - beforeCnt);
+                    if (anatomyCnt > 0 && nat::doesEntityExist(outPed)) {
+                        waitPedReadyToRender(outPed, 600);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!nat::doesEntityExist(outPed)) {
+        outPed = Ped{};
+        return false;
+    }
+
     // 5. Apply saved CrExpressions morphs + reinforce after rebuild settles
     if (mpOk && !sc.exprs.empty()) {
         applySavedExprs(outPed, sc.exprs, true, false);
@@ -2982,10 +3043,11 @@ inline bool spawnSavedCharacter1to1(const SavedCharacter& sc, Vector3 pos, float
     {
         char logBuf[256];
         std::snprintf(logBuf, sizeof(logBuf),
-                      "[OStimGTA] spawnSavedCharacter1to1: model=%016llX look=%d equipped=%d exprs=%zu ok=%d",
+                      "[OStimGTA] spawnSavedCharacter1to1: model=%016llX look=%d equipped=%d anatomy=%d exprs=%zu ok=%d",
                       static_cast<unsigned long long>(sc.modelKey),
                       sc.lookIdx,
                       equippedCnt,
+                      anatomyCnt,
                       sc.exprs.size(),
                       nat::doesEntityExist(outPed) ? 1 : 0);
         logLine(logBuf);
