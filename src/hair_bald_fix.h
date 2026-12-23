@@ -41,25 +41,25 @@ static constexpr uint32_t kBoneIndexRva  = 0x000746E0u;  // GetBoneIndexById(crS
 static constexpr uint32_t kMaxFaults     = 8u;
 
 static constexpr uint8_t kBoneIndexOrig[16] = {
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
-    0xEC, 0x20, 0x48, 0x8B, 0x59, 0x18, 0x49, 0x8B
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38
 };
 
-// ShieldStrong (Mode 2) tuned parameters (verified live in GTA VI 1.0.2.1).
+// Scalp-flush Shield parameters (prevents scalp penetration without puffing hair radially outward).
 struct Params {
-    static constexpr float kCraniumUpOffset      =  0.058f;
-    static constexpr float kCraniumFwdOffset     = -0.014f;
-    static constexpr float kCraniumRadius        =  0.102f;
+    static constexpr float kCraniumUpOffset      =  0.056f;
+    static constexpr float kCraniumFwdOffset     = -0.022f;
+    static constexpr float kCraniumRadius        =  0.088f;
     static constexpr float kOcciputUpOffset      =  0.014f;
-    static constexpr float kOcciputFwdOffset     = -0.040f;
-    static constexpr float kOcciputRadius        =  0.094f;
-    static constexpr float kShieldTiltBoost      =  0.010f;
-    static constexpr float kStrongModeExtra      =  0.014f;
+    static constexpr float kOcciputFwdOffset     = -0.044f;
+    static constexpr float kOcciputRadius        =  0.082f;
+    static constexpr float kShieldTiltBoost      =  0.004f;
+    static constexpr float kStrongModeExtra      =  0.000f;
     static constexpr float kHeadMatchRadius      =  0.220f;
-    static constexpr float kUprightExpand        =  0.002f;
-    static constexpr float kTiltedExpand         =  0.012f;
-    static constexpr float kStrongExpandExtra    =  0.008f;
-    static constexpr float kMaxInflatedRadius    =  0.163f;  // min(0.148 + 0.015, 0.185)
+    static constexpr float kUprightExpand        =  0.001f;
+    static constexpr float kTiltedExpand         =  0.005f;
+    static constexpr float kStrongExpandExtra    =  0.000f;
+    static constexpr float kMaxInflatedRadius    =  0.115f;
     static constexpr float kTiltStartDeg         = 20.0f;
     static constexpr float kTiltFullDeg          = 80.0f;
     static constexpr float kMaxPosStep           =  0.060f;
