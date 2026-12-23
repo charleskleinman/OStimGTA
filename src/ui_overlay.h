@@ -1297,6 +1297,7 @@ private:
     // Returns the game window's actual client aspect ratio (so icons & logo stay 1:1 square
     // even when the game runs at 16:9 on a 21:9/32:9 monitor).
     static float getViewportAspect() {
+#ifndef OSTIM_PENGVIN
         static HWND s_cachedHwnd = nullptr;
         static DWORD s_lastCheckTick = 0;
         const DWORD now = GetTickCount();
@@ -1344,6 +1345,7 @@ private:
                 }
             }
         }
+#endif
         const int cx = GetSystemMetrics(SM_CXSCREEN);
         const int cy = GetSystemMetrics(SM_CYSCREEN);
         return (cx > 0 && cy > 0) ? (static_cast<float>(cx) / static_cast<float>(cy)) : (16.0f / 9.0f);

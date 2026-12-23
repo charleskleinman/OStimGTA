@@ -1,5 +1,5 @@
 name = "OStimGTA"
-version = "2.1.5"
+version = "5.0.0"
 author = "charleskleinman"
 description = "Interactive animation & scene framework for GTA VI (native PengVIn Linux build)."
 library = "libostimgta.so"
