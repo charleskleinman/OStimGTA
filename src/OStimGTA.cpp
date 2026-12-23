@@ -65,6 +65,12 @@
 #include "facial_engine.h"
 #include "facial_expressions.h"
 #include "audio_engine.h"
+#include "multithread_manager.h"
+#include "social_reactions.h"
+#include "aftercare_engine.h"
+#include "romance_economy.h"
+#include "archive_tracker.h"
+#include "equip_props.h"
 #include "ui_overlay.h"
 
 namespace {
@@ -154,6 +160,14 @@ static face_expr::Director          g_exprDirector;
 static_assert(face_driver::kMaxActors == skel::kMaxActors, "face and skeleton actor limits must match");
 static AudioEngine                  g_audio;
 static phys_rt::PhysiologyDriver    g_phys;
+static MultiThreadManager           g_multiThread;
+static SocialReactionsManager       g_social;
+static AftercareEngine              g_aftercare;
+static RomanceEconomyStore          g_romance;
+static PrivateArchiveStore          g_archive;
+static EquipPropsManager            g_equipProps;
+static VehicleSuspensionDriver      g_vehSusp;
+static std::string                  g_lastEncounterShotPath;
 static ui::UiOverlay                g_ui;
 
 static std::string                  g_gameDir;
@@ -246,6 +260,7 @@ static std::atomic<bool>      g_searchMenuOpen{false};
 static std::atomic<bool>      g_settingsMenuOpen{false};
 static std::atomic<bool>      g_appearanceMenuOpen{false};
 static std::atomic<bool>      g_actorsMenuOpen{false};
+static std::atomic<bool>      g_livingWorldMenuOpen{false};
 
 // ============================================================================
 //  Custom Key Predicate for Persistent IAT Filter
@@ -306,6 +321,11 @@ static bool kbFilterCustomPred(int vk) {
                 return true;
             }
         }
+        if (g_livingWorldMenuOpen.load(std::memory_order_relaxed)) {
+            if (vk == 'Q' || vk == 'E') {
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -321,6 +341,7 @@ static void syncKbFilterMode() {
     g_settingsMenuOpen.store(curPanel == ui::UiPanel::SETTINGS_MENU, std::memory_order_relaxed);
     g_appearanceMenuOpen.store(curPanel == ui::UiPanel::APPEARANCE_MENU, std::memory_order_relaxed);
     g_actorsMenuOpen.store(curPanel == ui::UiPanel::ACTORS_MENU, std::memory_order_relaxed);
+    g_livingWorldMenuOpen.store(curPanel == ui::UiPanel::LIVING_WORLD_MENU, std::memory_order_relaxed);
     hooks::kb_filter::FilterMode mode = hooks::kb_filter::FilterMode::None;
     const bool blindNav = g_ui.isBlindSceneNavActive();
     if (menuOpen || blindNav) {
@@ -1056,13 +1077,70 @@ static void tickAutoSkeletonDump(ULONGLONG nowMs) {
 }
 
 // ============================================================================
+//  Block 5 Living World Helpers (Romance Key, Location Pref, OEquip Sync)
+// ============================================================================
+static std::string makeNpcKeyForPed(Ped ped, const std::string& customName = {}) {
+    const uint64_t model = nat::doesEntityExist(ped) ? nat::getEntityModel(ped) : 0ULL;
+    return RomanceEconomyStore::makeNpcKey(model, customName);
+}
+
+static std::string makeNpcDisplayName(bool isFemale, const std::string& customName = {}) {
+    if (!customName.empty()) return customName;
+    const bool ru = (i18n::getLang() == i18n::Lang::RU);
+    return isFemale ? (ru ? "Партнёр (Ж)" : "Partner (F)")
+                    : (ru ? "Партнёр (М)" : "Partner (M)");
+}
+
+static void applyPreferredLocationFurniture(ServiceLocationPref pref, Ped leadPed) {
+    if (!nat::doesEntityExist(leadPed)) return;
+    if (pref == ServiceLocationPref::CurrentSpot) {
+        g_hasSelectedFurniture = false;
+        g_selectedFurniture    = FurnitureSpot{};
+        return;
+    }
+    const float scanR = std::max(g_cfg.furnitureSearchRadius, 12.0f);
+    g_scannedFurniture = FurnitureScanner::scanNearby(leadPed, scanR);
+    for (const FurnitureSpot& fs : g_scannedFurniture) {
+        if (!fs.valid || fs.type == "none") continue;
+        if (pref == ServiceLocationPref::Vehicle && fs.isVehicle) {
+            g_selectedFurniture    = fs;
+            g_hasSelectedFurniture = true;
+            return;
+        }
+        if (pref == ServiceLocationPref::NearestBed &&
+            (fs.type == "bed" || fs.type == "bench" || fs.type == "chair")) {
+            g_selectedFurniture    = fs;
+            g_hasSelectedFurniture = true;
+            return;
+        }
+    }
+}
+
+static void syncMainThreadEquipProps(const SceneNode* node) {
+    if (!g_thread.isActive()) return;
+    std::vector<Ped>  peds;
+    std::vector<bool> females;
+    const auto& acts = g_thread.actors();
+    peds.reserve(acts.size());
+    females.reserve(acts.size());
+    for (const auto& a : acts) {
+        peds.push_back(a.ped);
+        females.push_back(a.isFemale);
+    }
+    g_equipProps.syncForSceneNode(
+        node, peds, females,
+        g_cfg.enableAutoStrapon, g_cfg.enableSceneProps,
+        [](Ped p, bool active) { g_skelMgr.setActorStraponActive(p, active); });
+}
+
+// ============================================================================
 //  OStimThread Integration Callbacks
 // ============================================================================
-static ThreadCallbacks makeThreadCallbacks() {
+static ThreadCallbacks makeThreadCallbacks(uint8_t threadGroupId = 0) {
     ThreadCallbacks cb{};
 
-    cb.onPlayAnim = [](int actorSlot, Ped ped, const std::string& animStem,
-                       float phaseSec, float speed, bool looping, bool crossfade) {
+    cb.onPlayAnim = [threadGroupId](int actorSlot, Ped ped, const std::string& animStem,
+                                    float phaseSec, float speed, bool looping, bool crossfade) {
         if (!ensurePoseHookReady()) return;
         std::shared_ptr<const OAnimClip> clip = g_animCache.get(animStem);
         if (!clip) {
@@ -1070,23 +1148,29 @@ static ThreadCallbacks makeThreadCallbacks() {
             static std::shared_ptr<const OAnimClip> s_fallback = OAnimClip::makeBuiltinTestPose();
             clip = s_fallback;
         }
-        const SceneNode* node = g_thread.currentNode();
-        const contacts::Track* track = node ? contacts::find(node->id, g_thread.speedIndex()) : nullptr;
-        if (!g_skelMgr.setActorAnim(actorSlot, ped, clip, phaseSec, speed, looping, crossfade, track)) {
-            logf("WARN: setActorAnim failed for slot=%d clip=%s", actorSlot, animStem.c_str());
+        const contacts::Track* track = nullptr;
+        if (threadGroupId == 0) {
+            const SceneNode* node = g_thread.currentNode();
+            track = node ? contacts::find(node->id, g_thread.speedIndex()) : nullptr;
+        }
+        if (!g_skelMgr.setActorAnim(actorSlot, ped, clip, phaseSec, speed, looping, crossfade, track, threadGroupId)) {
+            logf("WARN: setActorAnim failed for grp=%u slot=%d clip=%s",
+                 static_cast<unsigned>(threadGroupId), actorSlot, animStem.c_str());
         }
     };
 
-    cb.onSetPlaybackSpeed = [](float playbackSpeed) {
-        g_skelMgr.setAllActorsSpeed(playbackSpeed);
+    cb.onSetPlaybackSpeed = [threadGroupId](float playbackSpeed) {
+        g_skelMgr.setThreadActorsSpeed(threadGroupId, playbackSpeed);
     };
 
-    cb.onReleaseAnim = [](Ped ped) {
-        const auto& actors = g_thread.actors();
-        for (int i = 0; i < static_cast<int>(actors.size()) && i < face_driver::kMaxActors; ++i) {
-            if (actors[static_cast<size_t>(i)].ped == ped) {
-                face_driver::clearActor(i);
-                break;
+    cb.onReleaseAnim = [threadGroupId](Ped ped) {
+        if (threadGroupId == 0) {
+            const auto& actors = g_thread.actors();
+            for (int i = 0; i < static_cast<int>(actors.size()) && i < face_driver::kMaxActors; ++i) {
+                if (actors[static_cast<size_t>(i)].ped == ped) {
+                    face_driver::clearActor(i);
+                    break;
+                }
             }
         }
         g_skelMgr.clearActor(ped);
@@ -1095,10 +1179,10 @@ static ThreadCallbacks makeThreadCallbacks() {
     };
 
     static bool s_vpUndressWarnedThisScene = false;
-    cb.onUndress = [](Ped ped, uint32_t stripMask, bool fullStrip,
-                      const FemaleAppearance& femApp, const MaleAppearance& maleApp) {
+    cb.onUndress = [threadGroupId](Ped ped, uint32_t stripMask, bool fullStrip,
+                                   const FemaleAppearance& femApp, const MaleAppearance& maleApp) {
         if (!g_cfg.autoUndress && !g_cfg.undressAtStart && !g_manualUndressOverride) return;
-        if (vicepeds::isCustomPed(ped)) {
+        if (threadGroupId == 0 && vicepeds::isCustomPed(ped)) {
             if (g_manualUndressOverride || !s_vpUndressWarnedThisScene) {
                 s_vpUndressWarnedThisScene = true;
                 const char* msg = (i18n::getLang() == i18n::Lang::RU)
@@ -1174,8 +1258,22 @@ static ThreadCallbacks makeThreadCallbacks() {
         return applyPedAppearanceLive(ped, isFemale, isPlayer, femApp, maleApp);
     };
 
-    cb.onFacialUpdate = [](Ped ped, const std::string& exprName, float excitement,
-                           float speed, float lookPitch, float lookYaw) {
+    cb.onFacialUpdate = [threadGroupId](Ped ped, const std::string& exprName, float excitement,
+                                        float speed, float lookPitch, float lookYaw) {
+        if (threadGroupId != 0) {
+            // Lightweight facial update for autonomous background NPC scenes (never collides with main FaceEngine slots)
+            if (!g_cfg.enableFacial) return;
+            const float normSpd = std::clamp((speed - 0.5f) / 2.5f, 0.0f, 1.0f);
+            const FacialPoseOut fp = g_facial.updateActor(
+                ped, 0.05f, exprName, "", 0.0f,
+                excitement, normSpd, lookPitch, lookYaw, false, false,
+                0.0f, nullptr, vicepeds::isPedFemaleSmart(ped), false, 1.0f, -1.0f);
+            g_skelMgr.setActorFacial(ped, fp.jawOpen, fp.eyePitch, fp.eyeYaw, fp.blink, fp.brow,
+                                     fp.tongueOut, false, 0.0f, false, false,
+                                     skel::PenisTargetMode::None, false,
+                                     excitement * 0.01f, 1.0f, false, false, false, true);
+            return;
+        }
         const auto& actorsEarly = g_thread.actors();
         const ThreadActorState* actEarly = nullptr;
         for (const auto& a : actorsEarly) {
@@ -1367,9 +1465,9 @@ static ThreadCallbacks makeThreadCallbacks() {
                                  eyeGazeActive, lowerUndressed);
     };
 
-    cb.onPlaySound = [](const std::string& category, Vector3 pos, bool isFemale) {
-        // Trigger brief facial reaction & FaceEngine vocal pulse on the exact speaking actor
-        if (g_cfg.enableFacial &&
+    cb.onPlaySound = [threadGroupId](const std::string& category, Vector3 pos, bool isFemale) {
+        // Trigger brief facial reaction & FaceEngine vocal pulse on the exact speaking actor (main thread only)
+        if (threadGroupId == 0 && g_cfg.enableFacial &&
             (category == "moan" || category == "moan_muffled" || category == "spank" ||
              category == "climax" || category == "kiss" || category == "laugh")) {
             const auto& actors = g_thread.actors();
@@ -1471,11 +1569,12 @@ static ThreadCallbacks makeThreadCallbacks() {
         g_skelMgr.setActorSceneTransform(ped, offX, offY, offZ, yawRad);
     };
 
-    cb.onQuerySceneMinBodyZ = [](float& outMinZ) -> bool {
-        return skel::querySceneMinBodyZ(outMinZ);
+    cb.onQuerySceneMinBodyZ = [threadGroupId](float& outMinZ) -> bool {
+        return skel::querySceneMinBodyZ(outMinZ, threadGroupId);
     };
 
-    cb.onUpdateHairFloors = [](const ActorFloorDef* floors, int count) {
+    cb.onUpdateHairFloors = [threadGroupId](const ActorFloorDef* floors, int count) {
+        if (threadGroupId != 0) return;
         if (!floors || count <= 0) {
             g_skelMgr.clearHairFloors();
             return;
@@ -1505,6 +1604,25 @@ static ThreadCallbacks makeThreadCallbacks() {
             nat::deletePed(&ped);
         }
     };
+
+    if (threadGroupId == 0) {
+        cb.onNodeEntered = [](const SceneNode* node) {
+            syncMainThreadEquipProps(node);
+            if (g_cfg.enablePrivateArchive && node) {
+                const std::string title = node->displayName.empty() ? node->id : node->displayName;
+                g_archive.recordSceneUsage(title, g_thread.furniture().type);
+            }
+        };
+
+        cb.onClimax = [](int /*actorIdx*/, Ped /*ped*/, const std::string& actorName) {
+            if (g_cfg.enablePrivateArchive && g_cfg.archiveAutoScreenshot && !g_cfg.dataDir.empty()) {
+                std::string shotPath;
+                if (g_archive.captureMemoryScreenshot(g_cfg.dataDir, actorName, shotPath)) {
+                    g_lastEncounterShotPath = shotPath;
+                }
+            }
+        };
+    }
 
     return cb;
 }
@@ -1747,6 +1865,55 @@ static cine_math::ShotContext buildCineShotContext() {
 }
 
 static void stopActiveScene(bool redress) {
+    const bool wasAftercare = g_aftercare.isActive();
+    std::vector<Ped> releasedPeds;
+
+    if (g_thread.isActive()) {
+        const auto& acts        = g_thread.actors();
+        const int   actorCount  = static_cast<int>(acts.size());
+        const float elapsedSec  = g_thread.sceneElapsedSec();
+        const int   climaxes    = g_thread.totalClimaxCount();
+        const std::string furnT = g_thread.furniture().type;
+        const std::string sceneT = g_thread.currentNode()
+                                       ? (g_thread.currentNode()->displayName.empty()
+                                              ? g_thread.currentNode()->id
+                                              : g_thread.currentNode()->displayName)
+                                       : std::string("Unknown");
+
+        std::vector<std::string> partnerNames;
+        for (const auto& a : acts) {
+            if (a.ped.valid()) releasedPeds.push_back(a.ped);
+            if (!a.isPlayer) {
+                partnerNames.push_back(a.name);
+                if (g_cfg.enableRomanceSystem && elapsedSec >= 3.0f) {
+                    const std::string key = makeNpcKeyForPed(a.ped, a.name);
+                    g_romance.recordEncounter(key, a.name, a.isFemale, climaxes, elapsedSec);
+                }
+            }
+        }
+
+        if (g_romance.hasActiveContract()) {
+            std::string contractMsg;
+            g_romance.completeActiveContract(climaxes, elapsedSec, &contractMsg);
+            if (!contractMsg.empty()) {
+                setBanner(contractMsg, 4000ULL, true);
+            }
+        }
+        g_romance.saveIfDirty();
+
+        if (g_cfg.enablePrivateArchive && elapsedSec >= 2.0f) {
+            g_archive.recordCompletedEncounter(partnerNames, sceneT, furnT, actorCount,
+                                               static_cast<int>(elapsedSec), climaxes,
+                                               g_lastEncounterShotPath);
+            g_archive.saveIfDirty();
+        }
+        g_lastEncounterShotPath.clear();
+    }
+
+    g_equipProps.clearAll([](Ped p, bool active) { g_skelMgr.setActorStraponActive(p, active); });
+    g_vehSusp.reset();
+    g_social.clearAll();
+
     if (g_freeCam.isActive()) {
         g_freeCam.disable();
         g_freeCamActive.store(false, std::memory_order_relaxed);
@@ -1765,6 +1932,11 @@ static void stopActiveScene(bool redress) {
     if (g_thread.isActive()) {
         g_thread.stop(redress);
     }
+    if (wasAftercare) {
+        g_aftercare.applyPostReleaseScenario(releasedPeds);
+    }
+    g_aftercare.reset();
+
     restoreHiddenPlayer(true);
     restoreHiddenSceneNpcs();
     nat::hidePedWeaponForCutscene(nat::playerPedId(), false);
@@ -1772,7 +1944,8 @@ static void stopActiveScene(bool redress) {
         nat::setScriptedSceneMode(false);
         g_scriptedSceneCamMode = false;
     }
-    g_skelMgr.clearAll();
+    // Clear ONLY thread group 0 so parallel background ONights threads (groups 1..3) keep running!
+    g_skelMgr.clearThreadActors(0);
     g_facial.clearAll();
     g_exprDirector.clearAll();
     g_audio.stopAll();
@@ -1783,6 +1956,30 @@ static void stopActiveScene(bool redress) {
     g_ui.closeMenu();
     syncKbFilterMode();
     g_viewDirty = true;
+}
+
+static void requestEndActiveScene() {
+    if (!g_thread.isActive()) return;
+    if (g_aftercare.isActive()) {
+        g_aftercare.skip();
+        stopActiveScene(g_cfg.redressOnEnd);
+        return;
+    }
+    if (g_cfg.enableAftercare) {
+        const auto reqMode = static_cast<AftercareMode>(std::clamp(g_cfg.aftercareMode, 0, 4));
+        if (g_aftercare.begin(g_thread, g_graph, reqMode, g_cfg.aftercareDurationSec, g_cfg.redressOnEnd)) {
+            const bool ru = (i18n::getLang() == i18n::Lang::RU);
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          ru ? "Завершение: %s (нажмите End ещё раз для пропуска)"
+                             : "Aftercare: %s (press End again to skip)",
+                          AftercareEngine::modeLabel(g_aftercare.resolvedMode()));
+            setBanner(msg, 3500ULL, false);
+            g_viewDirty = true;
+            return;
+        }
+    }
+    stopActiveScene(g_cfg.redressOnEnd);
 }
 
 static void publishUiViewState();
@@ -2055,6 +2252,10 @@ static void applyAllConfigToEngines() {
     i18n::applyConfigLanguage(g_cfg.language);
     g_keys.loadFrom(g_cfg);
     g_thread.applyConfig(g_cfg);
+    g_multiThread.applyConfig(g_cfg);
+    if (g_thread.isActive()) {
+        syncMainThreadEquipProps(g_thread.currentNode());
+    }
     g_audio.setMuted(!g_cfg.enableAudio);
     g_audio.setVolume(g_cfg.audioVolume);
     g_audio.setMoanVolume(g_cfg.moanVolume);
@@ -2196,7 +2397,7 @@ static void processUiCommands() {
             }
 
             case ui::UiCommandType::END_SCENE:
-                stopActiveScene(g_cfg.redressOnEnd);
+                requestEndActiveScene();
                 break;
 
             case ui::UiCommandType::NAVIGATE_SCENE: {
@@ -2577,6 +2778,27 @@ static void processUiCommands() {
                 g_cfg.showExcitementBars          = p.showExcitementBars;
                 g_cfg.matchBarColorToGender       = p.matchBarColorToGender;
                 g_cfg.showKeyHints                = p.showKeyHints;
+
+                // Living World (Block 5)
+                g_cfg.enableBgNpcScenes       = p.enableBgNpcScenes;
+                g_cfg.bgNpcMaxThreads         = std::clamp(p.bgNpcMaxThreads, 1, 3);
+                g_cfg.bgNpcSpawnIntervalSec   = std::clamp(p.bgNpcSpawnIntervalSec, 10.0f, 300.0f);
+                g_cfg.bgNpcSearchRadius       = std::clamp(p.bgNpcSearchRadius, 8.0f, 45.0f);
+                g_cfg.enableSocialReactions   = p.enableSocialReactions;
+                g_cfg.privateMode             = p.privateMode;
+                g_cfg.enablePoliceCrime       = p.enablePoliceCrime;
+                g_cfg.publicFineAmount        = std::clamp(p.publicFineAmount, 0, 5000);
+                g_cfg.enableAftercare         = p.enableAftercare;
+                g_cfg.aftercareMode           = std::clamp(p.aftercareMode, 0, 4);
+                g_cfg.aftercareDurationSec    = std::clamp(p.aftercareDurationSec, 2.5f, 30.0f);
+                g_cfg.enableRomanceSystem     = p.enableRomanceSystem;
+                g_cfg.enableEconomyServices   = p.enableEconomyServices;
+                g_cfg.enablePrivateArchive    = p.enablePrivateArchive;
+                g_cfg.archiveAutoScreenshot   = p.archiveAutoScreenshot;
+                g_cfg.enableAutoStrapon       = p.enableAutoStrapon;
+                g_cfg.enableSceneProps        = p.enableSceneProps;
+                g_cfg.enableVehicleRocking    = p.enableVehicleRocking;
+                g_cfg.vehicleRockingStrength  = std::clamp(p.vehicleRockingStrength, 0.0f, 2.0f);
 
                 // Keybinds (KEYBINDS_MENU) — copy then refresh the lock-free atomics used by onKey/kb_filter
                 g_cfg.keyMenuStart    = p.keyMenuStart;
@@ -3244,6 +3466,262 @@ static void processUiCommands() {
                 break;
             }
 
+            // ---- Block 5: Living World Commands ----
+            case ui::UiCommandType::SPAWN_BG_SCENE: {
+                if (!ensurePoseHookReady()) {
+                    setBanner(i18n::tr(i18n::Str::MsgPoseHookErr), 3000ULL, true);
+                    break;
+                }
+                std::vector<Ped> excluded;
+                if (g_thread.isActive()) {
+                    for (const auto& a : g_thread.actors()) excluded.push_back(a.ped);
+                }
+                std::string reason;
+                const bool ok = g_multiThread.spawnNearbyBgScene(
+                    nat::playerPedId(),
+                    g_thread.isActive() ? g_thread.actorCount() : 0,
+                    excluded, g_graph, g_alignDB,
+                    [](uint8_t grp) { return makeThreadCallbacks(grp); },
+                    &reason);
+                const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                if (ok) {
+                    setBanner(ru ? "Запущена фоновая NPC-сцена" : "Background NPC scene spawned", 2800ULL, true);
+                } else {
+                    setBanner(reason.empty() ? (ru ? "Не удалось запустить фоновую сцену" : "Could not spawn bg scene") : reason,
+                              3000ULL, true);
+                }
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::JOIN_BG_SCENE: {
+                BgJoinPayload payload{};
+                if (!g_multiThread.prepareJoinBgThread(cmd.intValue, payload)) {
+                    setBanner((i18n::getLang() == i18n::Lang::RU) ? "Фоновая сцена уже завершена" : "Background scene no longer active",
+                              2500ULL, false);
+                    g_viewDirty = true;
+                    break;
+                }
+                if (g_thread.isActive()) {
+                    stopActiveScene(false);
+                }
+                const Ped playerPed = nat::playerPedId();
+                std::vector<Ped> peds;
+                if (safety::isAdultLivingHumanPed(playerPed)) {
+                    peds.push_back(playerPed);
+                }
+                for (const Ped& p : payload.actors) {
+                    if (static_cast<int>(peds.size()) < skel::kMaxActors && safety::isAdultLivingHumanPed(p)) {
+                        peds.push_back(p);
+                    }
+                }
+                if (payload.furniture.valid) {
+                    g_selectedFurniture    = payload.furniture;
+                    g_hasSelectedFurniture = true;
+                }
+                if (startSceneWithPeds(std::move(peds), nullptr, false)) {
+                    setBanner((i18n::getLang() == i18n::Lang::RU) ? "Вы присоединились к сцене NPC!" : "Joined NPC scene!",
+                              3000ULL, true);
+                }
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::STOP_BG_SCENE:
+                g_multiThread.stopThread(cmd.intValue, g_cfg.redressOnEnd);
+                setBanner((i18n::getLang() == i18n::Lang::RU) ? "Фоновая сцена остановлена" : "Background scene stopped",
+                          2200ULL, false);
+                g_viewDirty = true;
+                break;
+
+            case ui::UiCommandType::STOP_ALL_BG_SCENES:
+                g_multiThread.stopAll(g_cfg.redressOnEnd);
+                setBanner((i18n::getLang() == i18n::Lang::RU) ? "Все фоновые сцены остановлены" : "All background scenes stopped",
+                          2400ULL, false);
+                g_viewDirty = true;
+                break;
+
+            case ui::UiCommandType::TOGGLE_PRIVATE_MODE:
+                g_cfg.privateMode = !g_cfg.privateMode;
+                if (g_cfg.privateMode) {
+                    g_social.clearAll();
+                }
+                g_cfg.saveToIni();
+                setBanner(g_cfg.privateMode
+                              ? ((i18n::getLang() == i18n::Lang::RU) ? "Приватный режим ВКЛ (прохожие игнорируют)" : "Private Mode ON (Bystanders ignored)")
+                              : ((i18n::getLang() == i18n::Lang::RU) ? "Приватный режим ВЫКЛ (реакции активны)" : "Private Mode OFF (Bystanders react)"),
+                          2800ULL, true);
+                g_viewDirty = true;
+                break;
+
+            case ui::UiCommandType::ROMANCE_FLIRT: {
+                refreshNearestAdultNpc(g_cfg.npcSearchRadius);
+                if (!g_hasNearestNpc || !nat::doesEntityExist(g_nearestNpc)) {
+                    setBanner((i18n::getLang() == i18n::Lang::RU) ? "Нет взрослого NPC рядом" : "No adult NPC nearby", 2500ULL, false);
+                    break;
+                }
+                const std::string key  = makeNpcKeyForPed(g_nearestNpc);
+                const std::string name = makeNpcDisplayName(g_nearestNpcFemale);
+                const auto res = g_romance.flirt(key, name, g_nearestNpcFemale);
+                g_romance.saveIfDirty();
+                setBanner(res.message, 3000ULL, true);
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::ROMANCE_GIFT: {
+                refreshNearestAdultNpc(g_cfg.npcSearchRadius);
+                if (!g_hasNearestNpc || !nat::doesEntityExist(g_nearestNpc)) {
+                    setBanner((i18n::getLang() == i18n::Lang::RU) ? "Нет взрослого NPC рядом" : "No adult NPC nearby", 2500ULL, false);
+                    break;
+                }
+                const std::string key  = makeNpcKeyForPed(g_nearestNpc);
+                const std::string name = makeNpcDisplayName(g_nearestNpcFemale);
+                const auto res = g_romance.giveGift(key, name, g_nearestNpcFemale);
+                g_romance.saveIfDirty();
+                setBanner(res.message, 3000ULL, true);
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::ROMANCE_INVITE: {
+                if (g_thread.isActive()) break;
+                refreshNearestAdultNpc(g_cfg.npcSearchRadius);
+                const Ped playerPed = nat::playerPedId();
+                if (!g_hasNearestNpc || !safety::isAdultLivingHumanPed(g_nearestNpc) || !safety::isAdultLivingHumanPed(playerPed)) {
+                    setBanner((i18n::getLang() == i18n::Lang::RU) ? "Нет взрослого NPC рядом" : "No adult NPC nearby", 2500ULL, false);
+                    break;
+                }
+                const std::string key  = makeNpcKeyForPed(g_nearestNpc);
+                const std::string name = makeNpcDisplayName(g_nearestNpcFemale);
+                const auto res = g_romance.evaluateRomanticInvite(key, name, g_nearestNpcFemale, !g_cfg.enableRomanceSystem);
+                setBanner(res.message, 3000ULL, true);
+                if (res.accepted) {
+                    applyPreferredLocationFurniture(static_cast<ServiceLocationPref>(std::clamp(cmd.intValue, 0, 2)), playerPed);
+                    startSceneWithPeds({playerPed, g_nearestNpc}, nullptr, false);
+                }
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::SERVICE_HIRE_NPC: {
+                if (g_thread.isActive()) break;
+                if (!g_cfg.enableEconomyServices) {
+                    setBanner((i18n::getLang() == i18n::Lang::RU) ? "Экономика услуг отключена в настройках" : "Escort economy disabled in Settings", 2600ULL, false);
+                    break;
+                }
+                refreshNearestAdultNpc(g_cfg.npcSearchRadius);
+                const Ped playerPed = nat::playerPedId();
+                if (!g_hasNearestNpc || !safety::isAdultLivingHumanPed(g_nearestNpc) || !safety::isAdultLivingHumanPed(playerPed)) {
+                    setBanner((i18n::getLang() == i18n::Lang::RU) ? "Нет взрослого NPC рядом" : "No adult NPC nearby", 2500ULL, false);
+                    break;
+                }
+                const auto locPref     = static_cast<ServiceLocationPref>(std::clamp(cmd.intValue, 0, 2));
+                const std::string key  = makeNpcKeyForPed(g_nearestNpc);
+                const std::string name = makeNpcDisplayName(g_nearestNpcFemale);
+                const auto res = g_romance.startHireContract(key, name, g_nearestNpcFemale, locPref);
+                setBanner(res.message, 3200ULL, true);
+                if (res.accepted) {
+                    applyPreferredLocationFurniture(locPref, playerPed);
+                    if (!startSceneWithPeds({playerPed, g_nearestNpc}, nullptr, false)) {
+                        g_romance.cancelActiveContract();
+                    }
+                    g_romance.saveIfDirty();
+                }
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::SERVICE_WORK_ESCORT: {
+                if (g_thread.isActive()) break;
+                if (!g_cfg.enableEconomyServices) {
+                    setBanner((i18n::getLang() == i18n::Lang::RU) ? "Экономика услуг отключена в настройках" : "Escort economy disabled in Settings", 2600ULL, false);
+                    break;
+                }
+                refreshNearestAdultNpc(g_cfg.npcSearchRadius);
+                const Ped playerPed = nat::playerPedId();
+                if (!g_hasNearestNpc || !safety::isAdultLivingHumanPed(g_nearestNpc) || !safety::isAdultLivingHumanPed(playerPed)) {
+                    setBanner((i18n::getLang() == i18n::Lang::RU) ? "Нет взрослого NPC рядом" : "No adult NPC nearby", 2500ULL, false);
+                    break;
+                }
+                const auto locPref     = static_cast<ServiceLocationPref>(std::clamp(cmd.intValue, 0, 2));
+                const std::string key  = makeNpcKeyForPed(g_nearestNpc);
+                const std::string name = makeNpcDisplayName(g_nearestNpcFemale);
+                const auto res = g_romance.startWorkContract(key, name, g_nearestNpcFemale, locPref);
+                setBanner(res.message, 3200ULL, true);
+                if (res.accepted) {
+                    applyPreferredLocationFurniture(locPref, playerPed);
+                    if (!startSceneWithPeds({playerPed, g_nearestNpc}, nullptr, false)) {
+                        g_romance.cancelActiveContract();
+                    }
+                    g_romance.saveIfDirty();
+                }
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::TOGGLE_ACTOR_STRAPON: {
+                if (!g_thread.isActive()) break;
+                const auto& acts = g_thread.actors();
+                if (cmd.intValue < 0 || cmd.intValue >= static_cast<int>(acts.size())) break;
+                const bool on = g_equipProps.toggleManualStrapon(
+                    acts[static_cast<size_t>(cmd.intValue)].ped, cmd.intValue,
+                    [](Ped p, bool active) { g_skelMgr.setActorStraponActive(p, active); });
+                const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                char msg[96];
+                std::snprintf(msg, sizeof(msg),
+                              ru ? "Страпон Актёр %d: %s" : "Strapon Actor %d: %s",
+                              cmd.intValue + 1, on ? "ON" : "OFF");
+                setBanner(msg, 2400ULL, false);
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::EQUIP_SCENE_PROP: {
+                if (!g_thread.isActive()) break;
+                const auto& acts = g_thread.actors();
+                const int slot = std::clamp(cmd.intValue2, 0, std::max(0, static_cast<int>(acts.size()) - 1));
+                if (acts.empty()) break;
+                const auto kind = static_cast<ScenePropKind>(std::clamp(cmd.intValue, 0, 5));
+                g_equipProps.equipProp(acts[static_cast<size_t>(slot)].ped, slot, kind, true,
+                                       [](Ped p, bool active) { g_skelMgr.setActorStraponActive(p, active); });
+                setBanner((i18n::getLang() == i18n::Lang::RU) ? "Аксессуар экипирован" : "Scene prop equipped", 2200ULL, false);
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::CLEAR_SCENE_PROPS:
+                g_equipProps.clearAll([](Ped p, bool active) { g_skelMgr.setActorStraponActive(p, active); });
+                setBanner((i18n::getLang() == i18n::Lang::RU) ? "Все аксессуары сняты" : "Cleared all scene props", 2200ULL, false);
+                g_viewDirty = true;
+                break;
+
+            case ui::UiCommandType::TAKE_ARCHIVE_SCREENSHOT: {
+                const std::string tag = (g_thread.isActive() && g_thread.currentNode())
+                                            ? g_thread.currentNode()->id
+                                            : std::string("memory");
+                std::string shotPath;
+                const std::string baseDir = !g_cfg.dataDir.empty() ? g_cfg.dataDir : g_dllDir;
+                if (g_archive.captureMemoryScreenshot(baseDir, tag, shotPath)) {
+                    g_lastEncounterShotPath = shotPath;
+                    g_archive.saveIfDirty();
+                    setBanner((i18n::getLang() == i18n::Lang::RU) ? "Скриншот сохранён в архив" : "Memory screenshot saved to archive",
+                              2800ULL, true);
+                } else {
+                    setBanner((i18n::getLang() == i18n::Lang::RU) ? "Не удалось сохранить скриншот" : "Failed to capture screenshot",
+                              2800ULL, false);
+                }
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::SKIP_AFTERCARE:
+                if (g_aftercare.isActive()) {
+                    g_aftercare.skip();
+                    stopActiveScene(g_cfg.redressOnEnd);
+                }
+                break;
+
             default:
                 break;
         }
@@ -3393,6 +3871,90 @@ static void publishUiViewState() {
             v.navItems.push_back(std::move(nv));
         }
     }
+
+    // ---- Block 5: Living World Snapshot ----
+    const Ped curPlayer = nat::playerPedId();
+    const Vector3 pPos = nat::doesEntityExist(curPlayer) ? nat::getEntityCoords(curPlayer) : Vector3{};
+    const auto bgSums = g_multiThread.buildSummaries(pPos);
+    v.bgThreads.reserve(bgSums.size());
+    for (const auto& bs : bgSums) {
+        ui::UiViewState::BgThreadView bv{};
+        bv.index          = bs.index;
+        bv.sceneName      = bs.sceneName;
+        bv.furnitureLabel = bs.furnitureLabel;
+        bv.actorCount     = bs.actorCount;
+        bv.distMeters     = bs.distFromPlayer;
+        v.bgThreads.push_back(std::move(bv));
+    }
+
+    const auto& soc = g_social.status();
+    v.socialIsPublic    = soc.isPublicSpot;
+    v.socialWatching    = soc.watchingCount;
+    v.socialFilming     = soc.filmingCount;
+    v.socialFleeing     = soc.fleeingCount;
+    v.socialWantedStars = soc.wantedLevelApplied;
+
+    const auto acSnap = g_aftercare.snapshot();
+    v.aftercareActive       = acSnap.active;
+    v.aftercareModeLabel    = AftercareEngine::modeLabel(acSnap.resolvedMode);
+    v.aftercareRemainingSec = acSnap.active ? std::max(0.0f, acSnap.durationSec - acSnap.elapsedSec) : 0.0f;
+
+    v.walletCash         = g_romance.walletCash();
+    v.totalEarned        = g_romance.totalEarned();
+    v.totalSpent         = g_romance.totalSpent();
+    v.contractsCompleted = g_romance.contractsCompleted();
+    if (g_hasNearestNpc && nat::doesEntityExist(g_nearestNpc)) {
+        const std::string key = makeNpcKeyForPed(g_nearestNpc);
+        if (const NpcRelationship* rel = g_romance.find(key)) {
+            v.nearestNpcAffinity   = rel->affinity;
+            v.nearestNpcTier       = NpcRelationship::tierName(rel->tier());
+            v.nearestNpcEncounters = rel->encounters;
+        } else {
+            v.nearestNpcAffinity   = 0;
+            v.nearestNpcTier       = NpcRelationship::tierName(RelationshipTier::Stranger);
+            v.nearestNpcEncounters = 0;
+        }
+        v.nearestNpcHirePrice = g_romance.quoteHirePrice(key, ServiceLocationPref::CurrentSpot);
+        v.nearestNpcEscortPay = g_romance.quoteEscortPayout(key, ServiceLocationPref::CurrentSpot);
+    } else {
+        v.nearestNpcTier = "-";
+    }
+    if (g_romance.hasActiveContract()) {
+        const auto& c = g_romance.activeContract();
+        char cbuf[96];
+        std::snprintf(cbuf, sizeof(cbuf), "%s: %s ($%d)",
+                      (c.type == ActiveContractType::HireNpc) ? "Hire" : "Escort",
+                      c.npcName.c_str(), c.agreedCash);
+        v.activeContractLabel = cbuf;
+    }
+
+    const ArchiveSummary arch = g_archive.buildSummary(6);
+    v.archiveTotalScenes   = arch.totalScenes;
+    v.archiveTotalClimaxes = arch.totalClimaxes;
+    v.archiveTotalMinutes  = arch.totalDurationSec / 60;
+    v.archiveShotsCaptured = arch.screenshotsCaptured;
+    v.archiveFavScene      = arch.favoriteScene;
+    v.archiveFavFurniture  = arch.favoriteFurniture;
+    v.archiveFavPartner    = arch.favoritePartner;
+    v.archiveRecentDiary.reserve(arch.recentDiary.size());
+    for (const auto& de : arch.recentDiary) {
+        ui::UiViewState::DiaryRowView dr{};
+        dr.timestamp     = de.timestamp;
+        dr.partners      = de.partners;
+        dr.sceneName     = de.sceneName;
+        dr.furnitureType = de.furnitureType;
+        dr.durationSec   = de.durationSec;
+        dr.climaxes      = de.climaxes;
+        v.archiveRecentDiary.push_back(std::move(dr));
+    }
+
+    v.equippedPropsSummary = g_equipProps.buildEquippedSummary();
+    uint32_t sMask = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (g_equipProps.isStraponActiveForSlot(i)) sMask |= (1u << i);
+    }
+    v.actorStraponMask = sMask;
+    v.sceneOnVehicle   = g_thread.isActive() && g_thread.furniture().isVehicle;
 
     g_ui.setViewState(std::move(v));
 }
@@ -3800,6 +4362,19 @@ static void scriptMain() {
                                                                 : pjoin(g_dllDir, "scene_cast_presets.ini"));
     g_castPresets.load(castPresetsPath);
 
+    // 6a. Load Block 5 persistent stores (Romance/Economy, Private Archive, OEquip prop defs)
+    const std::string romancePath = (!g_cfg.dataDir.empty() ? pjoin(g_cfg.dataDir, "romance_data.ini")
+                                                            : pjoin(g_dllDir, "romance_data.ini"));
+    g_romance.load(romancePath);
+
+    const std::string archivePath = (!g_cfg.dataDir.empty() ? pjoin(g_cfg.dataDir, "private_archive.ini")
+                                                            : pjoin(g_dllDir, "private_archive.ini"));
+    g_archive.load(archivePath);
+
+    const std::string propsPath = (!g_cfg.dataDir.empty() ? pjoin(g_cfg.dataDir, "oequip_props.ini")
+                                                          : pjoin(g_dllDir, "oequip_props.ini"));
+    g_equipProps.loadPropConfig(propsPath);
+
     // 6b. Detect VicePeds custom imported characters (carrier-garment protection + Actors Menu)
     const std::string vpGendersPath = (!g_cfg.dataDir.empty() ? pjoin(g_cfg.dataDir, "vicepeds_genders.ini")
                                                               : pjoin(g_dllDir, "vicepeds_genders.ini"));
@@ -3979,15 +4554,61 @@ static void scriptMain() {
             if (!g_thread.isActive()) {
                 // Scene stopped internally (e.g., an actor died/despawned)
                 stopActiveScene(g_cfg.redressOnEnd);
-            } else if (g_playerHiddenForScene) {
-                const Ped player = nat::playerPedId();
-                if (nat::doesEntityExist(player)) {
-                    nat::setEntityVisible(player, false);
-                    nat::freezeEntityPosition(player, true);
-                    nat::setEntityCollision(player, false, false, false);
-                    nat::setEntityCoords(player, g_thread.anchorPos(), false, false, false, false, -1.0f);
+            } else {
+                // Block 5 #13: Post-Scene Aftercare countdown & gentle delayed redress
+                if (g_aftercare.tick(dtSec, g_thread)) {
+                    stopActiveScene(g_cfg.redressOnEnd);
+                }
+                if (g_thread.isActive() && g_playerHiddenForScene) {
+                    const Ped player = nat::playerPedId();
+                    if (nat::doesEntityExist(player)) {
+                        nat::setEntityVisible(player, false);
+                        nat::freezeEntityPosition(player, true);
+                        nat::setEntityCollision(player, false, false, false);
+                        nat::setEntityCoords(player, g_thread.anchorPos(), false, false, false, false, -1.0f);
+                    }
                 }
             }
+        } else if (g_multiThread.activeCount() > 0) {
+            g_skelMgr.syncActorSkeletons();
+        }
+
+        // ---- 4a. Block 5 Living World ticks (Vehicle Suspension, Multi-Thread ONights, Social/OCrime) ----
+        {
+            const Ped lwPlayer = nat::playerPedId();
+            if (g_thread.isActive() && g_cfg.enableVehicleRocking && g_thread.furniture().isVehicle) {
+                const auto& furn = g_thread.furniture();
+                g_vehSusp.tick(furn.entity, dtSec, g_thread.phaseSec(), g_thread.playbackSpeed(),
+                               g_thread.isAnyActorClimaxing(), g_cfg.vehicleRockingStrength, furn.vehicleZone);
+            } else {
+                g_vehSusp.reset();
+            }
+
+            std::vector<Ped> mainActors;
+            if (g_thread.isActive()) {
+                for (const auto& a : g_thread.actors()) mainActors.push_back(a.ped);
+            }
+            g_multiThread.tick(dtSec, lwPlayer,
+                               g_thread.isActive() ? g_thread.actorCount() : 0,
+                               mainActors, g_graph, g_alignDB,
+                               [](uint8_t grp) { return makeThreadCallbacks(grp); });
+
+            std::vector<Ped> allSceneActors = mainActors;
+            const auto bgPeds = g_multiThread.collectAllBgActors();
+            allSceneActors.insert(allSceneActors.end(), bgPeds.begin(), bgPeds.end());
+            const bool isSexualNow = g_thread.isActive() && g_thread.currentNode() &&
+                                     g_graph.isNodeSexual(*g_thread.currentNode());
+            g_social.tick(
+                dtSec, g_thread.isActive(), isSexualNow,
+                g_thread.isActive() ? g_thread.anchorPos() : Vector3{},
+                lwPlayer, allSceneActors, g_cfg,
+                [](int fine, int /*stars*/) {
+                    if (fine > 0) {
+                        g_romance.applyFine(fine);
+                        g_romance.saveIfDirty();
+                    }
+                },
+                [](const std::string& msg) { setBanner(msg, 4200ULL, true); });
         }
 
 #ifdef OSTIM_DIAG
@@ -4205,7 +4826,8 @@ static void scriptMain() {
             const bool allowQE = !menuOpen || (curPanel != ui::UiPanel::SEARCH_MENU &&
                                                curPanel != ui::UiPanel::SETTINGS_MENU &&
                                                curPanel != ui::UiPanel::APPEARANCE_MENU &&
-                                               curPanel != ui::UiPanel::ACTORS_MENU);
+                                               curPanel != ui::UiPanel::ACTORS_MENU &&
+                                               curPanel != ui::UiPanel::LIVING_WORLD_MENU);
             g_freeCam.tick(dtSec, camCenter, /*allowLookInput=*/true,
                            /*allowMoveInput=*/!typingOrRebind,
                            /*allowArrowLook=*/!menuOpen, allowQE, camHookActive);
@@ -4302,8 +4924,10 @@ static void scriptMain() {
         tickDonorPins();
         tickUndressDiag();  // TEMPORARY DIAGNOSTICS
 
-        // ---- 8. Refresh nearby NPC distance & count while START_MENU is open ----
-        if (!g_thread.isActive() && g_ui.currentPanel() == ui::UiPanel::START_MENU &&
+        // ---- 8. Refresh nearby NPC distance & count while START_MENU or LIVING_WORLD_MENU is open ----
+        if (!g_thread.isActive() &&
+            (g_ui.currentPanel() == ui::UiPanel::START_MENU ||
+             g_ui.currentPanel() == ui::UiPanel::LIVING_WORLD_MENU) &&
             (nowMs - lastNpcScanMs) >= 500ULL) {
             refreshNearestAdultNpc(g_cfg.npcSearchRadius);
             lastNpcScanMs = nowMs;
@@ -4321,6 +4945,13 @@ static void scriptMain() {
 
     // Graceful fiber-side cleanup if loop exits before DLL_PROCESS_DETACH
     stopActiveScene(g_cfg.redressOnEnd);
+    g_multiThread.stopAll(g_cfg.redressOnEnd);
+    g_equipProps.clearAll([](Ped p, bool active) { g_skelMgr.setActorStraponActive(p, active); });
+    g_social.clearAll();
+    g_vehSusp.reset();
+    g_skelMgr.clearAll();
+    g_romance.saveIfDirty();
+    g_archive.saveIfDirty();
     if (g_scriptedSceneCamMode) {
         nat::setScriptedSceneMode(false);
         g_scriptedSceneCamMode = false;

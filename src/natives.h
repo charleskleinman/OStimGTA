@@ -162,6 +162,27 @@ constexpr uint64_t CLEAR_PED_DAMAGE_DECAL_BY_ZONE_VI     = swapInvertHash(0x523C
 constexpr uint64_t SET_PED_HEAD_OVERLAY_VI               = swapInvertHash(0x48F44967FA05CC1Eull);
 constexpr uint64_t SET_PED_HEAD_OVERLAY_COLOR_VI         = swapInvertHash(0x497BF74A7B9CB952ull);
 
+// ---- Living World / Block 5 Optional Natives (all strictly guarded by nativeExists) ----
+// Hash-proven GTA V -> GTA VI transform (swap 32-bit halves + bitwise NOT).
+constexpr uint64_t IS_ENTITY_A_VEHICLE                   = 0x591AA8A19538FFC0ull;  // GTA V 0x6AC7003FA6E5575E
+constexpr uint64_t IS_ENTITY_AN_OBJECT                   = 0xF05356B172973702ull;  // GTA V 0x8D68C8FD0FACA94E
+constexpr uint64_t APPLY_FORCE_TO_ENTITY                 = 0x9EC1D2E73A097416ull;  // GTA V 0xC5F68BE9613E2D18
+constexpr uint64_t ATTACH_ENTITY_TO_ENTITY               = 0x54F86920946442C7ull;  // GTA V 0x6B9BBD38AB0796DF
+constexpr uint64_t DETACH_ENTITY                         = 0x0F9EC0A269E53AB4ull;  // GTA V 0x961AC54BF0613F5D
+constexpr uint64_t DELETE_OBJECT                         = 0x199CB460AC61F51Cull;  // GTA V 0x539E0AE3E6634B9F
+constexpr uint64_t GET_VEHICLE_PED_IS_IN                 = 0x0165B8EC656EED5Full;  // GTA V 0x9A9112A0FE9A4713
+constexpr uint64_t GET_PED_BONE_INDEX                    = 0x41A551CEC0BD72F7ull;  // GTA V 0x3F428D08BE5AAE31
+constexpr uint64_t TASK_TURN_PED_TO_FACE_COORD           = 0xF53C7A8EE2256CF5ull;  // GTA V 0x1DDA930A0AC38571
+constexpr uint64_t TASK_SMART_FLEE_COORD                 = 0x163C9A2A6BA780E8ull;  // GTA V 0x94587F17E9C365D5
+constexpr uint64_t TASK_START_SCENARIO_IN_PLACE          = 0xA00FD426EBD5FDBDull;  // GTA V 0x142A02425FF02BD9
+constexpr uint64_t TASK_LOOK_AT_COORD                    = 0xA6B0868C905B99EDull;  // GTA V 0x6FA46612594F7973
+constexpr uint64_t PLAYER_ID                             = 0xFC2F1F29B079BB50ull;  // GTA V 0x4F8644AF03D0E0D6
+constexpr uint64_t GET_PLAYER_WANTED_LEVEL               = 0x73170ED21D71AB87ull;  // GTA V 0xE28E54788CE8F12D
+constexpr uint64_t SET_PLAYER_WANTED_LEVEL               = 0xB10825A4C600E639ull;  // GTA V 0x39FF19C64EF7DA5B
+constexpr uint64_t SET_PLAYER_WANTED_LEVEL_NOW           = 0x680032901F582E1Bull;  // GTA V 0xE0A7D1E497FFCD6F
+constexpr uint64_t GET_INTERIOR_FROM_ENTITY              = 0xBF8E5944DEF845AFull;  // GTA V 0x2107BA504071A6BB
+constexpr uint64_t GET_CLOCK_HOURS                       = 0x4B2DF480DADDC359ull;  // GTA V 0x25223CA6B4D20B7F
+
 }  // namespace nid
 
 // ============================================================================
@@ -862,6 +883,129 @@ inline bool getCurrentLanguageSafe(uint32_t& outVal) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// ---- Living World / Block 5 Guarded Wrappers ----
+inline bool isEntityAVehicle(Entity e) {
+    if (!e.valid() || !nativeExists(nid::IS_ENTITY_A_VEHICLE)) return false;
+    return vh::invoke<BOOL>(nid::IS_ENTITY_A_VEHICLE, e) != FALSE;
+}
+
+inline bool isEntityAnObject(Entity e) {
+    if (!e.valid() || !nativeExists(nid::IS_ENTITY_AN_OBJECT)) return false;
+    return vh::invoke<BOOL>(nid::IS_ENTITY_AN_OBJECT, e) != FALSE;
+}
+
+inline Vehicle getVehiclePedIsIn(Ped ped, bool lastVehicle = true) {
+    if (!ped.valid() || !nativeExists(nid::GET_VEHICLE_PED_IS_IN)) return Vehicle{};
+    return vh::invoke<Vehicle>(nid::GET_VEHICLE_PED_IS_IN, ped, lastVehicle ? TRUE : FALSE);
+}
+
+inline bool applyForceToEntity(Entity e, int forceType, Vector3 force, Vector3 offset,
+                               int boneIdx = 0, bool isDirectionRel = true,
+                               bool ignoreUpVec = true, bool isForceRel = true,
+                               bool p12 = false, bool p13 = true) {
+    if (!e.valid() || !nativeExists(nid::APPLY_FORCE_TO_ENTITY)) return false;
+    vh::invoke<void>(nid::APPLY_FORCE_TO_ENTITY, e, forceType,
+                     force.x, force.y, force.z,
+                     offset.x, offset.y, offset.z,
+                     boneIdx,
+                     isDirectionRel ? TRUE : FALSE,
+                     ignoreUpVec ? TRUE : FALSE,
+                     isForceRel ? TRUE : FALSE,
+                     p12 ? TRUE : FALSE,
+                     p13 ? TRUE : FALSE);
+    return true;
+}
+
+inline int getPedBoneIndex(Ped ped, int boneId) {
+    if (!ped.valid() || !nativeExists(nid::GET_PED_BONE_INDEX)) return -1;
+    return vh::invoke<int>(nid::GET_PED_BONE_INDEX, ped, boneId);
+}
+
+inline bool attachEntityToEntity(Entity ent1, Entity ent2, int boneIndex,
+                                 Vector3 pos, Vector3 rot,
+                                 bool softPinning = false, bool collision = false,
+                                 bool isPed = false, int vertexIndex = 2, bool fixedRot = true) {
+    if (!ent1.valid() || !ent2.valid() || !nativeExists(nid::ATTACH_ENTITY_TO_ENTITY)) return false;
+    vh::invoke<void>(nid::ATTACH_ENTITY_TO_ENTITY, ent1, ent2, boneIndex,
+                     pos.x, pos.y, pos.z, rot.x, rot.y, rot.z,
+                     FALSE, softPinning ? TRUE : FALSE, collision ? TRUE : FALSE,
+                     isPed ? TRUE : FALSE, vertexIndex, fixedRot ? TRUE : FALSE);
+    return true;
+}
+
+inline void detachEntity(Entity e, bool dynamic = false, bool collision = false) {
+    if (!e.valid() || !nativeExists(nid::DETACH_ENTITY)) return;
+    vh::invoke<void>(nid::DETACH_ENTITY, e, dynamic ? TRUE : FALSE, collision ? TRUE : FALSE);
+}
+
+inline void deleteObject(Object* obj) {
+    if (!obj || !obj->valid()) return;
+    if (nativeExists(nid::DELETE_OBJECT)) {
+        vh::invoke<void>(nid::DELETE_OBJECT, reinterpret_cast<Any>(obj));
+    } else if (nativeExists(nid::SET_ENTITY_VISIBLE)) {
+        vh::invoke<void>(nid::SET_ENTITY_VISIBLE, *obj, FALSE);
+        *obj = Object{};
+    }
+}
+
+inline bool taskTurnPedToFaceCoord(Ped ped, Vector3 pos, int durationMs = 4000) {
+    if (!ped.valid() || !nativeExists(nid::TASK_TURN_PED_TO_FACE_COORD)) return false;
+    vh::invoke<void>(nid::TASK_TURN_PED_TO_FACE_COORD, ped, pos.x, pos.y, pos.z, durationMs);
+    return true;
+}
+
+inline bool taskLookAtCoord(Ped ped, Vector3 pos, int durationMs = 5000) {
+    if (!ped.valid() || !nativeExists(nid::TASK_LOOK_AT_COORD)) return false;
+    vh::invoke<void>(nid::TASK_LOOK_AT_COORD, ped, pos.x, pos.y, pos.z, durationMs, 0, 2);
+    return true;
+}
+
+inline bool taskSmartFleeCoord(Ped ped, Vector3 fromPos, float distance = 45.0f, int durationMs = 15000) {
+    if (!ped.valid() || !nativeExists(nid::TASK_SMART_FLEE_COORD)) return false;
+    vh::invoke<void>(nid::TASK_SMART_FLEE_COORD, ped, fromPos.x, fromPos.y, fromPos.z,
+                     distance, durationMs, FALSE, FALSE);
+    return true;
+}
+
+inline bool taskStartScenarioInPlace(Ped ped, const char* scenarioName, int unkDelay = 0, bool playEnterAnim = true) {
+    if (!ped.valid() || !scenarioName || !*scenarioName || !nativeExists(nid::TASK_START_SCENARIO_IN_PLACE)) {
+        return false;
+    }
+    vh::invoke<void>(nid::TASK_START_SCENARIO_IN_PLACE, ped, scenarioName, unkDelay, playEnterAnim ? TRUE : FALSE);
+    return true;
+}
+
+inline int playerId() {
+    if (!nativeExists(nid::PLAYER_ID)) return 0;
+    return vh::invoke<int>(nid::PLAYER_ID);
+}
+
+inline int getPlayerWantedLevel() {
+    if (!nativeExists(nid::GET_PLAYER_WANTED_LEVEL)) return 0;
+    return vh::invoke<int>(nid::GET_PLAYER_WANTED_LEVEL, playerId());
+}
+
+inline bool setPlayerWantedLevel(int stars) {
+    if (!nativeExists(nid::SET_PLAYER_WANTED_LEVEL)) return false;
+    const int pid = playerId();
+    vh::invoke<void>(nid::SET_PLAYER_WANTED_LEVEL, pid, std::clamp(stars, 0, 5), FALSE);
+    if (nativeExists(nid::SET_PLAYER_WANTED_LEVEL_NOW)) {
+        vh::invoke<void>(nid::SET_PLAYER_WANTED_LEVEL_NOW, pid, FALSE);
+    }
+    return true;
+}
+
+inline int getInteriorFromEntity(Entity e) {
+    if (!e.valid() || !nativeExists(nid::GET_INTERIOR_FROM_ENTITY)) return 0;
+    return vh::invoke<int>(nid::GET_INTERIOR_FROM_ENTITY, e);
+}
+
+inline int getClockHours() {
+    if (!nativeExists(nid::GET_CLOCK_HOURS)) return 21;  // fallback evening hour
+    const int h = vh::invoke<int>(nid::GET_CLOCK_HOURS);
+    return (h >= 0 && h <= 23) ? h : 21;
 }
 
 }  // namespace nat

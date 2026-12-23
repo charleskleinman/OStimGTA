@@ -85,6 +85,8 @@ struct ThreadCallbacks {
     std::function<void(Ped ped, const std::vector<SavedCharacterExpr>& exprs)>     onReapplyExprs;
     std::function<void(Ped ped)>                                                   onDeleteSpawnedPed;
     std::function<void(float playbackSpeed)>                                       onSetPlaybackSpeed;
+    std::function<void(int actorIdx, Ped ped, const std::string& actorName)>       onClimax;
+    std::function<void(const SceneNode* node)>                                     onNodeEntered;
 };
 
 enum class AutoModeStage : uint8_t {
@@ -264,6 +266,45 @@ public:
     AutoModeStage autoStage() const { return autoStage_; }
     int speedIndex() const { return speedIdx_; }
     int speedCount() const { return currentNode_ ? std::max(1, static_cast<int>(currentNode_->speeds.size())) : 1; }
+    float phaseSec() const { return phaseSec_; }
+    float playbackSpeed() const { return currentPlaybackSpeed(); }
+    float sceneElapsedSec() const { return sceneElapsedSec_; }
+    int totalClimaxCount() const {
+        int total = 0;
+        for (const auto& a : actors_) total += a.climaxCount;
+        return total;
+    }
+    void setBackgroundMode(bool isBg, uint8_t groupId) {
+        isBackground_  = isBg;
+        threadGroupId_ = groupId;
+    }
+    bool    isBackgroundMode() const { return isBackground_; }
+    uint8_t threadGroupId() const { return threadGroupId_; }
+    bool    isInAftercareMode() const { return inAftercareMode_; }
+
+    // Smooth post-scene Aftercare transition (Block 5 #13)
+    void enterAftercareMode(const SceneNode* calmNode) {
+        if (!active_) return;
+        inAftercareMode_ = true;
+        autoMode_        = false;
+        autoStage_       = AutoModeStage::None;
+        nodeQueue_.clear();
+        for (auto& a : actors_) {
+            a.isClimaxing      = false;
+            a.climaxTimer      = 0.0f;
+            a.isAfterglow      = true;
+            a.afterglowTimer   = 30.0f;
+            a.afterglowStartMs = GetTickCount64();
+        }
+        if (calmNode && calmNode->hasAnimation && calmNode->actorCount() == actorCount()) {
+            enterNode(calmNode, true);
+        } else {
+            speedIdx_ = 0;
+            pushFacialUpdates();
+        }
+        publishSnapshot();
+    }
+
     float climaxDurationSec() const { return climaxDurationSec_; }
     float afterglowDurationSec() const { return 7.5f; }
     bool  edgingEnabled() const { return enableEdging_; }
@@ -433,6 +474,8 @@ public:
         }
 
         active_              = true;
+        inAftercareMode_     = false;
+        sceneElapsedSec_     = 0.0f;
         resetRolePermutations();
         autoMode_            = false;
         autoStage_           = AutoModeStage::None;
@@ -446,7 +489,7 @@ public:
         resetNoDirtStats();
         nodeQueue_.clear();
 
-        setSceneActiveEnv(true);
+        if (!isBackground_) setSceneActiveEnv(true);
         enterNode(initial, false);
 
         // Optional undress immediately at scene start (if undressAtStart is enabled)
@@ -522,6 +565,8 @@ public:
         resetNoDirtStats();
 
         active_             = false;
+        inAftercareMode_    = false;
+        sceneElapsedSec_    = 0.0f;
         currentNode_        = nullptr;
         rolePermIndex_      = 0;
         autoFloorLiftZ_     = 0.0f;
@@ -537,7 +582,7 @@ public:
         actors_.clear();
         if (cb_.onUpdateHairFloors) cb_.onUpdateHairFloors(nullptr, 0);
         publishSnapshot();
-        setSceneActiveEnv(false);
+        if (!isBackground_) setSceneActiveEnv(false);
 
         if (cb_.onNotify) cb_.onNotify(i18n::tr(i18n::Str::MsgThreadSceneEnded));
     }
@@ -547,6 +592,7 @@ public:
         if (!active_ || !currentNode_ || !graph_) return;
         dtSec = std::clamp(dtSec, 0.0f, 0.25f);
         if (dtSec <= 0.0f) return;
+        sceneElapsedSec_ += dtSec;
 
         // 1. Validate actors are still alive and valid
         for (const ThreadActorState& a : actors_) {
@@ -855,6 +901,9 @@ public:
             char msgBuf[128];
             std::snprintf(msgBuf, sizeof(msgBuf), i18n::tr(i18n::Str::MsgThreadClimaxFmt), a.name.c_str());
             cb_.onNotify(msgBuf);
+        }
+        if (cb_.onClimax) {
+            cb_.onClimax(actorIdx, a.ped, a.name);
         }
 
         // Trigger climax auto-transition if enabled and current scene defines one for this actor
@@ -1384,6 +1433,10 @@ private:
     int                           speedIdx_         = 0;
     float                         phaseSec_         = 0.0f;
     float                         sceneDurationSec_ = 2.0f;
+    float                         sceneElapsedSec_  = 0.0f;
+    bool                          isBackground_     = false;
+    uint8_t                       threadGroupId_    = 0;
+    bool                          inAftercareMode_  = false;
     std::string                   activeSoundKind_  = "none";
 
     bool                          autoMode_                    = false;
@@ -1589,6 +1642,9 @@ private:
                 if (mult < strongestDilation) strongestDilation = mult;
             }
             base = std::max(0.15f, base * strongestDilation);
+        }
+        if (inAftercareMode_) {
+            base = std::max(0.15f, base * 0.62f);
         }
         return base;
     }
@@ -2490,6 +2546,9 @@ private:
         publishHairFloors();
         pushFacialUpdates();
         washActorsDirt("stage");
+        if (cb_.onNodeEntered) {
+            cb_.onNodeEntered(node);
+        }
     }
 
     // ---- "noDirt" option: keep scene actors clean ----

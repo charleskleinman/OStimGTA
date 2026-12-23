@@ -131,6 +131,15 @@ inline bool furnitureMatches(const std::string& nodeFurnRaw, const std::string& 
     if (sf == "table") {
         return nf == "table" || nf == "alchemytable" || nf == "enchantingtable";
     }
+    if (sf == "car_hood" || sf == "car_trunk") {
+        return nf == sf || nf == "table" || nf == "bench" || nf == "wall" || nf == "bed";
+    }
+    if (sf == "car_backseat") {
+        return nf == sf || nf == "bench" || nf == "bed" || nf == "chair" || nf == "doublebed" || nf == "singlebed";
+    }
+    if (sf == "car_interior" || sf == "vehicle") {
+        return nf == sf || nf == "chair" || nf == "bench" || nf == "bed";
+    }
     return false;
 }
 

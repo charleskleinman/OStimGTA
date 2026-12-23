@@ -15,7 +15,7 @@ if errorlevel 1 (
 )
 
 echo === Compiling OStimGTA.asi ===
-cl /nologo /std:c++20 /O2 /MT /EHa /utf-8 /W4 /WX- /Isrc /Isdk /LD src\OStimGTA.cpp /Fe:OStimGTA.asi /link sdk\ViceHook.lib user32.lib kernel32.lib
+cl /nologo /std:c++20 /O2 /MT /EHa /utf-8 /W4 /WX- /Isrc /Isdk /LD src\OStimGTA.cpp /Fe:OStimGTA.asi /link sdk\ViceHook.lib user32.lib kernel32.lib gdi32.lib
 if errorlevel 1 (
     echo [ERROR] Compilation or linking failed.
     exit /b 3

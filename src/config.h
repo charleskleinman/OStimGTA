@@ -150,6 +150,27 @@ struct OStimConfig {
     bool  matchBarColorToGender = false;
     bool  showKeyHints          = true;
 
+    // ---- Living World (Block 5: Multi-Thread, Social/Crime, Aftercare, Romance/Economy, Archive, OEquip, Vehicle) ----
+    bool  enableBgNpcScenes     = false;  // autonomous ONights background NPC scenes
+    int   bgNpcMaxThreads       = 2;      // max parallel background NPC threads (1..3)
+    float bgNpcSpawnIntervalSec = 45.0f;  // seconds between autonomous spawn checks (10..300)
+    float bgNpcSearchRadius     = 22.0f;  // search radius for background NPC pairs (8..45m)
+    bool  enableSocialReactions = true;   // bystanders react in public places (watch, film, embarrass, report)
+    bool  privateMode           = false;  // ignore bystanders & disable public crime consequences
+    bool  enablePoliceCrime     = true;   // public indecency wanted level & fine after witness reports
+    int   publicFineAmount      = 200;    // cash fine applied on public indecency report ($0..$2000)
+    bool  enableAftercare       = true;   // smooth post-scene cuddle/idle/rest/smoke transition on End
+    float aftercareDurationSec  = 8.0f;   // duration of post-scene aftercare (2.5..30s)
+    int   aftercareMode         = 0;      // 0=Auto, 1=CuddleIdle, 2=RestSleep, 3=SmokeRelax, 4=GentleRedress
+    bool  enableRomanceSystem   = true;   // persistent per-NPC affinity, lovers & flirt/gift memory
+    bool  enableEconomyServices = true;   // hire NPCs or work as escort for cash
+    bool  enablePrivateArchive  = true;   // persistent stats journal, favorite poses & encounter diary
+    bool  archiveAutoScreenshot = true;   // automatic memory screenshot capture on climax / scene milestones
+    bool  enableAutoStrapon     = true;   // auto-equip strapon for female actors in F+F / pegging scenes
+    bool  enableSceneProps      = true;   // tag-driven toys, cuffs, blindfold & relaxation props
+    bool  enableVehicleRocking  = true;   // rhythmic vehicle suspension rocking synced to scene speed
+    float vehicleRockingStrength = 1.0f;  // 0.0 .. 2.0 suspension rocking amplitude
+
     // ---- Compatibility (debug / unknown game builds; not touched by resetGameplayDefaults) ----
     bool  allowSignatureResolve = false;  // run on an unknown game build if all core addresses are found
     bool  dumpSignatureBytes    = false;  // known build only: write OStimGTA_signature_bytes.txt once
@@ -249,6 +270,26 @@ struct OStimConfig {
         showExcitementBars          = def.showExcitementBars;
         matchBarColorToGender       = def.matchBarColorToGender;
         showKeyHints                = def.showKeyHints;
+
+        enableBgNpcScenes           = def.enableBgNpcScenes;
+        bgNpcMaxThreads             = def.bgNpcMaxThreads;
+        bgNpcSpawnIntervalSec       = def.bgNpcSpawnIntervalSec;
+        bgNpcSearchRadius           = def.bgNpcSearchRadius;
+        enableSocialReactions       = def.enableSocialReactions;
+        privateMode                 = def.privateMode;
+        enablePoliceCrime           = def.enablePoliceCrime;
+        publicFineAmount            = def.publicFineAmount;
+        enableAftercare             = def.enableAftercare;
+        aftercareDurationSec        = def.aftercareDurationSec;
+        aftercareMode               = def.aftercareMode;
+        enableRomanceSystem         = def.enableRomanceSystem;
+        enableEconomyServices       = def.enableEconomyServices;
+        enablePrivateArchive        = def.enablePrivateArchive;
+        archiveAutoScreenshot       = def.archiveAutoScreenshot;
+        enableAutoStrapon           = def.enableAutoStrapon;
+        enableSceneProps            = def.enableSceneProps;
+        enableVehicleRocking        = def.enableVehicleRocking;
+        vehicleRockingStrength      = def.vehicleRockingStrength;
     }
 
     // ---- Paths ----
@@ -687,6 +728,26 @@ struct OStimConfig {
                 if      (key == "SHOWEXCITEMENTBARS")    showExcitementBars    = parseBool(val, showExcitementBars);
                 else if (key == "MATCHBARCOLORTOGENDER") matchBarColorToGender = parseBool(val, matchBarColorToGender);
                 else if (key == "SHOWKEYHINTS")          showKeyHints          = parseBool(val, showKeyHints);
+            } else if (section == "LIVINGWORLD") {
+                if      (key == "ENABLEBGNPCSCENES")      enableBgNpcScenes      = parseBool(val, enableBgNpcScenes);
+                else if (key == "BGNPCMAXTHREADS")        bgNpcMaxThreads        = parseInt(val, bgNpcMaxThreads, 1, 3);
+                else if (key == "BGNPCSPAWNINTERVALSEC")  bgNpcSpawnIntervalSec  = parseFloat(val, bgNpcSpawnIntervalSec, 10.0f, 300.0f);
+                else if (key == "BGNPCSEARCHRADIUS")      bgNpcSearchRadius      = parseFloat(val, bgNpcSearchRadius, 8.0f, 45.0f);
+                else if (key == "ENABLESOCIALREACTIONS")  enableSocialReactions  = parseBool(val, enableSocialReactions);
+                else if (key == "PRIVATEMODE")            privateMode            = parseBool(val, privateMode);
+                else if (key == "ENABLEPOLICECRIME")      enablePoliceCrime      = parseBool(val, enablePoliceCrime);
+                else if (key == "PUBLICFINEAMOUNT")       publicFineAmount       = parseInt(val, publicFineAmount, 0, 2000);
+                else if (key == "ENABLEAFTERCARE")        enableAftercare        = parseBool(val, enableAftercare);
+                else if (key == "AFTERCAREDURATIONSEC")   aftercareDurationSec   = parseFloat(val, aftercareDurationSec, 2.5f, 30.0f);
+                else if (key == "AFTERCAREMODE")          aftercareMode          = parseInt(val, aftercareMode, 0, 4);
+                else if (key == "ENABLEROMANCESYSTEM")    enableRomanceSystem    = parseBool(val, enableRomanceSystem);
+                else if (key == "ENABLEECONOMYSERVICES")  enableEconomyServices  = parseBool(val, enableEconomyServices);
+                else if (key == "ENABLEPRIVATEARCHIVE")   enablePrivateArchive   = parseBool(val, enablePrivateArchive);
+                else if (key == "ARCHIVEAUTOSCREENSHOT")  archiveAutoScreenshot  = parseBool(val, archiveAutoScreenshot);
+                else if (key == "ENABLEAUTOSTRAPON")      enableAutoStrapon      = parseBool(val, enableAutoStrapon);
+                else if (key == "ENABLESCENEPROPS")       enableSceneProps       = parseBool(val, enableSceneProps);
+                else if (key == "ENABLEVEHICLEROCKING")   enableVehicleRocking   = parseBool(val, enableVehicleRocking);
+                else if (key == "VEHICLEROCKINGSTRENGTH") vehicleRockingStrength = parseFloat(val, vehicleRockingStrength, 0.0f, 2.0f);
             } else if (section == "COMPATIBILITY") {
                 if      (key == "ALLOWSIGNATURERESOLVE") allowSignatureResolve = parseBool(val, allowSignatureResolve);
                 else if (key == "DUMPSIGNATUREBYTES")    dumpSignatureBytes    = parseBool(val, dumpSignatureBytes);
@@ -873,6 +934,31 @@ struct OStimConfig {
         f << "showExcitementBars="    << bstr(showExcitementBars)    << "\n";
         f << "matchBarColorToGender=" << bstr(matchBarColorToGender) << "\n";
         f << "showKeyHints="          << bstr(showKeyHints)          << "\n\n";
+
+        f << "[LivingWorld]\n";
+        f << "enableBgNpcScenes="      << bstr(enableBgNpcScenes)      << "\n";
+        f << "bgNpcMaxThreads="        << std::clamp(bgNpcMaxThreads, 1, 3) << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(bgNpcSpawnIntervalSec, 10.0f, 300.0f));
+        f << "bgNpcSpawnIntervalSec="  << fbuf << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(bgNpcSearchRadius, 8.0f, 45.0f));
+        f << "bgNpcSearchRadius="      << fbuf << "\n";
+        f << "enableSocialReactions="  << bstr(enableSocialReactions)  << "\n";
+        f << "privateMode="            << bstr(privateMode)            << "\n";
+        f << "enablePoliceCrime="      << bstr(enablePoliceCrime)      << "\n";
+        f << "publicFineAmount="       << std::clamp(publicFineAmount, 0, 2000) << "\n";
+        f << "enableAftercare="        << bstr(enableAftercare)        << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(aftercareDurationSec, 2.5f, 30.0f));
+        f << "aftercareDurationSec="   << fbuf << "\n";
+        f << "aftercareMode="          << std::clamp(aftercareMode, 0, 4) << "\n";
+        f << "enableRomanceSystem="    << bstr(enableRomanceSystem)    << "\n";
+        f << "enableEconomyServices="  << bstr(enableEconomyServices)  << "\n";
+        f << "enablePrivateArchive="   << bstr(enablePrivateArchive)   << "\n";
+        f << "archiveAutoScreenshot="  << bstr(archiveAutoScreenshot)  << "\n";
+        f << "enableAutoStrapon="      << bstr(enableAutoStrapon)      << "\n";
+        f << "enableSceneProps="       << bstr(enableSceneProps)       << "\n";
+        f << "enableVehicleRocking="   << bstr(enableVehicleRocking)   << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(vehicleRockingStrength, 0.0f, 2.0f));
+        f << "vehicleRockingStrength=" << fbuf << "\n\n";
 
         f << "[Compatibility]\n";
         f << "allowSignatureResolve=" << bstr(allowSignatureResolve) << " ; RISKY: run on an unknown game build if all core addresses are found\n";
