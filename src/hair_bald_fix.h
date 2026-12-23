@@ -45,23 +45,22 @@ static constexpr uint8_t kBoneIndexOrig[16] = {
     0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38
 };
 
-// Scalp-flush Shield parameters (prevents scalp penetration without puffing hair radially outward).
+// Self-calibrating proportional skull-collider parameters (zero effect when upright; adapts to any skull on tilt).
 struct Params {
-    static constexpr float kCraniumUpOffset      =  0.056f;
-    static constexpr float kCraniumFwdOffset     = -0.022f;
-    static constexpr float kCraniumRadius        =  0.088f;
-    static constexpr float kOcciputUpOffset      =  0.014f;
-    static constexpr float kOcciputFwdOffset     = -0.044f;
-    static constexpr float kOcciputRadius        =  0.082f;
-    static constexpr float kShieldTiltBoost      =  0.004f;
-    static constexpr float kStrongModeExtra      =  0.000f;
+    static constexpr float kCraniumUpOffset      =  0.058f;
+    static constexpr float kCraniumFwdOffset     = -0.020f;
+    static constexpr float kOcciputUpOffset      =  0.036f;
+    static constexpr float kOcciputFwdOffset     = -0.050f;
+    static constexpr float kFallbackNativeRadius =  0.092f;  // Used only if a ped has zero native head capsules
     static constexpr float kHeadMatchRadius      =  0.220f;
-    static constexpr float kUprightExpand        =  0.001f;
-    static constexpr float kTiltedExpand         =  0.005f;
-    static constexpr float kStrongExpandExtra    =  0.000f;
-    static constexpr float kMaxInflatedRadius    =  0.115f;
-    static constexpr float kTiltStartDeg         = 20.0f;
-    static constexpr float kTiltFullDeg          = 80.0f;
+    static constexpr float kUprightScaleAdd      =  0.00f;   // 0% when upright (vanilla hair untouched in idle/walk)
+    static constexpr float kTiltedScaleAdd       =  0.18f;   // +18% on each native head capsule at full tilt
+    static constexpr float kShieldMinTiltFactor  =  0.05f;   // Only inject backup shields once head tilts past ~28 deg
+    static constexpr float kShieldStartScale     =  0.90f;   // Starts inside native skull for pop-free fade-in
+    static constexpr float kShieldFullScale      =  1.14f;   // Reaches 1.14x measured native skull at full tilt
+    static constexpr float kMaxInflatedRadius    =  0.155f;
+    static constexpr float kTiltStartDeg         = 22.0f;    // Ignore normal idle/breathing head nods (0..22 deg)
+    static constexpr float kTiltFullDeg          = 75.0f;
     static constexpr float kMaxPosStep           =  0.060f;
     static constexpr float kMaxRotStepDeg        = 20.0f;
     static constexpr float kSkelMargin           =  0.250f;
@@ -576,7 +575,9 @@ private:
 //  Global Runtime State & Diagnostics
 // ============================================================================
 inline std::atomic<bool>     g_enabled{true};
+inline std::atomic<bool>     g_sceneActive{false};
 inline std::atomic<uintptr_t> g_povHideHairSkelObj{0};  // Active First-Person POV actor's crSkeleton (culls strand-hair BBox)
+inline void setSceneActive(bool active) { g_sceneActive.store(active, std::memory_order_relaxed); }
 
 inline void setPovHideHairSkelObj(uintptr_t skelObj) {
     g_povHideHairSkelObj.store(skelObj, std::memory_order_release);
@@ -596,6 +597,8 @@ struct Diagnostics {
     std::atomic<uint32_t> headExpanded{0};
     std::atomic<uint32_t> floorPreserved{0};
     std::atomic<uint32_t> collectFaults{0};
+    std::atomic<uint32_t> lastMeasMm{0};
+    std::atomic<uint32_t> lastOccMm{0};
     std::atomic<uint32_t> bboxCalls{0};
     std::atomic<uint32_t> bboxGrown{0};
     std::atomic<uint32_t> bboxFaults{0};
@@ -798,10 +801,17 @@ inline bool guardedApplyShieldStrong(uintptr_t              comp,
             return true;
         }
 
-        const float tf           = computeTiltFactor(tiltRad);
-        const float expandAmount = Params::kUprightExpand +
-                                   tf * (Params::kTiltedExpand - Params::kUprightExpand) +
-                                   Params::kStrongExpandExtra;
+        const bool inScene = g_sceneActive.load(std::memory_order_relaxed);
+        const float tf     = computeTiltFactor(tiltRad);
+        if (!inScene && tf <= 1e-4f) {
+            // Outside scenes with upright head (<= 22 deg): leave Rockstar's native hair colliders 100% untouched.
+            return true;
+        }
+        // Inside active OStim scenes, rhythmic body motion pushes strands into the skull even at shallow tilt:
+        // use the verified 1.12x..1.22x proportional outer-scalp fit; outside scenes ramp smoothly from 1.00x.
+        const float scaleMult = inScene
+                                    ? (1.12f + tf * 0.10f)
+                                    : (1.0f + tf * Params::kTiltedScaleAdd);
 
         int floorPrefix = 0;
         while (floorPrefix < vec.count && isFloorSphereCollider(vec.data[floorPrefix])) {
@@ -822,18 +832,27 @@ inline bool guardedApplyShieldStrong(uintptr_t              comp,
             }
         }
 
-        // 1. Positively expand existing head capsules + max crown friction + swept clamp.
+        // 1. Measure this ped's own native head capsules & expand them proportionally to their actual skull shape.
+        float measuredSkullR = 0.0f;
         for (int i = 0; i < vec.count; ++i) {
             hair::Collider& c = vec.data[i];
             if (!isHeadRegionCapsule(c, curHeadPos)) continue;
 
-            const float newRa = (c.shape[0] < Params::kMaxInflatedRadius)
-                                    ? std::min(Params::kMaxInflatedRadius, c.shape[0] + expandAmount)
-                                    : c.shape[0];
-            const float newRb = (c.shape[1] < Params::kMaxInflatedRadius)
-                                    ? std::min(Params::kMaxInflatedRadius, c.shape[1] + expandAmount)
-                                    : c.shape[1];
-            if (newRa > c.shape[0] + 1e-6f || newRb > c.shape[1] + 1e-6f) {
+            const float origRa = c.shape[0];
+            const float origRb = c.shape[1];
+            // Effective spherical radius of this native head capsule (accounts for capsule half-length shape[2]).
+            const float effR   = std::max(origRa, origRb) + 0.35f * std::min(c.shape[2], 0.080f);
+            if (effR > measuredSkullR && effR <= 0.145f) {
+                measuredSkullR = effR;
+            }
+
+            const float newRa = (origRa < Params::kMaxInflatedRadius)
+                                    ? std::min(Params::kMaxInflatedRadius, origRa * scaleMult)
+                                    : origRa;
+            const float newRb = (origRb < Params::kMaxInflatedRadius)
+                                    ? std::min(Params::kMaxInflatedRadius, origRb * scaleMult)
+                                    : origRb;
+            if (newRa > origRa + 1e-6f || newRb > origRb + 1e-6f) {
                 c.shape[0] = newRa;
                 c.shape[1] = newRb;
                 ++outStats->headExpanded;
@@ -842,7 +861,8 @@ inline bool guardedApplyShieldStrong(uintptr_t              comp,
             sanitizeSweptColliderMotion(c.prevPos, c.prevRot, c.pos, c.rot);
         }
 
-        // 2. Inject Frame-N SKEL_Head-locked Cranium + Occiput shield spheres after floor sphere(s).
+        // 2. Inject Frame-N SKEL_Head-locked Cranium + Occiput backup shields (always in-scene; only on tilt outside).
+        if (!inScene && tf < Params::kShieldMinTiltFactor) return true;
         const hair::Collider* tmpl = bodyTmpl ? bodyTmpl : anyTmpl;
         if (!tmpl) return true;
         if (bodyTmpl && !(vec3Dist(bodyTmpl->pos, curHeadPos) < 2.5f)) return true;
@@ -858,13 +878,46 @@ inline bool guardedApplyShieldStrong(uintptr_t              comp,
         vec3Normalize(U);
         vec3Normalize(F);
 
-        const float extra         = tf * Params::kShieldTiltBoost + Params::kStrongModeExtra;
-        const float craniumRadius = std::clamp(Params::kCraniumRadius + extra, 0.060f, 0.175f);
-        const float occiputRadius = std::clamp(Params::kOcciputRadius + extra, 0.055f, 0.165f);
+        const float baseSkullR    = std::clamp((measuredSkullR >= 0.055f) ? measuredSkullR : Params::kFallbackNativeRadius,
+                                               0.088f, 0.118f);
+        float shieldMult;
+        if (inScene) {
+            shieldMult = 1.12f + tf * 0.07f;  // Verified 1.12x..1.19x outer-scalp fit for active scenes
+        } else {
+            const float shieldT = std::clamp((tf - Params::kShieldMinTiltFactor) / (1.0f - Params::kShieldMinTiltFactor), 0.0f, 1.0f);
+            shieldMult = Params::kShieldStartScale + shieldT * (Params::kShieldFullScale - Params::kShieldStartScale);
+        }
+        const float craniumRadius = std::clamp(baseSkullR * shieldMult, 0.060f, Params::kMaxInflatedRadius);
+        const float occiputRadius = std::clamp(baseSkullR * 1.06f * shieldMult, 0.055f, Params::kMaxInflatedRadius);
+        g_diag.lastMeasMm.store(static_cast<uint32_t>(std::lround(measuredSkullR * 1000.0f)), std::memory_order_relaxed);
+        g_diag.lastOccMm.store(static_cast<uint32_t>(std::lround(occiputRadius * 1000.0f)), std::memory_order_relaxed);
+        const float skullScale    = baseSkullR / Params::kFallbackNativeRadius;
         float craniumPos[3], occiputPos[3];
         for (int k = 0; k < 3; ++k) {
-            craniumPos[k] = curHeadPos[k] + Params::kCraniumUpOffset * U[k] + Params::kCraniumFwdOffset * F[k];
-            occiputPos[k] = curHeadPos[k] + Params::kOcciputUpOffset * U[k] + Params::kOcciputFwdOffset * F[k];
+            craniumPos[k] = curHeadPos[k] + (Params::kCraniumUpOffset * skullScale) * U[k]
+                                          + (Params::kCraniumFwdOffset * skullScale) * F[k];
+            occiputPos[k] = curHeadPos[k] + (Params::kOcciputUpOffset * skullScale) * U[k]
+                                          + (Params::kOcciputFwdOffset * skullScale) * F[k];
+        }
+
+        // 1-frame linear velocity lead: CollectHairColliders can run 1 frame behind post-pose head motion;
+        // leading the shield by (cur - prev) prevents the moving occiput from poking out behind the shield.
+        float craniumLead[3] = {craniumPos[0], craniumPos[1], craniumPos[2]};
+        float occiputLead[3] = {occiputPos[0], occiputPos[1], occiputPos[2]};
+        if (prevShield && prevShield->valid && isFinite3(prevShield->craniumPos) && isFinite3(prevShield->occiputPos)) {
+            auto applyLead = [](const float cur[3], const float prev[3], float out[3]) {
+                float dx = cur[0] - prev[0];
+                float dy = cur[1] - prev[1];
+                float dz = cur[2] - prev[2];
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 > 1e-10f && d2 < 0.04f * 0.04f) {  // Ignore teleports (> 4 cm/frame)
+                    out[0] = cur[0] + dx;
+                    out[1] = cur[1] + dy;
+                    out[2] = cur[2] + dz;
+                }
+            };
+            applyLead(craniumPos, prevShield->craniumPos, craniumLead);
+            applyLead(occiputPos, prevShield->occiputPos, occiputLead);
         }
 
         hair::Collider shields[2];
@@ -888,11 +941,11 @@ inline bool guardedApplyShieldStrong(uintptr_t              comp,
 
         if (nShields < availSlots) {
             shields[nShields++] = makeShield(
-                craniumPos, craniumRadius, (prevShield && prevShield->valid) ? prevShield->craniumPos : nullptr);
+                craniumLead, craniumRadius, (prevShield && prevShield->valid) ? prevShield->craniumPos : nullptr);
         }
         if (nShields < availSlots) {
             shields[nShields++] = makeShield(
-                occiputPos, occiputRadius, (prevShield && prevShield->valid) ? prevShield->occiputPos : nullptr);
+                occiputLead, occiputRadius, (prevShield && prevShield->valid) ? prevShield->occiputPos : nullptr);
         }
         if (nShields == 0) return true;
 
@@ -1160,10 +1213,12 @@ inline void logDiagnostics(void (*log)(const char*)) {
     char buf[256];
     auto u = [](const std::atomic<uint32_t>& a) { return a.load(std::memory_order_relaxed); };
     std::snprintf(buf, sizeof(buf),
-                  "HairBaldFix: on=%d inst=%d collect(calls=%u shields=%u headExp=%u floorOk=%u faults=%u) | "
+                  "HairBaldFix: on=%d inst=%d scene=%d meas=%umm occ=%umm collect(calls=%u shields=%u headExp=%u floorOk=%u faults=%u) | "
                   "bbox(calls=%u grown=%u faults=%u)",
                   g_enabled.load(std::memory_order_relaxed) ? 1 : 0,
                   g_installed.load(std::memory_order_relaxed) ? 1 : 0,
+                  g_sceneActive.load(std::memory_order_relaxed) ? 1 : 0,
+                  u(g_diag.lastMeasMm), u(g_diag.lastOccMm),
                   u(g_diag.collectCalls), u(g_diag.shieldsInjected), u(g_diag.headExpanded),
                   u(g_diag.floorPreserved), u(g_diag.collectFaults),
                   u(g_diag.bboxCalls), u(g_diag.bboxGrown), u(g_diag.bboxFaults));

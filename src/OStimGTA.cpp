@@ -259,6 +259,13 @@ static bool kbFilterCustomPred(int vk) {
             return true;
         }
     }
+    if (hooks::kb_filter::hasMode(mode, hooks::kb_filter::FilterMode::SceneActive) &&
+        !hooks::kb_filter::hasMode(mode, hooks::kb_filter::FilterMode::MenuKeys)) {
+        // Prevent GTA weapon wheel / quick-draw / weapon hotkeys from pulling out a gun mid-scene
+        if (vk == VK_TAB || (vk >= '0' && vk <= '9')) {
+            return true;
+        }
+    }
     if (hooks::kb_filter::hasMode(mode, hooks::kb_filter::FilterMode::MenuKeys)) {
         const DWORD k = static_cast<DWORD>(vk);
         if (k == g_keys.menuStart.load(std::memory_order_relaxed) ||
@@ -317,6 +324,11 @@ static void syncKbFilterMode() {
     }
     if (g_freeCam.isActive()) {
         mode = mode | hooks::kb_filter::FilterMode::FreeCamKeys;
+    }
+    const bool sceneNow = g_sceneActive.load(std::memory_order_relaxed);
+    hair_fix::setSceneActive(sceneNow);
+    if (sceneNow || g_cineCam.isActive()) {
+        mode = mode | hooks::kb_filter::FilterMode::SceneActive;
     }
     hooks::kb_filter::setMode(mode);
 
@@ -2140,6 +2152,8 @@ static void processUiCommands() {
                         g_cineCam.stop();
                         g_cineCamActive.store(false, std::memory_order_relaxed);
                     }
+                    g_skelMgr.clearPovHideHead();
+                    hair_fix::setPovHideHairSkelObj(0);
                     if (g_sceneZoomCam.isActive()) {
                         g_sceneZoomCam.disable();
                     }
@@ -3687,6 +3701,8 @@ static void scriptMain() {
                 g_cineCam.stop();
                 g_cineCamActive.store(false, std::memory_order_relaxed);
             }
+            g_skelMgr.clearPovHideHead();
+            hair_fix::setPovHideHairSkelObj(0);
             if (g_sceneZoomCam.isActive()) {
                 g_sceneZoomCam.disable();
             }

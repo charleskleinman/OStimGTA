@@ -1267,11 +1267,11 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     /* SetAutoScaleActors */
     {"Auto-scale actors", "Échelle auto des acteurs", "Akteure auto-skalieren", "Scala auto attori", "Auto-escalar actores", "Auto-escala de atores", "Auto-skalowanie aktorów", "Авто-масштаб актёров", "배우 자동 크기 조절", "アクター自動スケール", "自动缩放角色", "自動縮放角色"},
     /* SetContactIK */
-    {"Contact IK", "IK de contact (Contact IK)", "Kontakt-IK (Contact IK)", "IK di contatto (Contact IK)", "IK de contacto (Contact IK)", "IK de contato (Contact IK)", "Kontaktowe IK (Contact IK)", "Контактная ИК (Contact IK)", "접촉 IK (Contact IK)", "コンタクトIK", "接触逆运动学 (Contact IK)", "接觸逆運動學 (Contact IK)"},
+    {"Hand-to-body contact (IK)", "IK de contact (Contact IK)", "Kontakt-IK (Contact IK)", "IK di contatto (Contact IK)", "IK de contacto (Contact IK)", "IK de contato (Contact IK)", "Kontaktowe IK (Contact IK)", "Контакт рук с телом", "접촉 IK (Contact IK)", "コンタクトIK", "接触逆运动学 (Contact IK)", "接觸逆運動學 (Contact IK)"},
     /* SetHeadIK */
-    {"Head & neck IK", "IK tête et cou", "Kopf- & Nacken-IK", "IK testa e collo", "IK de cabeza y cuello", "IK de cabeça e pescoço", "IK głowy i szyi", "ИК головы и шеи", "머리·목 IK", "頭・首IK", "头颈IK", "頭頸IK"},
+    {"Head & neck tracking", "IK tête et cou", "Kopf- & Nacken-IK", "IK testa e collo", "IK de cabeza y cuello", "IK de cabeça e pescoço", "IK głowy i szyi", "Поворот головы и шеи", "머리·목 IK", "頭・首IK", "头颈IK", "頭頸IK"},
     /* SetLegIK */
-    {"Planted feet IK", "IK des pieds au sol", "Fuß-Boden-IK", "IK piedi a terra", "IK de pies apoyados", "IK de pés apoiados", "IK stóp na podłożu", "ИК опорных ног", "발 고정 IK", "接地足IK", "脚部着地IK", "腳部著地IK"},
+    {"Planted feet on floor", "IK des pieds au sol", "Fuß-Boden-IK", "IK piedi a terra", "IK de pies apoyados", "IK de pés apoiados", "IK stóp na podłożu", "Упор ног на пол", "발 고정 IK", "接地足IK", "脚部着地IK", "腳部著地IK"},
     /* SetBodyPhysics */
     {"Body physics", "Physique du corps", "Körperphysik", "Fisica del corpo", "Física corporal", "Física corporal", "Fizyka ciała", "Физика тел", "바디 물리", "ボディ物理", "身体物理", "身體物理"},
     /* SetBodyPhysStrength */
@@ -1333,9 +1333,9 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     /* SetAutoForeplayDur */
     {"Foreplay duration", "Durée préliminaires", "Vorspiel-Dauer", "Durata preliminari", "Duración preliminares", "Duração preliminares", "Czas gry wstępnej", "Длительность прелюдии", "전희 지속 시간", "前戯時間", "前戏时长", "前戲時長"},
     /* SetAutoPullout */
-    {"Auto-Pullout", "Retrait auto (Pullout)", "Auto-Pullout", "Pullout automatico", "Pullout automático", "Pullout automático", "Auto-Pullout", "Авто-выход (Pullout)", "자동 풀아웃 (Pullout)", "自動プルアウト", "自动抽出 (Pullout)", "自動抽出 (Pullout)"},
+    {"Auto-pullout before climax", "Retrait auto (Pullout)", "Auto-Pullout", "Pullout automatico", "Pullout automático", "Pullout automático", "Auto-Pullout", "Авто-финиш снаружи", "자동 풀아웃 (Pullout)", "自動プルアウト", "自动抽出 (Pullout)", "自動抽出 (Pullout)"},
     /* SetAutoPulloutThresh */
-    {"Pullout threshold", "Seuil Pullout", "Pullout-Schwelle", "Soglia Pullout", "Umbral Pullout", "Limite Pullout", "Próg Pullout", "Порог Pullout", "풀아웃 임계값", "プルアウト閾値", "抽出阈值", "抽出閾值"},
+    {"Auto-pullout threshold", "Seuil Pullout", "Pullout-Schwelle", "Soglia Pullout", "Umbral Pullout", "Limite Pullout", "Próg Pullout", "Порог авто-финиша", "풀아웃 임계값", "プルアウト閾値", "抽出阈值", "抽出閾值"},
 
     // ---- Settings Tab 5: Audio & Facial ----
     /* SetEnableAudio */
@@ -1349,11 +1349,11 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     /* SetMoanInterval */
     {"Moan interval", "Intervalle gémissements", "Stöhn-Intervall", "Intervallo gemiti", "Intervalo gemidos", "Intervalo gemidos", "Interwał jęków", "Интервал стонов", "신음 간격", "喘ぎ声間隔", "呻吟间隔", "呻吟間隔"},
     /* SetStrokeFoley */
-    {"Rhythm foley sounds", "Sons de rythme (Foley)", "Rhythmus-Foley", "Suoni ritmo (Foley)", "Sonidos ritmo (Foley)", "Sons de ritmo (Foley)", "Dźwięki rytmu (Foley)", "Звуки ритма (Foley)", "리듬 효과음 (Foley)", "リズム効果音 (Foley)", "节奏拟音 (Foley)", "節奏擬音 (Foley)"},
+    {"Rhythm & skin slap SFX", "Sons de rythme (Foley)", "Rhythmus-Foley", "Suoni ritmo (Foley)", "Sonidos ritmo (Foley)", "Sons de ritmo (Foley)", "Dźwięki rytmu (Foley)", "Звуки ритма и шлепков", "리듬 효과음 (Foley)", "リズム効果音 (Foley)", "节奏拟音 (Foley)", "節奏擬音 (Foley)"},
     /* SetEnableFacial */
     {"Facial expressions", "Expressions faciales", "Gesichtsausdrücke", "Espressioni facciali", "Expresiones faciales", "Expressões faciais", "Mimika twarzy", "Мимика лица", "얼굴 표정", "表情アニメ", "面部表情", "面部表情"},
     /* SetUseNativeMood */
-    {"NPC mood (Native)", "Humeur PNJ (Native)", "NPC-Stimmung (Native)", "Umore NPC (Native)", "Ánimo NPC (Native)", "Humor NPC (Native)", "Nastrój NPC (Native)", "Настроение NPC (Native)", "NPC 기분 (Native)", "NPCムード (Native)", "NPC情绪 (Native)", "NPC情緒 (Native)"},
+    {"Base GTA facial mood", "Humeur PNJ (Native)", "NPC-Stimmung (Native)", "Umore NPC (Native)", "Ánimo NPC (Native)", "Humor NPC (Native)", "Nastrój NPC (Native)", "Базовые эмоции лица NPC", "NPC 기분 (Native)", "NPCムード (Native)", "NPC情绪 (Native)", "NPC情緒 (Native)"},
     /* SetFacialIntensity */
     {"Facial intensity", "Intensité faciale", "Mimik-Intensität", "Intensità facciale", "Intensidad facial", "Intensidade facial", "Intensywność mimiki", "Интенсивность мимики", "표정 강도", "表情の強度", "表情强度", "表情強度"},
 
@@ -1361,7 +1361,7 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     /* SetFreeCamAutoStart */
     {"Auto FreeCam on start", "FreeCam auto au début", "Auto-FreeCam beim Start", "FreeCam auto all'avvio", "FreeCam auto al iniciar", "FreeCam auto ao iniciar", "Auto FreeCam na starcie", "Авто FreeCam при старте", "시작 시 자동 FreeCam", "開始時にFreeCam自動", "开始时自动自由镜头", "開始時自動自由鏡頭"},
     /* SetFreeCamOrbit */
-    {"FreeCam Orbit mode", "FreeCam en mode Orbite", "FreeCam im Orbit-Modus", "FreeCam modalità Orbita", "FreeCam modo Órbita", "FreeCam modo Órbita", "FreeCam w trybie Orbit", "FreeCam в режиме Orbit", "FreeCam 궤도 모드", "FreeCam オービット", "自由镜头环绕模式", "自由鏡頭環繞模式"},
+    {"FreeCam: orbit around scene", "FreeCam en mode Orbite", "FreeCam im Orbit-Modus", "FreeCam modalità Orbita", "FreeCam modo Órbita", "FreeCam modo Órbita", "FreeCam w trybie Orbit", "FreeCam: вращение вокруг сцены", "FreeCam 궤도 모드", "FreeCam オービット", "自由镜头环绕模式", "自由鏡頭環繞模式"},
     /* SetFreeCamSpeed */
     {"FreeCam speed", "Vitesse FreeCam", "FreeCam-Tempo", "Velocità FreeCam", "Velocidad FreeCam", "Velocidade FreeCam", "Prędkość FreeCam", "Скорость FreeCam", "FreeCam 속도", "FreeCam 速度", "自由镜头速度", "自由鏡頭速度"},
     /* SetFreeCamFov */
@@ -2756,9 +2756,9 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     /* BadgePov */
     {"POV", "POV", "POV", "POV", "POV", "POV", "POV", "POV", "POV", "POV", "第一人称", "第一人稱"},
     /* BadgeEdge */
-    {"EDGE", "EDGE", "EDGE", "EDGE", "EDGE", "EDGE", "EDGE", "ЭДЖИНГ", "에징", "寸止め", "边缘", "邊緣"},
+    {"96% HOLD", "96% STOP", "96% HALT", "96% STOP", "96% STOP", "96% STOP", "96% STOP", "96% СТОП", "96% 대기", "96%停止", "96%暂停", "96%暫停"},
     /* BadgeAfterglow */
-    {"AFTERGLOW", "APRÈS-EXTASE", "NACHGLÜHEN", "DOPO-ESTASI", "RESPLANDOR", "PÓS-CLÍMAX", "BŁOGOŚĆ", "НЕГА", "여운", "余韻", "余韵", "餘韻"},
+    {"AFTERGLOW", "APRÈS-EXTASE", "NACHGLÜHEN", "DOPO-ESTASI", "RESPLANDOR", "PÓS-CLÍMAX", "BŁOGOŚĆ", "ОТДЫХ", "여운", "余韻", "余韵", "餘韻"},
     /* HudCine */
     {"Cine/POV", "Ciné/POV", "Kino/POV", "Cine/POV", "Cine/POV", "Cine/POV", "Kino/POV", "Кино/POV", "시네/POV", "シネマ/POV", "电影/POV", "電影/POV"},
     /* SceneCinematicCam */
@@ -2788,31 +2788,31 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
      "电影 / POV镜头",
      "電影 / POV鏡頭"},
     /* SetPPA */
-    {"Procedural Penis Physics (PPA)",
-     "Physique Procédurale du Pénis (PPA)",
-     "Prozedurale Penis-Physik (PPA)",
-     "Fisica Procedurale del Pene (PPA)",
-     "Física Procedural del Pene (PPA)",
-     "Física Procedural do Pênis (PPA)",
-     "Proceduralna Fizyka Penisa (PPA)",
-     "Процедурная физика пениса (PPA)",
-     "절차적 남성 물리 (PPA)",
-     "プロシージャル男性物理 (PPA)",
-     "程序化男性物理 (PPA)",
-     "程序化男性物理 (PPA)"},
+    {"Penis Physics (Inertia/Erection)",
+     "Physique du Pénis (Inertie/Érection)",
+     "Penis-Physik (Trägheit/Erektion)",
+     "Fisica del Pene (Inerzia/Erezione)",
+     "Física del Pene (Inercia/Erección)",
+     "Física do Pênis (Inércia/Ereção)",
+     "Fizyka Penisa (Bezwładność/Erekcja)",
+     "Физика пениса (инерция/эрекция)",
+     "남성 물리 (관성/발기)",
+     "男性物理 (慣性・勃起)",
+     "男性物理 (惯性/勃起)",
+     "男性物理 (慣性/勃起)"},
     /* SetPPAStrength */
-    {"PPA Physics Strength",
-     "Intensité Physique PPA",
-     "PPA-Physikstärke",
-     "Intensità Fisica PPA",
-     "Intensidad Física PPA",
-     "Intensidade Física PPA",
-     "Siła Fizyki PPA",
-     "Сила физики PPA",
-     "PPA 물리 강도",
-     "PPA物理強度",
-     "PPA物理强度",
-     "PPA物理強度"},
+    {"Penis Physics Strength",
+     "Intensité Physique du Pénis",
+     "Penis-Physikstärke",
+     "Intensità Fisica Pene",
+     "Intensidad Física Pene",
+     "Intensidade Física Pênis",
+     "Siła Fizyki Penisa",
+     "Сила физики пениса",
+     "남성 물리 강도",
+     "男性物理強度",
+     "男性物理强度",
+     "男性物理強度"},
     /* SetBreathingSpasms */
     {"Breathing & Orgasm Body Spasms",
      "Respiration & Spasmes d'Orgasme",
@@ -2827,20 +2827,20 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
      "胸腹呼吸与高潮身体痉挛",
      "胸腹呼吸與高潮身體痙攣"},
     /* SetAfterglow */
-    {"Post-Orgasm Afterglow Mood",
-     "Humeur Après-Orgasme (Afterglow)",
-     "Nachglühen nach Orgasmus",
-     "Umore Post-Orgasmo (Afterglow)",
-     "Resplandor Post-Orgasmo",
-     "Pós-Orgasmo (Afterglow)",
-     "Błogość po Orgazmie",
-     "Послевкусие после оргазма (Afterglow)",
-     "오르가즘 후 여운 표정",
-     "オーガズム後の余韻表情",
-     "高潮后余韵表情",
-     "高潮後餘韻表情"},
+    {"Post-Orgasm Relaxation (7.5s)",
+     "Détente Après-Orgasme (7.5s)",
+     "Entspannung nach Orgasmus (7.5s)",
+     "Rilassamento Post-Orgasmo (7.5s)",
+     "Relajación Post-Orgasmo (7.5s)",
+     "Relaxamento Pós-Orgasmo (7.5s)",
+     "Relaks po Orgazmie (7.5s)",
+     "Расслабление после оргазма",
+     "오르가즘 후 이완 표정 (7.5초)",
+     "オーガズム後の余韻リラックス",
+     "高潮后放松余韵 (7.5秒)",
+     "高潮後放鬆餘韻 (7.5秒)"},
     /* SetClimaxAhegao */
-    {"Climax Eye-Roll / Ahegao Peak",
+    {"Climax Eye-Roll Peak",
      "Révulsion des Yeux au Climax",
      "Augenrollen beim Höhepunkt",
      "Occhi Rovesciati al Climax",
@@ -2848,23 +2848,23 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
      "Revirar de Olhos no Clímax",
      "Przewracanie Oczami w Szczycie",
      "Закатывание глаз на пике оргазма",
-     "클라이맥스 눈 뒤집힘 / 아헤가오",
-     "絶頂時の白目・アヘ顔ピーク",
-     "高潮翻白眼/阿黑颜峰值",
-     "高潮翻白眼/阿黑顏峰值"},
+     "클라이맥스 눈 뒤집힘",
+     "絶頂時の白目ピーク",
+     "高潮翻白眼峰值",
+     "高潮翻白眼峰值"},
     /* SetEdging */
-    {"Edging Mode (Hold at 96%)",
-     "Mode Edging (Bloquer à 96%)",
-     "Edging-Modus (Bei 96% halten)",
-     "Modalità Edging (Ferma al 96%)",
-     "Modo Edging (Mantener al 96%)",
-     "Modo Edging (Segurar em 96%)",
-     "Tryb Edging (Zatrzymaj na 96%)",
-     "Режим эджинга (удержание на 96%)",
-     "에징 모드 (96%에서 유지)",
-     "寸止めモード (96%で維持)",
-     "边缘控精模式 (保持在96%)",
-     "邊緣控精模式 (保持在96%)"},
+    {"No Auto-Orgasm (Hold at 96%)",
+     "Sans Orgasme Auto (Bloquer à 96%)",
+     "Kein Auto-Orgasmus (Bei 96% halten)",
+     "Niente Orgasmo Auto (Ferma al 96%)",
+     "Sin Orgasmo Auto (Frenar al 96%)",
+     "Sem Orgasmo Auto (Parar em 96%)",
+     "Bez Auto-Orgazmu (Stop na 96%)",
+     "Без авто-оргазма (стоп на 96%)",
+     "자동 오르가즘 끄기 (96% 정지)",
+     "自動絶頂なし (96%で停止)",
+     "关闭自动高潮 (停在96%)",
+     "關閉自動高潮 (停在96%)"},
     /* SetClimaxSlowMo */
     {"Climax Slow-Motion Effect",
      "Ralenti au Climax",
@@ -3113,6 +3113,111 @@ inline const char* translateNavLabel(const char* raw) {
         }
     }
     return raw;
+}
+
+// Plain-language 1-line explanation for the currently highlighted setting in SETTINGS_MENU.
+inline const char* settingDesc(Str id) {
+    const bool ru = (getLang() == Lang::RU);
+    switch (id) {
+        case Str::SetContactIK:
+            return ru ? "Подтягивает кисти и пальцы к телу партнёра, чтобы руки не висели в воздухе."
+                      : "Pulls hands and fingers onto the partner's body so they don't float.";
+        case Str::SetHeadIK:
+            return ru ? "Плавно доворачивает голову и шею актёров в сторону партнёра."
+                      : "Gently turns actors' head and neck toward their partner.";
+        case Str::SetLegIK:
+            return ru ? "Фиксирует ступни на полу в стоячих позах, убирая скольжение."
+                      : "Plants feet onto the floor in standing poses to prevent sliding.";
+        case Str::SetBodyPhysics:
+            return ru ? "Реалистичная физика груди, ягодиц, живота и мошонки при движении."
+                      : "Real-time breast, glute, belly, and scrotum physics during motion.";
+        case Str::SetPPA:
+            return ru ? "Плавная эрекция по возбуждению, инерция при толчках и пульсация на оргазме."
+                      : "Arousal-driven erection, thrust inertia, and climax throbbing.";
+        case Str::SetPPAStrength:
+            return ru ? "Множитель амплитуды инерции и пульсации пениса (0 = выкл, 1 = норма)."
+                      : "Multiplier for penis inertia and climax pulse strength (1.0 = normal).";
+        case Str::SetBreathingSpasms:
+            return ru ? "Живое движение груди/живота от дыхания и мелкая дрожь тела при оргазме."
+                      : "Chest/belly breathing motion and subtle body tremors during climax.";
+        case Str::SetHairBaldFix:
+            return ru ? "Убирает просвечивание скальпа (лысину) у длинных волос при наклоне головы."
+                      : "Prevents strand-hair scalp baldness when the head tilts back.";
+        case Str::SetPenetrationAim:
+            return ru ? "Автоматически выравнивает направление контакта и не даёт выходить через живот."
+                      : "Aligns penetration aim automatically and blocks belly clipping.";
+        case Str::SetAutoScaleActors:
+            return ru ? "Подгоняет рост партнёров друг под друга, чтобы позы сходились точно."
+                      : "Adjusts partner height so poses align cleanly.";
+        case Str::SetMaxPartnerScale:
+            return ru ? "Максимально допустимое изменение роста партнёра при авто-подгонке."
+                      : "Maximum allowed partner height scaling during auto-alignment.";
+        case Str::SetPartialUndress:
+            return ru ? "Снимает только нужную для текущей позы одежду (верх или низ), а не всё сразу."
+                      : "Removes only clothes needed for the current pose instead of everything.";
+        case Str::SetApplyAnatomy:
+            return ru ? "Включает соски и гениталии (BodyDetails) при раздевании и спавне."
+                      : "Applies nipples and genitals (BodyDetails) when undressed.";
+        case Str::SetExcDecayRate:
+            return ru ? "Как быстро падает шкала возбуждения в паузах и спокойных позах."
+                      : "How fast excitement drops during pauses or idle poses.";
+        case Str::SetPostOrgasmExc:
+            return ru ? "До какого процента опустится шкала возбуждения после оргазма."
+                      : "Excitement percentage remaining after an orgasm finishes.";
+        case Str::SetAutoClimaxAnims:
+            return ru ? "Автоматически переключает на специальную анимацию кульминации при 100%."
+                      : "Automatically switches to a climax animation at 100% excitement.";
+        case Str::SetAfterglow:
+            return ru ? "7.5 сек расслабленной мимики и спокойного дыхания сразу после оргазма."
+                      : "7.5s of relaxed facial mood and soft breathing after climax.";
+        case Str::SetClimaxAhegao:
+            return ru ? "Закатывание глаз вверх и приоткрытый рот на пике оргазма."
+                      : "Upward eye-roll and open-mouth expression at orgasm peak.";
+        case Str::SetEdging:
+            return ru ? "Останавливает шкалу на 96% без авто-оргазма; кончить вручную — клавишей [P]."
+                      : "Holds excitement at 96% without auto-orgasm; press [P] for manual climax.";
+        case Str::SetClimaxSlowMo:
+            return ru ? "Плавное кинематографичное замедление анимации на пике оргазма."
+                      : "Subtle cinematic animation slow-motion during climax peak.";
+        case Str::SetAutoPullout:
+            return ru ? "В авто-режиме сам переходит на финиш снаружи перед оргазмом."
+                      : "In Auto-Mode, automatically switches to a pullout finish near climax.";
+        case Str::SetAutoPulloutThresh:
+            return ru ? "Процент возбуждения, на котором авто-режим запускает финиш снаружи."
+                      : "Excitement percentage that triggers automatic pullout in Auto-Mode.";
+        case Str::SetAutoForeplayThresh:
+            return ru ? "Уровень возбуждения, после которого авто-режим переходит от прелюдии к сексу."
+                      : "Excitement threshold where Auto-Mode moves from foreplay to sex.";
+        case Str::SetStrokeFoley:
+            return ru ? "Синхронные звуки ритма и шлепков кожи в такт анимации."
+                      : "Rhythm-synced skin contact and slap sound effects.";
+        case Str::SetUseNativeMood:
+            return ru ? "Использует встроенные игровые эмоции лица GTA поверх процедурной мимики."
+                      : "Layers GTA's built-in facial moods underneath procedural expressions.";
+        case Str::SetAutoEyeContact:
+            return ru ? "Актёры сами смотрят друг другу в глаза (и в камеру в режиме POV)."
+                      : "Actors automatically make eye contact (and look at you in POV).";
+        case Str::SetFreeCamOrbit:
+            return ru ? "Свободная камера крутится вокруг сцены вместо свободного полёта (Tab — перекл.)."
+                      : "FreeCam orbits around the scene instead of free-fly (Tab toggles).";
+        case Str::SetCineAutoStart:
+            return ru ? "Сразу включает режим кинокамеры (Director) при старте сцены вместо POV."
+                      : "Starts scenes directly in Cinematic Director mode instead of POV.";
+        case Str::SetCineCutInterval:
+            return ru ? "Через сколько секунд кинокамера сама меняет ракурс (вручную — Tab)."
+                      : "Seconds between automatic Director shot cuts (manual cut: Tab).";
+        case Str::SetCineClimaxFocus:
+            return ru ? "Мгновенно переключает кинокамеру на крупный план лица в момент оргазма."
+                      : "Cuts straight to a hero face close-up when orgasm triggers.";
+        case Str::SetCineHandheld:
+            return ru ? "Сила лёгкого живого покачивания камеры, как при съёмке с рук."
+                      : "Strength of subtle organic handheld camera sway.";
+        case Str::SetCineWallAvoid:
+            return ru ? "Подтягивает кинокамеру ближе, чтобы она не проваливалась сквозь стены."
+                      : "Pulls the cinematic camera inward to avoid clipping through walls.";
+        default:
+            return nullptr;
+    }
 }
 
 }  // namespace ostim::i18n

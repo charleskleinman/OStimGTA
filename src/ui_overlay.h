@@ -2544,31 +2544,87 @@ private:
         }
     }
 
-    // Compact 65% Hotkey Strip (Bottom Center) — includes Cinematic/POV & mouse-wheel zoom
+    // Context-aware 65% Hotkey Strip (Bottom Center):
+    //   Top bar    = mode-specific controls for the currently active camera (POV / Director / FreeCam / Normal)
+    //   Bottom bar = general in-scene controls
     void drawHotkeyStrip(const UiViewState& st) {
         using i18n::Str;
         using i18n::tr;
         const KeyHintLabels& k = st.keyHints;
-        char strip[352];
+        const bool ru = (i18n::getLang() == i18n::Lang::RU);
+
+        // ---- 1. Active-Mode Context Bar (right above general strip) ----
+        char ctxStrip[320] = {};
+        uint32_t ctxAccent = col::kAccentTeal;
+        if (st.freeCamActive) {
+            ctxAccent = col::kAccentTeal;
+            std::snprintf(ctxStrip, sizeof(ctxStrip),
+                          ru ? "FreeCam:  [WASD] Полёт  [Q/E] Верх/Низ  [Shift/Alt] Скор.  [Tab] Орбита  [Колёсико / [ ]] Зум  [%s] Выход"
+                             : "FreeCam:  [WASD] Move  [Q/E] Up/Down  [Shift/Alt] Speed  [Tab] Orbit  [Wheel / [ ]] Zoom  [%s] Exit",
+                          k.freeCam.c_str());
+        } else if (st.cinematicCamMode == 1) {
+            ctxAccent = col::kAccentPurple;
+            std::snprintf(ctxStrip, sizeof(ctxStrip),
+                          ru ? "КИНО (Director):  [Tab] Сменить ракурс  [Колёсико / [ ]] Зум  [%s / Shift+%s] След./Пред. камера"
+                             : "DIRECTOR:  [Tab] Next Shot  [Wheel / [ ]] Zoom  [%s / Shift+%s] Next/Prev Cam",
+                          k.cinematicCam.c_str(), k.cinematicCam.c_str());
+        } else if (st.cinematicCamMode == 2) {
+            ctxAccent = col::kAccentPink;
+            std::snprintf(ctxStrip, sizeof(ctxStrip),
+                          ru ? "POV %d:  [Мышь] Осмотр  [Колёсико / [ ]] Зум (FOV)  [%s / Shift+%s] След./Пред. камера"
+                             : "POV %d:  [Mouse] Look  [Wheel / [ ]] Zoom (FOV)  [%s / Shift+%s] Next/Prev Cam",
+                          st.cinematicPovIdx + 1, k.cinematicCam.c_str(), k.cinematicCam.c_str());
+        } else {
+            ctxAccent = col::kTextDim;
+            std::snprintf(ctxStrip, sizeof(ctxStrip),
+                          ru ? "Камера:  [Мышь] Обзор  [Колёсико] Зум  [%s] Вкл. POV/Кино  [%s] Вкл. FreeCam"
+                             : "Camera:  [Mouse] Look  [Wheel] Zoom  [%s] POV/Director  [%s] FreeCam",
+                          k.cinematicCam.c_str(), k.freeCam.c_str());
+        }
+
+        if (st.edgingActive) {
+            const size_t curLen = std::strlen(ctxStrip);
+            if (curLen + 1 < sizeof(ctxStrip)) {
+                std::snprintf(ctxStrip + curLen, sizeof(ctxStrip) - curLen,
+                              ru ? "   |   [%s] Кончить (96%% стоп)"
+                                 : "   |   [%s] Manual Climax (96%% hold)",
+                              k.pullout.c_str());
+            }
+        }
+
+        const float ctxPad   = iconWidthForHeight(0.024f) * 1.1f;
+        const float ctxTextW = static_cast<float>(utf8Codepoints(ctxStrip)) * iconWidthForHeight(0.0110f) * 0.56f;
+        const float ctxW     = std::clamp(ctxTextW + ctxPad, 0.16f, 0.94f);
+        constexpr float ctxH = 0.024f;
+        const float ctxX     = 0.5f - ctxW * 0.5f;
+        constexpr float ctxY = 0.935f;
+        drawFrameBox(ctxX, ctxY, ctxW, ctxH, 0x0D1117D8u, col::kBorder);
+        drawRect(ctxX + 0.001f, ctxY + 0.002f, 0.0024f, ctxH - 0.004f, ctxAccent);
+        drawText(ctxStrip, 0.5f, ctxY + 0.0045f, 0.0110f, col::kTextPrimary, 1);
+
+        // ---- 2. General Scene Controls Bar (Bottom Center) ----
+        char strip[384];
         std::snprintf(strip, sizeof(strip),
-                      "[%s] %s  [%s] FreeCam  [%s] %s  %s  [%s][%s] %s  [%s] %s  [%s] %s  [%s] %s  [%s] %s  [%s] %s",
+                      "[%s] %s  [%s] %s  [%s] FreeCam  [%s][%s] %s  [%s] %s  [%s] %s  [%s] %s  [%s] %s  [%s] HUD  [%s] %s",
                       k.menuStart.c_str(), tr(Str::HudMenu),
-                      k.freeCam.c_str(),
                       k.cinematicCam.c_str(), tr(Str::HudCine),
-                      tr(Str::HudWheelZoom),
+                      k.freeCam.c_str(),
                       k.speedDown.c_str(), k.speedUp.c_str(), tr(Str::HudSpeed),
                       k.alignMenu.c_str(), tr(Str::HudAlign),
                       k.searchMenu.c_str(), tr(Str::HudSearch),
                       k.autoMode.c_str(), tr(Str::HudAuto),
                       k.pullout.c_str(), tr(Str::HudPullout),
+                      k.toggleHud.c_str(),
                       k.endScene.c_str(), tr(Str::HudStop));
 
-        constexpr float w = 0.88f;
-        constexpr float h = 0.028f;
-        constexpr float x = 0.5f - w * 0.5f;
-        constexpr float y = 0.962f;
+        const float pad   = iconWidthForHeight(0.026f) * 1.1f;
+        const float textW = static_cast<float>(utf8Codepoints(strip)) * iconWidthForHeight(0.0114f) * 0.56f;
+        const float w     = std::clamp(textW + pad, 0.22f, 0.94f);
+        constexpr float h = 0.026f;
+        const float x     = 0.5f - w * 0.5f;
+        constexpr float y = 0.963f;
         drawFrameBox(x, y, w, h, 0x0D1117CCu, col::kBorder);
-        drawText(strip, 0.5f, y + 0.0060f, 0.0118f, col::kTextSecondary, 1);
+        drawText(strip, 0.5f, y + 0.0052f, 0.0114f, col::kTextSecondary, 1);
     }
 
     // Panel Header Helper
@@ -3355,7 +3411,11 @@ private:
 
         const int visible = std::min(totalRows, kMaxVisibleRows);
         const float listH = static_cast<float>(visible) * rowH + 0.010f;
-        const float h     = headerH + tabsH + listH + footerH;
+        const char* curDesc = (cursor >= 0 && cursor < itemCount)
+                                  ? i18n::settingDesc(items[cursor].labelId)
+                                  : nullptr;
+        const float descH = (curDesc != nullptr) ? 0.030f : 0.0f;
+        const float h     = headerH + tabsH + listH + descH + footerH;
 
         using i18n::Str;
         using i18n::tr;
@@ -3465,6 +3525,13 @@ private:
         }
 
         drawScrollbar(x + w - 0.007f, listY, listH - 0.010f, scroll, visible, totalRows);
+
+        if (curDesc != nullptr) {
+            const float dy = y + h - footerH - descH;
+            drawRect(x, dy, w, descH, 0x0F172AE6u);
+            drawRect(x, dy, w, 0.0014f, col::kSeparator);
+            drawText(curDesc, x + 0.010f, dy + 0.0075f, 0.0108f, col::kTextSecondary, 0);
+        }
 
         const float fy = y + h - footerH;
         drawRect(x, fy, w, footerH, col::kFooterBg);

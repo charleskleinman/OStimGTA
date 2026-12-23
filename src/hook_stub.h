@@ -1202,6 +1202,7 @@ enum class FilterMode : uint32_t {
     FreeCamKeys    = 1u << 1,  // Swallow movement keys (WASD/QE/Space/Ctrl/Shift/Alt/arrows) during FreeCam
     MenuAndFreeCam = (1u << 0) | (1u << 1),
     AllKeys        = 1u << 2,  // Swallow all keyboard keys (except mouse buttons)
+    SceneActive    = 1u << 3,  // Scene is running: enable custom predicate (weapon wheel/slots + Cine/POV keys)
 };
 
 inline constexpr FilterMode operator|(FilterMode a, FilterMode b) {
