@@ -1009,7 +1009,6 @@ private:
             {Str::SetPPA,              SettingKind::Bool,        &OStimConfig::enablePPA,               nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetPPAStrength,      SettingKind::FloatMult,   nullptr, &OStimConfig::ppaStrength,             0.0f,  2.0f, 0.1f},
             {Str::SetBreathingSpasms,  SettingKind::Bool,        &OStimConfig::enableBreathingAndSpasms,nullptr, 0.0f, 0.0f, 0.0f},
-            {Str::SetHairBaldFix,      SettingKind::Bool,        &OStimConfig::enableHairBaldFix,       nullptr, 0.0f, 0.0f, 0.0f},
             {Str::SetNpcSearchRadius,  SettingKind::FloatMeters, nullptr, &OStimConfig::npcSearchRadius,         4.0f, 40.0f, 2.0f},
             {Str::SetFurnSearchRadius, SettingKind::FloatMeters, nullptr, &OStimConfig::furnitureSearchRadius,   2.0f, 20.0f, 1.0f},
             {Str::SetAutoUseFurniture, SettingKind::Bool,        &OStimConfig::autoUseFurniture,        nullptr, 0.0f, 0.0f, 0.0f},

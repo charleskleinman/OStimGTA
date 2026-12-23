@@ -60,7 +60,7 @@ struct OStimConfig {
     bool  enablePPA             = true;   // Procedural Penis Animations (3D inertia, arousal erection, spline flex, climax throb, thrust impact)
     float ppaStrength           = 1.0f;   // 0.0 .. 2.0 multiplier for PPA physics & climax pulses
     bool  enableBreathingAndSpasms = true; // Procedural chest/belly breathing & orgasm body tremors/spasms
-    bool  enableHairBaldFix     = true;   // strand-hair cranium/occiput shield + BBox expansion (prevents head-tilt baldness while keeping full hair physics)
+    bool  enableHairBaldFix     = false;  // postponed: disabled by default (POV hair-culling BBox hook remains active)
     float npcSearchRadius       = 12.0f;  // meters (4.0 .. 40.0)
     float furnitureSearchRadius = 6.0f;   // meters (2.0 .. 20.0)
     bool  autoUseFurniture      = false;

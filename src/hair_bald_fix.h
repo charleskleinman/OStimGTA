@@ -574,7 +574,7 @@ private:
 // ============================================================================
 //  Global Runtime State & Diagnostics
 // ============================================================================
-inline std::atomic<bool>     g_enabled{true};
+inline std::atomic<bool>     g_enabled{false};
 inline std::atomic<bool>     g_sceneActive{false};
 inline std::atomic<uintptr_t> g_povHideHairSkelObj{0};  // Active First-Person POV actor's crSkeleton (culls strand-hair BBox)
 inline void setSceneActive(bool active) { g_sceneActive.store(active, std::memory_order_relaxed); }
@@ -1189,14 +1189,10 @@ inline bool install(uintptr_t gameBase) {
              biBytes[3] == 0x00 && biBytes[4] == 0x00 && biBytes[5] == 0x00);
     }
 
-    if (g_boneIdxValid) {
-        hair::g_postCollectHook.store(&onAfterCollect, std::memory_order_release);
-    }
-
     const bool bboxOk = hooks::job_hook::installSlot(
         g_bboxSlot, gameBase, reinterpret_cast<hooks::job_hook::JobCallback>(&onUpdateBBox));
-    g_installed.store(g_boneIdxValid || bboxOk, std::memory_order_release);
-    return g_boneIdxValid && bboxOk;
+    g_installed.store(bboxOk, std::memory_order_release);
+    return bboxOk;
 }
 
 inline void shutdown(uintptr_t gameBase, bool processTerminating) {

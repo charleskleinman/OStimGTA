@@ -736,8 +736,7 @@ static bool ensurePoseHookReady() {
     }
     // Strand-hair head-tilt baldness fixer (ShieldStrong physics mode — keeps GPU smh_sim active).
     const bool hairBaldFixOk = hair_fix::install(skel::g_base);
-    logf("HairBaldFix (ShieldStrong): installed=%d enabled=%d",
-         hairBaldFixOk ? 1 : 0, g_cfg.enableHairBaldFix ? 1 : 0);
+    logf("HairPovCull: installed=%d", hairBaldFixOk ? 1 : 0);
     return true;
 }
 
@@ -2014,7 +2013,7 @@ static void applyAllConfigToEngines() {
     skel::g_enableBreathingAndSpasms.store(g_cfg.enableBreathingAndSpasms, std::memory_order_relaxed);
     ppa::g_enabled.store(g_cfg.enablePPA, std::memory_order_relaxed);
     ppa::g_strength.store(std::clamp(g_cfg.ppaStrength, 0.0f, 2.0f), std::memory_order_relaxed);
-    hair_fix::g_enabled.store(g_cfg.enableHairBaldFix, std::memory_order_relaxed);
+    hair_fix::g_enabled.store(false, std::memory_order_relaxed);
 }
 
 // Resolves an index from the Actors Menu Saved Characters list (user-saved entries in g_savedChars only).
