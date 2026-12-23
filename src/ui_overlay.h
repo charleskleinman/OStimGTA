@@ -1589,7 +1589,7 @@ private:
         constexpr int kCount = 12;
         stepCursor(cursor_, scroll_, kCount, up, down);
 
-        if (cursor_ == 7) {  // Cast Preset selector & quick-start
+        if (cursor_ == 0) {  // Cast Preset selector & quick-start (at the very top)
             const int castCount = static_cast<int>(view_.castPresets.size());
             if (castCount > 0) {
                 selectedCastPresetIdx_ = std::clamp(selectedCastPresetIdx_, 0, castCount - 1);
@@ -1608,26 +1608,26 @@ private:
         if (!select) return;
 
         switch (cursor_) {
-            case 0:
+            case 1:
                 pushCommand({UiCommandType::START_2P_SCENE});
                 break;
-            case 1:
+            case 2:
                 pushCommand({UiCommandType::START_3P_SCENE});
                 break;
-            case 2:
+            case 3:
                 pushCommand({UiCommandType::START_1P_SOLO});
                 break;
-            case 3:
+            case 4:
                 pushCommand({UiCommandType::START_PHOTO_SCENE});
                 break;
-            case 4:
+            case 5:
                 setPanelLocked(UiPanel::SEARCH_MENU);
                 break;
-            case 5:
+            case 6:
                 pushCommand({UiCommandType::SCAN_FURNITURE});
                 setPanelLocked(UiPanel::FURNITURE_MENU);
                 break;
-            case 6:
+            case 7:
                 setPanelLocked(UiPanel::APPEARANCE_MENU);
                 break;
             case 8:
@@ -3118,6 +3118,7 @@ private:
             const char* icon;
         };
         const StartRow rows[kRows] = {
+            {ru ? "Пресет состава" : "Cast Preset",   castHint, castCount > 0 ? col::kAccentPurple : col::kTextDim, ""},
             {tr(Str::Start2P),           npcHint,     st.hasNearestNpc ? col::kAccentGreen : col::kTextDim, "OStim/symbols/gender_mf"},
             {tr(Str::Start3P),           npc3pHint,   (st.nearbyAdultNpcCount >= 2) ? col::kAccentPurple : col::kTextDim, "OStim/symbols/gender_mff"},
             {tr(Str::Start1P),           "1P",        col::kAccentBlue,  "OStim/symbols/gender_f"},
@@ -3125,7 +3126,6 @@ private:
             {tr(Str::StartCatalog),      catalogHint, col::kAccentPurple, ""},
             {tr(Str::StartFurniture),    furnHint,    col::kAccentAmber, "OStim/positional/squatting_f"},
             {tr(Str::StartAppearance),   "▸",         col::kAccentPink,  ""},
-            {ru ? "Пресет состава" : "Cast Preset",   castHint, castCount > 0 ? col::kAccentPurple : col::kTextDim, ""},
             {tr(Str::StartSavedChars),   savedHint,   col::kAccentPink,  ""},
             {tr(Str::StartSettings),     "INI",       col::kTextSecondary, ""},
             {tr(Str::StartKeybinds),     "KEY",       col::kAccentTeal, ""},
