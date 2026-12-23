@@ -2976,14 +2976,14 @@ private:
             }
         }
 
-        const float ctxPad   = iconWidthForHeight(0.024f) * 1.1f;
-        const float ctxTextW = static_cast<float>(utf8Codepoints(ctxStrip)) * iconWidthForHeight(0.0110f) * 0.56f;
-        const float ctxW     = std::clamp(ctxTextW + ctxPad, 0.16f, 0.94f);
+        const float ctxPad   = iconWidthForHeight(0.024f) * 1.8f;
+        const float ctxTextW = static_cast<float>(utf8Codepoints(ctxStrip)) * iconWidthForHeight(0.0110f) * 0.72f;
+        const float ctxW     = std::clamp(ctxTextW + ctxPad, panelWidth(0.16f), 0.96f);
         constexpr float ctxH = 0.024f;
         const float ctxX     = 0.5f - ctxW * 0.5f;
         constexpr float ctxY = 0.935f;
         drawFrameBox(ctxX, ctxY, ctxW, ctxH, 0x0D1117D8u, col::kBorder);
-        drawRect(ctxX + 0.001f, ctxY + 0.002f, 0.0024f, ctxH - 0.004f, ctxAccent);
+        drawRect(ctxX + panelWidth(0.001f), ctxY + 0.002f, panelWidth(0.0024f), ctxH - 0.004f, ctxAccent);
         drawText(ctxStrip, 0.5f, ctxY + 0.0045f, 0.0110f, col::kTextPrimary, 1);
 
         // ---- 2. General Scene Controls Bar (Bottom Center) ----
@@ -3002,9 +3002,9 @@ private:
                       k.hideAllUi.c_str(), ru ? "Скрыть UI" : "Hide UI",
                       k.endScene.c_str(), tr(Str::HudStop));
 
-        const float pad   = iconWidthForHeight(0.026f) * 1.1f;
-        const float textW = static_cast<float>(utf8Codepoints(strip)) * iconWidthForHeight(0.0114f) * 0.56f;
-        const float w     = std::clamp(textW + pad, 0.22f, 0.94f);
+        const float pad   = iconWidthForHeight(0.026f) * 1.8f;
+        const float textW = static_cast<float>(utf8Codepoints(strip)) * iconWidthForHeight(0.0114f) * 0.72f;
+        const float w     = std::clamp(textW + pad, panelWidth(0.22f), 0.96f);
         constexpr float h = 0.026f;
         const float x     = 0.5f - w * 0.5f;
         constexpr float y = 0.963f;

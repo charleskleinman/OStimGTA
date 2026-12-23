@@ -119,6 +119,12 @@ constexpr uint64_t _GET_PED_DIRT_LEVEL                   = 0xE9FD50E9639E69CCull
 // ---- Localization ----
 constexpr uint64_t GET_CURRENT_LANGUAGE                  = 0x397CA033246E825Aull;
 
+// ---- Weapon Holster / Reticle Suppression ----
+constexpr uint64_t GET_CURRENT_PED_WEAPON                = 0x465FE2ABC5781BB4ull;
+constexpr uint64_t SET_CURRENT_PED_WEAPON                = 0xAB6883F352096D4Dull;
+constexpr uint64_t HIDE_PED_WEAPON_FOR_SCRIPTED_CUTSCENE = 0x68F53F867A8BBED0ull;
+constexpr uint32_t kUnarmedWeaponHash                    = 0x5595784Fu;
+
 }  // namespace nid
 
 // ============================================================================
@@ -490,6 +496,29 @@ inline void setScriptedSceneMode(bool enable) {
     if (nativeExists(nid::_CAM_SET_SCRIPTED_SCENE_MODE)) {
         vh::invoke<void>(nid::_CAM_SET_SCRIPTED_SCENE_MODE, enable ? TRUE : FALSE);
     }
+}
+
+inline void forcePedUnarmed(Ped ped) {
+    if (!ped.valid() || !nativeExists(nid::SET_CURRENT_PED_WEAPON)) return;
+    bool needSwitch = true;
+    if (nativeExists(nid::GET_CURRENT_PED_WEAPON)) {
+        alignas(16) Hash curWeapon = 0;
+        const BOOL ok = vh::invoke<BOOL>(nid::GET_CURRENT_PED_WEAPON, ped,
+                                         reinterpret_cast<Any>(&curWeapon), 0, FALSE);
+        if (ok != FALSE && curWeapon == nid::kUnarmedWeaponHash) {
+            needSwitch = false;
+        }
+    }
+    if (needSwitch) {
+        vh::invoke<void>(nid::SET_CURRENT_PED_WEAPON, ped,
+                         static_cast<Hash>(nid::kUnarmedWeaponHash),
+                         TRUE, 0, FALSE, FALSE, 4);
+    }
+}
+
+inline void hidePedWeaponForCutscene(Ped ped, bool hide) {
+    if (!ped.valid() || !nativeExists(nid::HIDE_PED_WEAPON_FOR_SCRIPTED_CUTSCENE)) return;
+    vh::invoke<void>(nid::HIDE_PED_WEAPON_FOR_SCRIPTED_CUTSCENE, ped, hide ? 1 : 0);
 }
 
 // ---- Screen Fade ----

@@ -262,9 +262,9 @@ static bool kbFilterCustomPred(int vk) {
             return true;
         }
     }
-    if (hooks::kb_filter::hasMode(mode, hooks::kb_filter::FilterMode::SceneActive) &&
-        !hooks::kb_filter::hasMode(mode, hooks::kb_filter::FilterMode::MenuKeys)) {
+    if (hooks::kb_filter::hasMode(mode, hooks::kb_filter::FilterMode::SceneActive)) {
         // Prevent GTA weapon wheel / quick-draw / weapon hotkeys from pulling out a gun mid-scene
+        // (even when SCENE_MENU is open and the user presses Tab for compact mode!)
         if (vk == VK_TAB || (vk >= '0' && vk <= '9')) {
             return true;
         }
@@ -313,7 +313,7 @@ static std::atomic<ULONGLONG> g_menuClosedAtMs{0};
 
 static void syncKbFilterMode() {
     const ui::UiPanel curPanel = g_ui.currentPanel();
-    const bool menuOpen = (curPanel != ui::UiPanel::NONE && curPanel != ui::UiPanel::HUD_ONLY);
+    const bool menuOpen = g_ui.isMenuOpen();
     const bool textInput = menuOpen && g_ui.isTextInputActive();
     g_searchMenuOpen.store(curPanel == ui::UiPanel::SEARCH_MENU, std::memory_order_relaxed);
     g_settingsMenuOpen.store(curPanel == ui::UiPanel::SETTINGS_MENU, std::memory_order_relaxed);
@@ -1712,6 +1712,7 @@ static void stopActiveScene(bool redress) {
     }
     restoreHiddenPlayer(true);
     restoreHiddenSceneNpcs();
+    nat::hidePedWeaponForCutscene(nat::playerPedId(), false);
     if (g_scriptedSceneCamMode) {
         nat::setScriptedSceneMode(false);
         g_scriptedSceneCamMode = false;
@@ -4006,9 +4007,14 @@ static void scriptMain() {
         }
 
         // ---- 5. Tick FreeCam / Normal-Mode Scene Zoom Camera ----
+        const Ped curPlayerPed = nat::playerPedId();
+        if (g_thread.isActive() && curPlayerPed.valid() && nat::doesEntityExist(curPlayerPed)) {
+            nat::forcePedUnarmed(curPlayerPed);
+            nat::hidePedWeaponForCutscene(curPlayerPed, true);
+        }
         const Vector3 camCenter = g_thread.isActive()
                                       ? g_thread.anchorPos()
-                                      : nat::getEntityCoords(nat::playerPedId());
+                                      : nat::getEntityCoords(curPlayerPed);
         const ui::UiPanel curPanel = g_ui.currentPanel();
         const bool menuOpen        = (curPanel != ui::UiPanel::NONE && curPanel != ui::UiPanel::HUD_ONLY);
         const bool typingOrRebind  = g_ui.isTextInputActive() || (g_ui.rebindCaptureIndex() >= 0);

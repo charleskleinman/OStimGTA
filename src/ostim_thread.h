@@ -1514,6 +1514,8 @@ private:
         nat::freezeEntityPosition(ped, true);
         nat::setEntityInvincible(ped, true);
         nat::setEntityVelocity(ped, {0.0f, 0.0f, 0.0f});
+        nat::forcePedUnarmed(ped);
+        nat::hidePedWeaponForCutscene(ped, true);
         nat::taskStandStill(ped, -1);
     }
 
@@ -1533,6 +1535,7 @@ private:
         nat::setBlockingOfNonTemporaryEvents(a.ped, false);
         nat::setPedKeepTask(a.ped, false);
         nat::setPedCanUseAutoConversationLookat(a.ped, true);
+        nat::hidePedWeaponForCutscene(a.ped, false);
         nat::clearPedTasks(a.ped, true, true);
         nat::setEntityVelocity(a.ped, {0.0f, 0.0f, 0.0f});
     }
