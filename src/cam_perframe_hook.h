@@ -220,38 +220,17 @@ inline bool keyDownFast(int vk) {
     return (state & 0x8000) != 0;
 }
 
-// Guarded direct write into camScriptedCamera's camFrame (+0x20 mat3x3, +0x50 packed world pos, +0x70 fov).
-inline bool guardedWriteCamFrame(uintptr_t gameBase,
+// Guarded direct write of an orthonormal 3D basis (+X right, +Y forward, +Z up) into camScriptedCamera.
+inline bool guardedWriteCamBasis(uintptr_t gameBase,
                                  int camHandle,
                                  const cine_math::Vec3& pos,
-                                 float pitchRad,
-                                 float rollRad,
-                                 float yawRad,
+                                 const cine_math::Vec3& right,
+                                 const cine_math::Vec3& fwd,
+                                 const cine_math::Vec3& up,
                                  float fovDeg) {
     if (!gameBase || camHandle < 0) return false;
-    if (!std::isfinite(pos.x + pos.y + pos.z + pitchRad + rollRad + yawRad + fovDeg)) return false;
-
-    const float cp = std::cos(pitchRad);
-    const float sp = std::sin(pitchRad);
-    const float cy = std::cos(yawRad);
-    const float sy = std::sin(yawRad);
-    const float cr = std::cos(rollRad);
-    const float sr = std::sin(rollRad);
-
-    // RAGE camera basis (rotation order 2 = ZXY: +X right, +Y forward, +Z up)
-    const float fwd[3]    = {-sy * cp, cy * cp, sp};
-    const float right0[3] = {cy, sy, 0.0f};
-    const float up0[3]    = {sy * sp, -cy * sp, cp};
-    const float right[3]  = {
-        right0[0] * cr - up0[0] * sr,
-        right0[1] * cr - up0[1] * sr,
-        right0[2] * cr - up0[2] * sr
-    };
-    const float up[3]     = {
-        up0[0] * cr + right0[0] * sr,
-        up0[1] * cr + right0[1] * sr,
-        up0[2] * cr + right0[2] * sr
-    };
+    if (!std::isfinite(pos.x + pos.y + pos.z + right.x + right.y + right.z +
+                       fwd.x + fwd.y + fwd.z + up.x + up.y + up.z + fovDeg)) return false;
 
     // GTA VI 32m sector-grid packed world position (matches SetCamCoord_impl @ 0x05DAD4E8)
     const float sx = std::trunc(pos.x / 32.0f);
@@ -279,9 +258,9 @@ inline bool guardedWriteCamFrame(uintptr_t gameBase,
         auto* pDst = reinterpret_cast<float*>(camObj + 0x50);
         auto* fDst = reinterpret_cast<float*>(camObj + 0x70);
 
-        col0[0] = right[0]; col0[1] = right[1]; col0[2] = right[2];
-        col1[0] = fwd[0];   col1[1] = fwd[1];   col1[2] = fwd[2];
-        col2[0] = up[0];    col2[1] = up[1];    col2[2] = up[2];
+        col0[0] = right.x; col0[1] = right.y; col0[2] = right.z;
+        col1[0] = fwd.x;   col1[1] = fwd.y;   col1[2] = fwd.z;
+        col2[0] = up.x;    col2[1] = up.y;    col2[2] = up.z;
         pDst[0] = packedPos[0]; pDst[1] = packedPos[1]; pDst[2] = packedPos[2]; pDst[3] = packedPos[3];
         *fDst   = clampedFov;
         return true;
@@ -289,6 +268,33 @@ inline bool guardedWriteCamFrame(uintptr_t gameBase,
         g_camHook.faults.fetch_add(1u, std::memory_order_relaxed);
         return false;
     }
+}
+
+// Guarded direct write into camScriptedCamera's camFrame (+0x20 mat3x3, +0x50 packed world pos, +0x70 fov).
+inline bool guardedWriteCamFrame(uintptr_t gameBase,
+                                 int camHandle,
+                                 const cine_math::Vec3& pos,
+                                 float pitchRad,
+                                 float rollRad,
+                                 float yawRad,
+                                 float fovDeg) {
+    if (!gameBase || camHandle < 0) return false;
+    if (!std::isfinite(pos.x + pos.y + pos.z + pitchRad + rollRad + yawRad + fovDeg)) return false;
+
+    const float cp = std::cos(pitchRad);
+    const float sp = std::sin(pitchRad);
+    const float cy = std::cos(yawRad);
+    const float sy = std::sin(yawRad);
+    const float cr = std::cos(rollRad);
+    const float sr = std::sin(rollRad);
+
+    // RAGE camera basis (rotation order 2 = ZXY: +X right, +Y forward, +Z up)
+    const cine_math::Vec3 fwd{-sy * cp, cy * cp, sp};
+    const cine_math::Vec3 right0{cy, sy, 0.0f};
+    const cine_math::Vec3 up0{sy * sp, -cy * sp, cp};
+    const cine_math::Vec3 right = right0 * cr - up0 * sr;
+    const cine_math::Vec3 up    = up0 * cr + right0 * sr;
+    return guardedWriteCamBasis(gameBase, camHandle, pos, right, fwd, up, fovDeg);
 }
 
 // Lock-free read of live 80-FPS face/hip pose from skel::g_actorContactCache
@@ -496,18 +502,10 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
                 ctx.actors[pIdx], g_camHook.povGlanceYaw, g_camHook.povGlancePitch,
                 s.povFovDeg, s.handheldStrength, static_cast<float>(g_camHook.totalTimeSec),
                 &ctx, pIdx);
-            // Snap accumulated glance back to torso/neck boundary when clamped so mouse has zero dead-zone
-            {
-                float bPitch = 0.0f, bYaw = 0.0f;
-                cine_math::dirToPitchYaw(ctx.actors[pIdx].faceFwd, bPitch, bYaw);
-                const float yawErr = std::abs(cine_math::wrapPi(tgt.yawRad - (bYaw + g_camHook.povGlanceYaw)));
-                const float pitErr = std::abs(tgt.pitchRad - std::clamp(bPitch + g_camHook.povGlancePitch, -1.48f, 1.45f));
-                if (yawErr > 0.02f) {
-                    g_camHook.povGlanceYaw = cine_math::wrapPi(tgt.yawRad - bYaw);
-                }
-                if (pitErr > 0.02f) {
-                    g_camHook.povGlancePitch = std::clamp(tgt.pitchRad - bPitch, -2.10f, 1.80f);
-                }
+            // Snap accumulated glance back to torso/neck boundary in head-relative frame (zero zenith gimbal error)
+            if (tgt.glanceClamped) {
+                g_camHook.povGlanceYaw   = tgt.clampedGlanceYaw;
+                g_camHook.povGlancePitch = tgt.clampedGlancePit;
             }
         }
 
@@ -521,18 +519,46 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
             const float rotA = cine_math::expAlpha(dt, rotRate);
             g_camHook.cineCurPose.pos      = cine_math::lerp(g_camHook.cineCurPose.pos, tgt.pos, posA);
             g_camHook.cineCurPose.focusPos = cine_math::lerp(g_camHook.cineCurPose.focusPos, tgt.focusPos, posA);
+            if (tgt.hasBasis) {
+                if (!g_camHook.cineCurPose.hasBasis) {
+                    g_camHook.cineCurPose.camRight = tgt.camRight;
+                    g_camHook.cineCurPose.camFwd   = tgt.camFwd;
+                    g_camHook.cineCurPose.camUp    = tgt.camUp;
+                    g_camHook.cineCurPose.hasBasis = true;
+                } else {
+                    const cine_math::Vec3 f = cine_math::normalize(
+                        cine_math::lerp(g_camHook.cineCurPose.camFwd, tgt.camFwd, rotA), tgt.camFwd);
+                    const cine_math::Vec3 u0 = cine_math::normalize(
+                        cine_math::lerp(g_camHook.cineCurPose.camUp, tgt.camUp, rotA), tgt.camUp);
+                    const cine_math::Vec3 r = cine_math::normalize(cine_math::cross(f, u0), tgt.camRight);
+                    const cine_math::Vec3 u = cine_math::normalize(cine_math::cross(r, f), tgt.camUp);
+                    g_camHook.cineCurPose.camRight = r;
+                    g_camHook.cineCurPose.camFwd   = f;
+                    g_camHook.cineCurPose.camUp    = u;
+                }
+            } else {
+                g_camHook.cineCurPose.hasBasis = false;
+            }
             g_camHook.cineCurPose.pitchRad += (tgt.pitchRad - g_camHook.cineCurPose.pitchRad) * rotA;
             g_camHook.cineCurPose.yawRad    = cine_math::lerpAngle(g_camHook.cineCurPose.yawRad, tgt.yawRad, rotA);
             g_camHook.cineCurPose.rollRad  += (tgt.rollRad - g_camHook.cineCurPose.rollRad) * rotA;
             g_camHook.cineCurPose.fovDeg   += (tgt.fovDeg - g_camHook.cineCurPose.fovDeg) * cine_math::expAlpha(dt, 6.0f);
         }
 
-        if (guardedWriteCamFrame(g_camHook.gameBase, s.camHandle,
-                                 g_camHook.cineCurPose.pos,
-                                 g_camHook.cineCurPose.pitchRad,
-                                 g_camHook.cineCurPose.rollRad,
-                                 g_camHook.cineCurPose.yawRad,
-                                 g_camHook.cineCurPose.fovDeg)) {
+        const bool wrote = g_camHook.cineCurPose.hasBasis
+            ? guardedWriteCamBasis(g_camHook.gameBase, s.camHandle,
+                                   g_camHook.cineCurPose.pos,
+                                   g_camHook.cineCurPose.camRight,
+                                   g_camHook.cineCurPose.camFwd,
+                                   g_camHook.cineCurPose.camUp,
+                                   g_camHook.cineCurPose.fovDeg)
+            : guardedWriteCamFrame(g_camHook.gameBase, s.camHandle,
+                                   g_camHook.cineCurPose.pos,
+                                   g_camHook.cineCurPose.pitchRad,
+                                   g_camHook.cineCurPose.rollRad,
+                                   g_camHook.cineCurPose.yawRad,
+                                   g_camHook.cineCurPose.fovDeg);
+        if (wrote) {
             g_camHook.writes.fetch_add(1u, std::memory_order_relaxed);
         }
         return;

@@ -148,6 +148,8 @@ struct ShotSpec {
     float        azimOffRad = 0.0f;   // azimuth offset
     float        durationSec = 9.0f;
     bool         isOrgasmCut = false;
+    Vec3         anchorFwd{0.0f, 1.0f, 0.0f};  // shot-start faceFwd anchor (prevents camera whipping with head bob)
+    bool         hasAnchorFwd = false;
 };
 
 struct CameraPose {
@@ -157,6 +159,15 @@ struct CameraPose {
     float rollRad  = 0.0f;
     float yawRad   = 0.0f;
     float fovDeg   = 46.0f;
+    // Gimbal-free orthonormal 3D basis (+X right, +Y forward, +Z up) used by First-Person POV
+    bool  hasBasis = false;
+    Vec3  camRight{1.0f, 0.0f, 0.0f};
+    Vec3  camFwd{0.0f, 1.0f, 0.0f};
+    Vec3  camUp{0.0f, 0.0f, 1.0f};
+    // Optional glance snap-back (in head-relative frame) when torso/neck clamp engaged
+    bool  glanceClamped    = false;
+    float clampedGlanceYaw = 0.0f;
+    float clampedGlancePit = 0.0f;
 };
 
 // Short human-readable shot tag for HUD display
@@ -185,6 +196,21 @@ inline ShotSpec chooseNextShot(const ShotContext& ctx,
     s.sideSign = (sideRng01 >= 0.5f) ? 1.0f : -1.0f;
     const float baseDur = std::clamp(cutIntervalSec, 3.0f, 30.0f);
 
+    auto lockFaceAnchor = [&](ShotSpec& sp) {
+        if (sp.type != CineShotType::FaceCloseUp && sp.type != CineShotType::PartnerReaction) return;
+        const int fi = std::clamp(sp.focusActor, 0, std::max(0, ctx.actorCount - 1));
+        if (fi < 0 || fi >= ctx.actorCount || !ctx.actors[fi].valid) return;
+        Vec3 fh = {ctx.actors[fi].faceFwd.x, ctx.actors[fi].faceFwd.y, ctx.actors[fi].faceFwd.z * 0.35f};
+        if (length(fh) < 0.20f) {
+            fh = {ctx.actors[fi].faceUp.x, ctx.actors[fi].faceUp.y, 0.0f};
+            if (length(fh) < 0.20f) {
+                fh = {-std::sin(ctx.sceneHeadingRad), std::cos(ctx.sceneHeadingRad), 0.0f};
+            }
+        }
+        sp.anchorFwd    = normalize(fh);
+        sp.hasAnchorFwd = true;
+    };
+
     // Priority 1: Orgasm Hero Close-Up Cut on climaxing actor
     if (forceOrgasmCut && ctx.anyClimax && ctx.climaxActorIdx >= 0 && ctx.climaxActorIdx < ctx.actorCount) {
         s.type        = CineShotType::FaceCloseUp;
@@ -196,6 +222,7 @@ inline ShotSpec chooseNextShot(const ShotContext& ctx,
         s.azimOffRad  = 0.34f * s.sideSign;  // flattering front-3/4 angle
         s.durationSec = std::max(5.5f, baseDur * 0.85f);
         s.isOrgasmCut = true;
+        lockFaceAnchor(s);
         return s;
     }
 
@@ -313,6 +340,7 @@ inline ShotSpec chooseNextShot(const ShotContext& ctx,
             s.durationSec = baseDur;
             break;
     }
+    lockFaceAnchor(s);
     return s;
 }
 
@@ -358,8 +386,11 @@ inline CameraPose evaluateShotPose(const ShotContext& ctx,
     if ((spec.type == CineShotType::FaceCloseUp || spec.type == CineShotType::PartnerReaction) && hasFocusActor) {
         const ActorPoseBrief& act = ctx.actors[fIdx];
         focus = act.eyePos;
-        // Build horizontal-stabilized front-3/4 frame from the actor's actual face forward direction
-        Vec3 fwdH = {act.faceFwd.x, act.faceFwd.y, act.faceFwd.z * 0.35f};
+        // Use shot-start face forward anchor so the camera orbits smoothly instead of whipping
+        // left-right on a 0.8m lever arm with every head nod/thrust!
+        Vec3 fwdH = spec.hasAnchorFwd
+                        ? spec.anchorFwd
+                        : Vec3{act.faceFwd.x, act.faceFwd.y, act.faceFwd.z * 0.35f};
         if (length(fwdH) < 0.15f) {
             fwdH = {-std::sin(ctx.sceneHeadingRad), std::cos(ctx.sceneHeadingRad), 0.0f};
         }
@@ -468,8 +499,17 @@ inline CameraPose evaluateFirstPersonPOV(const ActorPoseBrief& actor,
                                          int povActorIdx = -1,
                                          float aspect = 0.0f) {
     CameraPose out{};
+    const Vec3 worldUp{0.0f, 0.0f, 1.0f};
     const Vec3 fwd = normalize(actor.faceFwd, {0.0f, 1.0f, 0.0f});
-    const Vec3 up  = normalize(actor.faceUp,  {0.0f, 0.0f, 1.0f});
+    const Vec3 up  = normalize(actor.faceUp,  worldUp);
+
+    // Orthonormal head frame (gimbal-free at any pitch, including lying flat looking straight up/down)
+    Vec3 headRight = cross(fwd, up);
+    if (length(headRight) < 1e-4f) {
+        headRight = cross(fwd, (std::abs(fwd.z) < 0.9f) ? worldUp : Vec3{1.0f, 0.0f, 0.0f});
+    }
+    headRight = normalize(headRight, {1.0f, 0.0f, 0.0f});
+    const Vec3 headUp = normalize(cross(headRight, fwd), up);
 
     const float gYaw   = actor.hasTorso ? wrapPi(glanceYawRad)
                                         : std::clamp(glanceYawRad, -1.65f, 1.65f);
@@ -478,7 +518,8 @@ inline CameraPose evaluateFirstPersonPOV(const ActorPoseBrief& actor,
     // True eye-level placement (0 cm offset): the POV actor's own SKEL_Neck1 is collapsed post-pose
     // in SkeletonEngine (paired with GPU strand-hair cull and 0.02m near clip).
     // If a partner's head (kissing) or pelvis (facesitting) penetrates the lens clearance sphere,
-    // smoothly pull the camera backward along a neck-safe pullDir until clear!
+    // smoothly pull the camera backward along a neck-safe pullDir (kept in the head's sagittal plane
+    // so partner approach never shifts the camera left-right).
     Vec3 pullDir = fwd * (-1.0f);
     if (actor.hasNeck) {
         const Vec3 vNeckEye = actor.neckPos - actor.eyePos;
@@ -487,10 +528,13 @@ inline CameraPose evaluateFirstPersonPOV(const ActorPoseBrief& actor,
             const float intoNeck = dot(pullDir, toNeck);
             if (intoNeck > 0.0f) {
                 // Never pull backward into our own neck/chest when the head is tilted back or turned
-                pullDir = normalize(pullDir - toNeck * intoNeck, up);
+                pullDir = pullDir - toNeck * intoNeck;
             }
         }
     }
+    // Keep pullback strictly in the head's sagittal plane (no lateral sway when partner approaches)
+    pullDir = normalize(pullDir - headRight * dot(pullDir, headRight), fwd * (-1.0f));
+
     float pullBack = 0.0f;
     if (ctx && ctx->actorCount >= 2) {
         auto checkSphere = [&](const Vec3& center, float radius) {
@@ -525,30 +569,47 @@ inline CameraPose evaluateFirstPersonPOV(const ActorPoseBrief& actor,
     }
     out.focusPos = out.pos + fwd * 0.80f;
 
-    float basePitch = 0.0f, baseYaw = 0.0f;
-    dirToPitchYaw(fwd, basePitch, baseYaw);
-
     const float hh = std::clamp(handheldStrength, 0.0f, 1.5f);
     const float breathPitch = std::sin(totalTimeSec * 1.65f) * 0.0045f * hh;
 
-    // Gentle horizon-stabilized head roll (keeps immersion without motion sickness)
-    const Vec3 worldUp{0.0f, 0.0f, 1.0f};
-    const Vec3 right = normalize(cross(fwd, worldUp), {1.0f, 0.0f, 0.0f});
-    const float rawRoll = std::asin(std::clamp(dot(up, right), -0.8f, 0.8f));
-    out.rollRad  = std::clamp(-rawRoll * 0.28f, -0.22f, 0.22f);  // 28% stabilized roll
+    // Base camera up: 72% horizon-stabilized (worldUp) + 28% headUp when upright, smoothly fading to
+    // 100% headUp as gaze approaches vertical (supine/prone missionary) or inverted.
+    // Eliminates zenith gimbal-lock yaw/roll oscillation when lying on the back looking up.
+    const Vec3 wUpPerp = worldUp - fwd * dot(worldUp, fwd);
+    const float wUpLen = length(wUpPerp);
+    const float vertT  = std::clamp((std::abs(fwd.z) - 0.50f) / 0.35f, 0.0f, 1.0f);
+    const float vert01 = vertT * vertT * (3.0f - 2.0f * vertT);  // 0 below 30 deg, 1 above 58 deg
+    const float upright01 = std::clamp((dot(headUp, worldUp) + 0.25f) / 0.55f, 0.0f, 1.0f);
+    const float horizonW  = 0.72f * (1.0f - vert01) * upright01;
+    Vec3 baseUp = headUp;
+    if (wUpLen > 0.05f && horizonW > 1e-3f) {
+        const Vec3 wUpUnit = wUpPerp * (1.0f / wUpLen);
+        baseUp = normalize(wUpUnit * horizonW + headUp * (1.0f - horizonW), headUp);
+    }
+    const Vec3 baseRight = normalize(cross(fwd, baseUp), headRight);
+    baseUp = normalize(cross(baseRight, fwd), headUp);
 
     const float clampedFov = std::clamp(fovDeg, 52.0f, 92.0f);
-    float wantPitch = std::clamp(basePitch + gPitch + breathPitch, -1.48f, 1.45f);
-    float wantYaw   = wrapPi(baseYaw + gYaw);
+    const float effGPitch  = actor.hasTorso || actor.hasNeck
+                                 ? gPitch
+                                 : std::clamp(gPitch, -1.28f + 0.22f * std::clamp(pullBack / 0.22f, 0.0f, 1.0f), 1.35f);
+    const float pOff = std::clamp(effGPitch + breathPitch, -1.48f, 1.45f);
 
+    // Apply mouse-look glance (gYaw around baseUp, pOff around yawed right) directly in 3D
+    const float gcy = std::cos(gYaw), gsy = std::sin(gYaw);
+    const float gcp = std::cos(pOff), gsp = std::sin(pOff);
+    const Vec3 dir1   = fwd * gcy - baseRight * gsy;
+    Vec3 lookRight    = normalize(baseRight * gcy + fwd * gsy, baseRight);
+    Vec3 lookDir      = normalize(dir1 * gcp + baseUp * gsp, fwd);
+    Vec3 lookUp       = normalize(cross(lookRight, lookDir), baseUp);
+
+    bool clamped = false;
     if (actor.hasTorso || actor.hasNeck) {
-        Vec3 lookDir = pitchYawToDir(wantPitch, wantYaw);
-
         // 1. Torso-relative anatomical yaw clamp (±93 deg around chest forward in torso's 3D basis):
         //    even if the animation turns the head 80 deg left, looking right still reaches -93 deg
         //    relative to the body, and looking left stops at +93 deg instead of twisting 175 deg behind the back!
         if (actor.hasTorso) {
-            const Vec3 tUp    = normalize(actor.torsoUp, {0.0f, 0.0f, 1.0f});
+            const Vec3 tUp    = normalize(actor.torsoUp, worldUp);
             const Vec3 tFwd   = normalize(actor.torsoFwd - tUp * dot(actor.torsoFwd, tUp), {0.0f, 1.0f, 0.0f});
             const Vec3 tRight = normalize(cross(tFwd, tUp), {1.0f, 0.0f, 0.0f});
             float lx = dot(lookDir, tRight);
@@ -559,19 +620,25 @@ inline CameraPose evaluateFirstPersonPOV(const ActorPoseBrief& actor,
                 const float bodyYaw = std::atan2(-lx, ly);  // 0=chest fwd, +left, -right
                 constexpr float kMaxTorsoYaw = 1.62f;       // ±93 deg relative to chest
                 if (std::abs(bodyYaw) > kMaxTorsoYaw) {
-                    const float clamped = std::clamp(bodyYaw, -kMaxTorsoYaw, kMaxTorsoYaw);
-                    lx = -std::sin(clamped) * hLen;
-                    ly =  std::cos(clamped) * hLen;
+                    const float cYaw = std::clamp(bodyYaw, -kMaxTorsoYaw, kMaxTorsoYaw);
+                    lx = -std::sin(cYaw) * hLen;
+                    ly =  std::cos(cYaw) * hLen;
                     lookDir = normalize(tRight * lx + tFwd * ly + tUp * lz, tFwd);
+                    clamped = true;
                 }
             }
         }
 
-        // 2. Aspect-aware 3D rectangular-frustum neck-avoidance cone relative to actual shifted camera
-        //    position & live head/torso rotation: uses the exact distance to the screen edge along the
-        //    neck's screen-space direction (halfFovY vertically, halfFovX horizontally on 16:9 / 21:9 UW / 32:9).
+        if (clamped) {
+            lookRight = normalize(cross(lookDir, lookUp), lookRight);
+            lookUp    = normalize(cross(lookRight, lookDir), lookUp);
+        }
+
+        // 2. Aspect-aware 3D rectangular-frustum neck-avoidance cone relative to eyePos & live head/torso
+        //    rotation (anchored to eyePos rather than pulled-back out.pos so partner-proximity pullBack
+        //    never brings neckPos in front of the lens and deflects lookDir sideways!).
         if (actor.hasNeck) {
-            const Vec3 vNeck = actor.neckPos - out.pos;
+            const Vec3 vNeck = actor.neckPos - actor.eyePos;
             const float dNeck = length(vNeck);
             if (dNeck > 0.01f) {
                 float effAspect = aspect;
@@ -583,15 +650,9 @@ inline CameraPose evaluateFirstPersonPOV(const ActorPoseBrief& actor,
                                     : (16.0f / 9.0f);
                 }
                 const Vec3 dirToNeck = vNeck * (1.0f / dNeck);
-                // Camera basis for current lookDir (with out.rollRad)
-                const Vec3 cRight0 = normalize(cross(lookDir, worldUp), {1.0f, 0.0f, 0.0f});
-                const Vec3 cUp0    = normalize(cross(cRight0, lookDir), {0.0f, 0.0f, 1.0f});
-                const float cr = std::cos(out.rollRad), sr = std::sin(out.rollRad);
-                const Vec3 cRight  = cRight0 * cr - cUp0 * sr;
-                const Vec3 cUp     = cUp0 * cr + cRight0 * sr;
-
-                const float nx = dot(dirToNeck, cRight);
-                const float ny = dot(dirToNeck, cUp);
+                // Use gimbal-free lookRight/lookUp directly (no cross(lookDir, worldUp) singularity!)
+                const float nx = dot(dirToNeck, lookRight);
+                const float ny = dot(dirToNeck, lookUp);
                 const float tanY = std::tan(0.5f * clampedFov * kDeg2Rad);
                 const float tanX = tanY * effAspect;
                 const float edgeScale = std::max(std::abs(nx) / tanX, std::abs(ny) / tanY);
@@ -607,25 +668,43 @@ inline CameraPose evaluateFirstPersonPOV(const ActorPoseBrief& actor,
                     Vec3 perp = lookDir - dirToNeck * cosA;
                     if (length(perp) < 1e-4f) {
                         perp = fwd - dirToNeck * dot(fwd, dirToNeck);
-                        if (length(perp) < 1e-4f) perp = up - dirToNeck * dot(up, dirToNeck);
+                        if (length(perp) < 1e-4f) perp = headUp - dirToNeck * dot(headUp, dirToNeck);
                     }
                     perp = normalize(perp, {0.0f, 1.0f, 0.0f});
                     lookDir = normalize(dirToNeck * cosMin + perp * std::sin(minClear), fwd);
+                    lookRight = normalize(cross(lookDir, lookUp), lookRight);
+                    lookUp    = normalize(cross(lookRight, lookDir), lookUp);
+                    clamped   = true;
                 }
             }
         }
-
-        dirToPitchYaw(lookDir, wantPitch, wantYaw);
-        wantPitch = std::clamp(wantPitch, -1.48f, 1.45f);
-    } else {
-        const float pull01    = std::clamp(pullBack / 0.22f, 0.0f, 1.0f);
-        const float minGPitch = -1.28f + 0.22f * pull01;
-        const float effGPitch = std::clamp(gPitch, minGPitch, 1.35f);
-        wantPitch = std::clamp(basePitch + effGPitch + breathPitch, -1.48f, 1.45f);
     }
 
-    out.pitchRad = wantPitch;
+    if (clamped) {
+        const float dFwd   = dot(lookDir, fwd);
+        const float dRight = dot(lookDir, baseRight);
+        const float dUp    = dot(lookDir, baseUp);
+        out.glanceClamped    = true;
+        out.clampedGlancePit = std::clamp(std::asin(std::clamp(dUp, -0.999f, 0.999f)) - breathPitch, -2.10f, 1.80f);
+        out.clampedGlanceYaw = (dFwd * dFwd + dRight * dRight > 1e-6f) ? std::atan2(-dRight, dFwd) : gYaw;
+    }
+
+    // Store gimbal-free 3D basis for per-frame camera hook
+    out.hasBasis = true;
+    out.camRight = lookRight;
+    out.camFwd   = lookDir;
+    out.camUp    = lookUp;
+
+    // Also populate Euler angles for fallback native setCamRot path
+    float wantPitch = 0.0f, wantYaw = 0.0f;
+    dirToPitchYaw(lookDir, wantPitch, wantYaw);
+    const float ecy = std::cos(wantYaw), esy = std::sin(wantYaw);
+    const float ecp = std::cos(wantPitch), esp = std::sin(wantPitch);
+    const Vec3 r0{ecy, esy, 0.0f};
+    const Vec3 u0{esy * esp, -ecy * esp, ecp};
+    out.pitchRad = std::clamp(wantPitch, -1.55f, 1.55f);
     out.yawRad   = wrapPi(wantYaw);
+    out.rollRad  = std::atan2(dot(lookUp, r0), dot(lookUp, u0));
     out.fovDeg   = clampedFov;
     return out;
 }
