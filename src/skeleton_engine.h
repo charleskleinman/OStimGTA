@@ -7808,6 +7808,46 @@ public:
         }
     }
 
+    // PhotoMode Freeze-Frame: freezes or resumes skeleton clip evaluation on exact sub-frame
+    // without pausing the game engine or camera fiber.
+    void setAllActorsPaused(bool paused) {
+        g_sceneFrozen.store(paused, std::memory_order_relaxed);
+        ostim::ppa::g_frozen.store(paused, std::memory_order_relaxed);
+        const double nowSec = math::qpcSeconds();
+        bool changed = false;
+        for (int i = 0; i < kMaxActors; ++i) {
+            if (!slots_[i].occupied || !slots_[i].pose.active || !slots_[i].pose.clip) continue;
+            if (slots_[i].pose.playing == !paused) continue;
+            slots_[i].pose.anchorClipTime = evalActorClipTime(slots_[i].pose, nowSec);
+            slots_[i].pose.anchorQpcSec   = nowSec;
+            slots_[i].pose.playing        = !paused;
+            changed = true;
+        }
+        if (changed) publishAll();
+    }
+
+    // PhotoMode Frame-Step: nudges frozen clip playback time by deltaSec (e.g. ±0.05s)
+    void stepAllActorsClipTime(float deltaSec) {
+        if (!std::isfinite(deltaSec) || std::fabs(deltaSec) < 1e-5f) return;
+        const double nowSec = math::qpcSeconds();
+        bool changed = false;
+        for (int i = 0; i < kMaxActors; ++i) {
+            if (!slots_[i].occupied || !slots_[i].pose.active || !slots_[i].pose.clip) continue;
+            const float dur = slots_[i].pose.clip->duration();
+            float t = evalActorClipTime(slots_[i].pose, nowSec) + deltaSec;
+            if (slots_[i].pose.looping && dur > 1e-4f) {
+                t = std::fmod(t, dur);
+                if (t < 0.0f) t += dur;
+            } else {
+                t = std::clamp(t, 0.0f, dur);
+            }
+            slots_[i].pose.anchorClipTime = t;
+            slots_[i].pose.anchorQpcSec   = nowSec;
+            changed = true;
+        }
+        if (changed) publishAll();
+    }
+
     void updateHairFloors(const Ped* peds, const hair::Floor* floors, int count) {
         if (!peds || !floors || count <= 0) {
             hair::clearTargets();
@@ -7841,6 +7881,8 @@ public:
     }
 
     void clearAll() {
+        g_sceneFrozen.store(false, std::memory_order_relaxed);
+        ostim::ppa::g_frozen.store(false, std::memory_order_relaxed);
         for (int i = 0; i < kMaxActors; ++i) {
             slots_[i].reset();
         }

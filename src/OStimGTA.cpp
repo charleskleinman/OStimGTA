@@ -58,6 +58,8 @@
 #include "freecam.h"
 #include "cinematic_cam.h"
 #include "cam_perframe_hook.h"
+#include "scene_lighting.h"
+#include "photomode.h"
 #include "saved_characters.h"
 #include "vicepeds_compat.h"
 #include "undress_metaped.h"
@@ -85,6 +87,7 @@ static std::atomic<bool>    g_stopping{false};
 static std::atomic<bool>    g_sceneActive{false};
 static std::atomic<bool>    g_freeCamActive{false};
 static std::atomic<bool>    g_cineCamActive{false};
+static std::atomic<bool>    g_photoFrozen{false};
 static std::atomic<bool>    g_hudVisible{true};
 
 // Atomic copies of configured keybindings for lock-free keyboardHandler / kb_filter access
@@ -101,6 +104,8 @@ struct AtomicKeyMap {
     std::atomic<DWORD> toggleHud{VK_OEM_MINUS};
     std::atomic<DWORD> cinematicCam{'C'};
     std::atomic<DWORD> hideAllUi{'H'};
+    std::atomic<DWORD> photoMode{'J'};
+    std::atomic<DWORD> autoLight{'U'};
 
     void loadFrom(const OStimConfig& c) {
         menuStart.store(c.keyMenuStart, std::memory_order_relaxed);
@@ -115,6 +120,8 @@ struct AtomicKeyMap {
         toggleHud.store(c.keyToggleHud, std::memory_order_relaxed);
         cinematicCam.store(c.keyCinematicCam, std::memory_order_relaxed);
         hideAllUi.store(c.keyHideAllUi, std::memory_order_relaxed);
+        photoMode.store(c.keyPhotoMode, std::memory_order_relaxed);
+        autoLight.store(c.keyAutoLight, std::memory_order_relaxed);
     }
 };
 
@@ -127,11 +134,14 @@ static std::atomic<bool>      g_menuKeyHoldFired{false};
 // Lightweight hotkey signals from keyboardHandler -> scriptMain
 static std::atomic<bool>    g_sigToggleFreeCamOrbit{false};
 static std::atomic<int>     g_sigFreeCamFovStep{0};
+static std::atomic<int>     g_sigFreeCamRollStep{0};
+static std::atomic<bool>    g_sigFreeCamRollReset{false};
 static std::atomic<bool>    g_sigCineNextShot{false};
 static std::atomic<int>     g_sigCineFovStep{0};
 static std::atomic<bool>    g_sigOpenStartMenu{false};
 static std::atomic<bool>    g_sigToggleAlignMenu{false};
 static std::atomic<bool>    g_sigToggleSearchMenu{false};
+static std::atomic<bool>    g_sigTogglePhotoStudio{false};
 static std::atomic<bool>    g_needLangRefresh{false};
 static bool                 g_hasLastGtaLang = false;
 static uint32_t             g_lastGtaLangVal = 0u;
@@ -154,6 +164,8 @@ static OStimThread                  g_thread;
 static FreeCam                      g_freeCam;
 static SceneZoomCam                 g_sceneZoomCam;
 static CinematicCam                 g_cineCam;
+static SceneLighting                g_lighting;
+static PhotoMode                    g_photoMode;
 static FacialEngine                 g_facial;
 static face_expr::Library           g_exprLib;
 static face_expr::Director          g_exprDirector;
@@ -261,6 +273,7 @@ static std::atomic<bool>      g_settingsMenuOpen{false};
 static std::atomic<bool>      g_appearanceMenuOpen{false};
 static std::atomic<bool>      g_actorsMenuOpen{false};
 static std::atomic<bool>      g_livingWorldMenuOpen{false};
+static std::atomic<bool>      g_photoStudioMenuOpen{false};
 
 // ============================================================================
 //  Custom Key Predicate for Persistent IAT Filter
@@ -268,8 +281,9 @@ static std::atomic<bool>      g_livingWorldMenuOpen{false};
 static bool kbFilterCustomPred(int vk) {
     const auto mode = hooks::kb_filter::getMode();
     if (hooks::kb_filter::hasMode(mode, hooks::kb_filter::FilterMode::FreeCamKeys)) {
-        // Swallow Orbit toggle & FOV keys while FreeCam is actively controlling camera
-        if (vk == VK_TAB || vk == 'O' || vk == VK_OEM_4 || vk == VK_OEM_6) return true;
+        // Swallow Orbit toggle, FOV & Camera Roll keys while FreeCam is actively controlling camera
+        if (vk == VK_TAB || vk == 'O' || vk == VK_OEM_4 || vk == VK_OEM_6 ||
+            vk == 'N' || vk == 'M' || vk == '0') return true;
         if (static_cast<DWORD>(vk) == g_keys.freeCam.load(std::memory_order_relaxed)) return true;
     }
     if (g_cineCamActive.load(std::memory_order_relaxed) &&
@@ -285,6 +299,11 @@ static bool kbFilterCustomPred(int vk) {
         if (vk == VK_TAB || (vk >= '0' && vk <= '9')) {
             return true;
         }
+        const DWORD k = static_cast<DWORD>(vk);
+        if (k == g_keys.photoMode.load(std::memory_order_relaxed) ||
+            k == g_keys.autoLight.load(std::memory_order_relaxed)) {
+            return true;
+        }
     }
     if (hooks::kb_filter::hasMode(mode, hooks::kb_filter::FilterMode::MenuKeys)) {
         const DWORD k = static_cast<DWORD>(vk);
@@ -296,7 +315,9 @@ static bool kbFilterCustomPred(int vk) {
             k == g_keys.autoMode.load(std::memory_order_relaxed) ||
             k == g_keys.pullout.load(std::memory_order_relaxed) ||
             k == g_keys.toggleHud.load(std::memory_order_relaxed) ||
-            k == g_keys.hideAllUi.load(std::memory_order_relaxed)) {
+            k == g_keys.hideAllUi.load(std::memory_order_relaxed) ||
+            k == g_keys.photoMode.load(std::memory_order_relaxed) ||
+            k == g_keys.autoLight.load(std::memory_order_relaxed)) {
             return true;
         }
         if (g_searchMenuOpen.load(std::memory_order_relaxed)) {
@@ -326,6 +347,11 @@ static bool kbFilterCustomPred(int vk) {
                 return true;
             }
         }
+        if (g_photoStudioMenuOpen.load(std::memory_order_relaxed)) {
+            if (vk == 'Q' || vk == 'E') {
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -342,6 +368,7 @@ static void syncKbFilterMode() {
     g_appearanceMenuOpen.store(curPanel == ui::UiPanel::APPEARANCE_MENU, std::memory_order_relaxed);
     g_actorsMenuOpen.store(curPanel == ui::UiPanel::ACTORS_MENU, std::memory_order_relaxed);
     g_livingWorldMenuOpen.store(curPanel == ui::UiPanel::LIVING_WORLD_MENU, std::memory_order_relaxed);
+    g_photoStudioMenuOpen.store(curPanel == ui::UiPanel::PHOTO_STUDIO_MENU, std::memory_order_relaxed);
     hooks::kb_filter::FilterMode mode = hooks::kb_filter::FilterMode::None;
     const bool blindNav = g_ui.isBlindSceneNavActive();
     if (menuOpen || blindNav) {
@@ -1316,14 +1343,31 @@ static ThreadCallbacks makeThreadCallbacks(uint8_t threadGroupId = 0) {
             }
         }
 
-        // OStim JSON expressions (nullptr = nothing loaded or switched off -> built-in presets only)
+        // PhotoMode Manual Facial Expression Override (works live even while scene is frozen!)
+        const auto manualPreset = (actorIdx >= 0) ? g_photoMode.actorExpr(actorIdx) : photo_math::ManualExprPreset::Auto;
+        const bool hasManualExpr = (manualPreset != photo_math::ManualExprPreset::Auto);
+        const photo_math::ManualExprMapping manualMap = hasManualExpr
+                                                            ? photo_math::mapManualExpr(manualPreset, act ? act->isFemale : true)
+                                                            : photo_math::ManualExprMapping{};
+
+        float effExcitement = excitement;
+        float effSpeed      = speed;
+        float effNormSpeed  = normSpeed;
+        if (hasManualExpr && manualMap.isOverride) {
+            overrideExpr  = manualMap.facialToken;
+            effExcitement = manualMap.excitement;
+            effSpeed      = manualMap.speed;
+            effNormSpeed  = std::clamp((manualMap.speed - 0.5f) / 2.5f, 0.0f, 1.0f);
+        }
+
+        // OStim JSON expressions (nullptr = nothing loaded, switched off, or manual PhotoMode override active)
         const face_driver::ExprLayer* exprLayer = nullptr;
-        if (g_cfg.useJsonExpressions && act && !g_exprLib.empty()) {
+        if (!hasManualExpr && g_cfg.useJsonExpressions && act && !g_exprLib.empty()) {
             face_expr::Request rq{};
             rq.isFemale   = act->isFemale;
             rq.isClimaxing = act->isClimaxing;
-            rq.excitement = excitement;
-            rq.speed01    = normSpeed;
+            rq.excitement = effExcitement;
+            rq.speed01    = effNormSpeed;
             rq.underlying = g_exprLib.underlyingFor(g_thread.currentNode(), actorIdx, act->actionExpr,
                                                     [](const std::string& t) { return g_graph.findAction(t); });
             rq.overrideExpr = g_exprLib.forSet(act->roleExpr);
@@ -1335,11 +1379,17 @@ static ThreadCallbacks makeThreadCallbacks(uint8_t threadGroupId = 0) {
         const std::string exprLow = strutil::toLower(overrideExpr);
         const bool isGeoOral = (actorIdx >= 0 && actorIdx < face_driver::kMaxActors) &&
                                skel::isGeoOralGiver(actorIdx);
-        const bool isOralGiverExpr = (act && act->isGivingOral) || isGeoOral ||
-                                     exprLow == "openmouth" || exprLow == "blowjob" ||
-                                     exprLow == "oral" || exprLow == "deepthroating" ||
-                                     exprLow == "tongue" || exprLow == "licking";
-        const bool isOralReceiver  = (act && act->isReceivingOral);
+        const bool isOralGiverExpr = hasManualExpr
+                                         ? (manualMap.oralOpen > 0.5f)
+                                         : ((act && act->isGivingOral) || isGeoOral ||
+                                            exprLow == "openmouth" || exprLow == "blowjob" ||
+                                            exprLow == "oral" || exprLow == "deepthroating" ||
+                                            exprLow == "tongue" || exprLow == "licking");
+        const bool isOralReceiver  = hasManualExpr ? false : (act && act->isReceivingOral);
+        const bool effClimaxing    = hasManualExpr ? (manualMap.faceMoodId == 3) : (act && act->isClimaxing);
+        const bool effAfterglow    = hasManualExpr ? (manualMap.faceMoodId == 8) : (act && act->isAfterglow);
+        const bool effKissing      = hasManualExpr ? (manualMap.faceMoodId == 7) : (act && act->isKissing);
+        const bool effAhegao       = hasManualExpr ? manualMap.enableAhegao : g_cfg.enableClimaxAhegao;
         float targetOralJawExtra   = 0.0f;
 
         face_driver::FaceMood mood = face_driver::FaceMood::Slow;
@@ -1347,7 +1397,11 @@ static ThreadCallbacks makeThreadCallbacks(uint8_t threadGroupId = 0) {
         if (wantFaceEngine) {
             face_driver::setEnabled(true);
 
-            if ((act && act->isClimaxing) || exprLow == "climax" || exprLow == "orgasm") {
+            if (hasManualExpr) {
+                mood               = static_cast<face_driver::FaceMood>(manualMap.faceMoodId);
+                oralOpen           = manualMap.oralOpen;
+                targetOralJawExtra = manualMap.oralJawExtra;
+            } else if ((act && act->isClimaxing) || exprLow == "climax" || exprLow == "orgasm") {
                 mood = face_driver::FaceMood::Climax;
             } else if (isOralGiverExpr) {
                 mood               = act->isFemale ? face_driver::FaceMood::OralFemaleGiver : face_driver::FaceMood::OralMaleGiver;
@@ -1359,9 +1413,9 @@ static ThreadCallbacks makeThreadCallbacks(uint8_t threadGroupId = 0) {
                 mood = face_driver::FaceMood::Kiss;
             } else if ((act && act->isAfterglow) || exprLow == "afterglow") {
                 mood = face_driver::FaceMood::Afterglow;
-            } else if (act && act->isIdlePose && excitement < 20.0f) {
+            } else if (act && act->isIdlePose && effExcitement < 20.0f) {
                 mood = face_driver::FaceMood::Idle;
-            } else if (normSpeed > 0.65f || excitement > 70.0f) {
+            } else if (effNormSpeed > 0.65f || effExcitement > 70.0f) {
                 mood = face_driver::FaceMood::Fast;
             } else {
                 mood = face_driver::FaceMood::Slow;
@@ -1370,7 +1424,9 @@ static ThreadCallbacks makeThreadCallbacks(uint8_t threadGroupId = 0) {
             if (!g_cfg.useNativeMood) {
                 face_driver::setEnabled(false);
             }
-            if (isOralGiverExpr) {
+            if (hasManualExpr) {
+                targetOralJawExtra = manualMap.oralJawExtra;
+            } else if (isOralGiverExpr) {
                 targetOralJawExtra = (act && !act->isFemale) ? 0.35f : 1.0f;
             }
         }
@@ -1381,7 +1437,7 @@ static ThreadCallbacks makeThreadCallbacks(uint8_t threadGroupId = 0) {
         float effLookYaw    = lookYaw;
         bool  eyeGazeLocked = (act && act->hasExplicitLook);
         if (g_cfg.enableAutoEyeContact && act && !act->hasExplicitLook &&
-            !act->isClimaxing && !act->isKissing && actors.size() >= 2) {
+            !effClimaxing && !effKissing && actors.size() >= 2) {
             Vector3 myEye{}, myFwd{}, myUp{};
             if (g_skelMgr.getActorFacePoseWorld(ped, myEye, myFwd, myUp)) {
                 const float hP[3] = {myEye.x, myEye.y, myEye.z};
@@ -1429,9 +1485,11 @@ static ThreadCallbacks makeThreadCallbacks(uint8_t threadGroupId = 0) {
             }
         }
 
-        const float climaxProg01 = (act && act->isClimaxing && g_thread.climaxDurationSec() > 0.1f)
-                                       ? std::clamp(1.0f - act->climaxTimer / g_thread.climaxDurationSec(), 0.0f, 1.0f)
-                                       : -1.0f;
+        const float climaxProg01 = hasManualExpr
+                                       ? manualMap.climaxProgress01
+                                       : ((act && act->isClimaxing && g_thread.climaxDurationSec() > 0.1f)
+                                              ? std::clamp(1.0f - act->climaxTimer / g_thread.climaxDurationSec(), 0.0f, 1.0f)
+                                              : -1.0f);
 
         const auto ptMode = act ? static_cast<skel::PenisTargetMode>(act->penisTargetMode)
                                 : skel::PenisTargetMode::None;
@@ -1441,27 +1499,32 @@ static ThreadCallbacks makeThreadCallbacks(uint8_t threadGroupId = 0) {
         g_skelMgr.setActorPenisTarget(ped, ptPed);
         const FacialPoseOut fp = g_facial.updateActor(
             ped, 0.05f, overrideExpr, "", 0.0f,
-            excitement, normSpeed, effLookPitch, effLookYaw, g_cfg.useNativeMood, wantFaceEngine,
+            effExcitement, effNormSpeed, effLookPitch, effLookYaw, g_cfg.useNativeMood, wantFaceEngine,
             targetOralJawExtra, exprLayer,
-            act ? act->isFemale : true, g_cfg.enableClimaxAhegao,
+            act ? act->isFemale : true, effAhegao,
             act ? act->stamina : 1.0f, climaxProg01);
-        const bool eyeGazeActive = eyeGazeLocked || (act && act->isClimaxing && g_cfg.enableClimaxAhegao);
+        const bool eyeGazeActive = eyeGazeLocked || (effClimaxing && effAhegao);
         if (wantFaceEngine && actorIdx >= 0 && act) {
             // Forward resolved smooth eyePitch/eyeYaw (Auto-Eye Contact / scene gaze / climax eye-roll)
             // directly into FaceEngine's native kDofEyeLookL/R (0x1DD10849 / 0x64495675) Vec2 DOFs!
             const uintptr_t skelObj = g_skelMgr.getActorSkelObj(ped);
+            const ULONGLONG nowMs = GetTickCount64();
+            const ULONGLONG effClimaxStartMs =
+                (hasManualExpr && effClimaxing) ? (nowMs > 1800ULL ? (nowMs - 1800ULL) : 1ULL) : act->climaxStartMs;
+            const ULONGLONG effAfterglowStartMs =
+                (hasManualExpr && effAfterglow) ? (nowMs > 1000ULL ? (nowMs - 1000ULL) : 1ULL) : act->afterglowStartMs;
             face_driver::updateActor(actorIdx, skelObj, act->isFemale, mood, oralOpen,
-                                     excitement * 0.01f, speed, g_cfg.facialIntensity, exprLayer,
-                                     act->climaxStartMs, g_thread.climaxDurationSec(),
-                                     act->afterglowStartMs, g_thread.afterglowDurationSec(),
-                                     act->stamina, g_cfg.enableClimaxAhegao,
+                                     effExcitement * 0.01f, effSpeed, g_cfg.facialIntensity, exprLayer,
+                                     effClimaxStartMs, g_thread.climaxDurationSec(),
+                                     effAfterglowStartMs, g_thread.afterglowDurationSec(),
+                                     act->stamina, effAhegao,
                                      fp.eyeYaw, fp.eyePitch, eyeGazeActive);
         }
         g_skelMgr.setActorFacial(ped, fp.jawOpen, fp.eyePitch, fp.eyeYaw, fp.blink, fp.brow,
                                  fp.tongueOut, fp.moodDrivesJaw, fp.oralJawExtra,
-                                 isOralGiverExpr, isOralReceiver, ptMode, act && act->isKissing,
-                                 excitement * 0.01f, act ? act->stamina : 1.0f,
-                                 act && act->isClimaxing, act && act->isAfterglow,
+                                 isOralGiverExpr, isOralReceiver, ptMode, effKissing,
+                                 effExcitement * 0.01f, act ? act->stamina : 1.0f,
+                                 effClimaxing, effAfterglow,
                                  eyeGazeActive, lowerUndressed);
     };
 
@@ -1944,6 +2007,10 @@ static void stopActiveScene(bool redress) {
         nat::setScriptedSceneMode(false);
         g_scriptedSceneCamMode = false;
     }
+    g_photoMode.resetOnSceneEnd();
+    g_lighting.resetOnSceneEnd();
+    g_photoFrozen.store(false, std::memory_order_relaxed);
+    g_skelMgr.setAllActorsPaused(false);
     // Clear ONLY thread group 0 so parallel background ONights threads (groups 1..3) keep running!
     g_skelMgr.clearThreadActors(0);
     g_facial.clearAll();
@@ -2248,6 +2315,91 @@ static bool start2PNearest(const SceneNode* explicitNode = nullptr) {
     return startMultiActorScene(2, explicitNode, g_cfg.npcSearchRadius);
 }
 
+static void togglePhotoModeFreeze() {
+    if (!g_thread.isActive()) return;
+    const bool ru = (i18n::getLang() == i18n::Lang::RU);
+    if (!g_photoMode.isFrozen()) {
+        // Remember current camera so exiting Freeze-Frame restores it seamlessly
+        if (g_freeCam.isActive()) {
+            g_photoMode.rememberPrevCam(PhotoMode::PrevCamKind::FreeCam, 0);
+        } else if (g_cineCam.isActive()) {
+            const auto kind = (g_cineCam.mode() == CineMode::FirstPersonPOV)
+                                  ? PhotoMode::PrevCamKind::Pov
+                                  : PhotoMode::PrevCamKind::Director;
+            g_photoMode.rememberPrevCam(kind, g_cineCam.povActorIdx());
+        } else {
+            g_photoMode.rememberPrevCam(PhotoMode::PrevCamKind::None, 0);
+        }
+
+        // Freeze scene animation + soft-tissue physics without freezing engine or camera
+        g_thread.setPaused(true);
+        g_skelMgr.setAllActorsPaused(true);
+        g_photoMode.setFrozen(true);
+        g_photoFrozen.store(true, std::memory_order_relaxed);
+
+        // Inherit exact live camera pose/FOV/roll into FreeCam with zero jump
+        if (!g_freeCam.isActive()) {
+            g_freeCam.ensureRotationUnits();
+            const Vector3 camPos = nat::getFinalRenderedCamCoord();
+            const Vector3 camRot = nat::getFinalRenderedCamRot(2);
+            const float   camFov = nat::getFinalRenderedCamFov();
+            const float   k      = g_freeCam.rotIsDegrees() ? FreeCam::kDeg2Rad : 1.0f;
+
+            if (g_cineCam.isActive()) {
+                g_cineCam.stop();
+                g_cineCamActive.store(false, std::memory_order_relaxed);
+            }
+            g_skelMgr.clearPovHideHead();
+            hair_fix::setPovHideHairSkelObj(0);
+            if (g_sceneZoomCam.isActive()) {
+                g_sceneZoomCam.disable();
+            }
+            g_freeCam.setSpeed(g_cfg.freeCamSpeed);
+            if (g_freeCam.enableFromPose(camPos, camRot.z * k, camRot.x * k, camRot.y * k,
+                                         camFov, g_thread.anchorPos())) {
+                g_freeCamActive.store(true, std::memory_order_relaxed);
+            }
+        }
+        setBanner(ru ? "Фоторежим: Стоп-кадр (, / . — шаг, N / M — крен, 0 — сброс)"
+                     : "PhotoMode: Frozen (, / . step, N / M roll, 0 reset)",
+                  3200ULL, false);
+    } else {
+        g_thread.setPaused(false);
+        g_skelMgr.setAllActorsPaused(false);
+        g_photoMode.setFrozen(false);
+        g_photoFrozen.store(false, std::memory_order_relaxed);
+
+        const auto prev = g_photoMode.prevCamKind();
+        if (prev == PhotoMode::PrevCamKind::None) {
+            if (g_freeCam.isActive()) {
+                g_freeCam.disable();
+                g_freeCamActive.store(false, std::memory_order_relaxed);
+            }
+        } else if (prev == PhotoMode::PrevCamKind::Director) {
+            if (g_freeCam.isActive()) {
+                g_freeCam.disable();
+                g_freeCamActive.store(false, std::memory_order_relaxed);
+            }
+            g_freeCam.ensureRotationUnits();
+            if (g_cineCam.startDirector(buildCineShotContext(), g_freeCam.rotIsDegrees())) {
+                g_cineCamActive.store(true, std::memory_order_relaxed);
+            }
+        } else if (prev == PhotoMode::PrevCamKind::Pov) {
+            if (g_freeCam.isActive()) {
+                g_freeCam.disable();
+                g_freeCamActive.store(false, std::memory_order_relaxed);
+            }
+            g_freeCam.ensureRotationUnits();
+            if (g_cineCam.startPOV(g_photoMode.prevPovActor(), buildCineShotContext(), g_freeCam.rotIsDegrees())) {
+                g_cineCamActive.store(true, std::memory_order_relaxed);
+            }
+        }
+        setBanner(ru ? "Воспроизведение продолжено" : "Playback resumed", 2000ULL, false);
+    }
+    syncKbFilterMode();
+    g_viewDirty = true;
+}
+
 static void applyAllConfigToEngines() {
     i18n::applyConfigLanguage(g_cfg.language);
     g_keys.loadFrom(g_cfg);
@@ -2265,6 +2417,8 @@ static void applyAllConfigToEngines() {
     g_freeCam.setSpeed(g_cfg.freeCamSpeed);
     g_freeCam.setFov(g_cfg.freeCamFov);
     g_cineCam.applyConfig(g_cfg);
+    g_lighting.applyConfig(g_cfg);
+    g_photoMode.applyConfig(g_cfg);
     skel::g_enablePenetrationAim.store(g_cfg.enablePenetrationAim, std::memory_order_relaxed);
     skel::g_enableContactIK.store(g_cfg.enableContactIK, std::memory_order_relaxed);
     skel::g_useContactTracks.store(g_cfg.useContactTracks, std::memory_order_relaxed);
@@ -2779,6 +2933,19 @@ static void processUiCommands() {
                 g_cfg.matchBarColorToGender       = p.matchBarColorToGender;
                 g_cfg.showKeyHints                = p.showKeyHints;
 
+                // Lighting & PhotoMode (Block 2)
+                g_cfg.autoLightMode        = std::clamp(p.autoLightMode, 0, 2);
+                g_cfg.autoLightPreset      = std::clamp(p.autoLightPreset, 0, 4);
+                g_cfg.autoLightIntensity   = std::clamp(p.autoLightIntensity, 0.2f, 4.0f);
+                g_cfg.autoLightRange       = std::clamp(p.autoLightRange, 1.5f, 12.0f);
+                g_cfg.autoLightRimStrength = std::clamp(p.autoLightRimStrength, 0.0f, 2.0f);
+                g_cfg.autoLightCrotchFill  = p.autoLightCrotchFill;
+                g_cfg.dofEnabled           = p.dofEnabled;
+                g_cfg.dofAutoFocus         = p.dofAutoFocus;
+                g_cfg.dofStrength          = std::clamp(p.dofStrength, 0.0f, 1.0f);
+                g_cfg.dofDirectorEnabled   = p.dofDirectorEnabled;
+                g_cfg.photoModeRollStepDeg = std::clamp(p.photoModeRollStepDeg, 1.0f, 15.0f);
+
                 // Living World (Block 5)
                 g_cfg.enableBgNpcScenes       = p.enableBgNpcScenes;
                 g_cfg.bgNpcMaxThreads         = std::clamp(p.bgNpcMaxThreads, 1, 3);
@@ -2813,6 +2980,8 @@ static void processUiCommands() {
                 g_cfg.keyPullout      = p.keyPullout;
                 g_cfg.keyToggleHud    = p.keyToggleHud;
                 g_cfg.keyHideAllUi    = p.keyHideAllUi;
+                g_cfg.keyPhotoMode    = p.keyPhotoMode;
+                g_cfg.keyAutoLight    = p.keyAutoLight;
 
                 applyAllConfigToEngines();
 
@@ -3722,6 +3891,196 @@ static void processUiCommands() {
                 }
                 break;
 
+            case ui::UiCommandType::TOGGLE_PHOTOMODE:
+                togglePhotoModeFreeze();
+                break;
+
+            case ui::UiCommandType::PHOTO_STEP_FRAME:
+                if (g_thread.isActive() && g_photoMode.isFrozen()) {
+                    const float stepSec = std::clamp(cmd.floatArg, -0.5f, 0.5f);
+                    g_skelMgr.stepAllActorsClipTime(stepSec);
+                    g_thread.stepPausedTime(stepSec);
+                    char msg[96];
+                    const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                    std::snprintf(msg, sizeof(msg),
+                                  ru ? "Шаг кадра: %+.2f с" : "Frame step: %+.2fs", stepSec);
+                    setBanner(msg, 1200ULL, false);
+                }
+                break;
+
+            case ui::UiCommandType::PHOTO_ADJUST_ROLL: {
+                if (g_freeCam.isActive()) {
+                    if (cmd.boolValue) {
+                        if (cam_hook::isInstalled()) {
+                            cam_hook::g_camHook.fcRollReset.store(true, std::memory_order_relaxed);
+                        }
+                        g_freeCam.resetRoll();
+                    } else {
+                        if (cam_hook::isInstalled()) {
+                            const int centi = static_cast<int>(std::lround(cmd.floatArg * 100.0f));
+                            cam_hook::g_camHook.fcRollDeltaCenti.fetch_add(centi, std::memory_order_relaxed);
+                        }
+                        g_freeCam.adjustRollDeg(cmd.floatArg);
+                    }
+                    char rb[64];
+                    const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                    std::snprintf(rb, sizeof(rb),
+                                  ru ? "Крен камеры: %+.0f°" : "Camera Roll: %+.0f°", g_freeCam.getRollDeg());
+                    setBanner(rb, 1300ULL, false);
+                } else {
+                    const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                    setBanner(ru ? "Включите Стоп-кадр или FreeCam для крена камеры"
+                                 : "Enable Freeze-Frame or FreeCam to adjust roll",
+                              2200ULL, false);
+                }
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::PHOTO_SET_DOF: {
+                switch (cmd.subArg) {
+                    case 0: g_photoMode.setDofEnabled(!g_photoMode.dofEnabled()); break;
+                    case 1: g_photoMode.setDofAutoFocus(!g_photoMode.dofAutoFocus()); break;
+                    case 2:
+                        g_photoMode.setDofAutoFocus(false);
+                        g_photoMode.setDofManualDist(g_photoMode.dofManualDist() + cmd.floatArg);
+                        break;
+                    case 3:
+                        g_photoMode.setDofStrength(g_photoMode.dofStrength() + cmd.floatArg);
+                        break;
+                    case 4:
+                        g_photoMode.setDofDirectorEnabled(!g_photoMode.dofDirectorEnabled());
+                        break;
+                    default: break;
+                }
+                g_photoMode.writeToConfig(g_cfg);
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::PHOTO_SET_FACIAL: {
+                if (cmd.subArg == -99) {
+                    g_photoMode.clearAllExprOverrides();
+                } else {
+                    g_photoMode.stepActorExpr(cmd.intArg, cmd.subArg);
+                }
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::PHOTO_RESET_ALL: {
+                if (cam_hook::isInstalled()) {
+                    cam_hook::g_camHook.fcRollReset.store(true, std::memory_order_relaxed);
+                }
+                g_freeCam.resetRoll();
+                g_photoMode.clearAllExprOverrides();
+                const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                setBanner(ru ? "Крен и мимика сброшены" : "Roll & facial overrides reset", 1800ULL, false);
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::LIGHT_SET_AUTO: {
+                const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                switch (cmd.subArg) {
+                    case 0: {
+                        const int n = static_cast<int>(light_math::AutoLightMode::COUNT);
+                        const int cur = static_cast<int>(g_lighting.mode());
+                        const int delta = (cmd.intArg != 0) ? cmd.intArg : +1;
+                        const auto next = static_cast<light_math::AutoLightMode>((cur + delta + n) % n);
+                        g_lighting.setMode(next);
+                        const char* lbl = (next == light_math::AutoLightMode::Off)
+                                              ? (ru ? "Автосвет: ВЫКЛ" : "AutoLight: OFF")
+                                              : (next == light_math::AutoLightMode::Auto
+                                                     ? (ru ? "Автосвет: АВТО (Ночь/Интерьер)" : "AutoLight: AUTO (Night/Interior)")
+                                                     : (ru ? "Автосвет: ВСЕГДА ВКЛ" : "AutoLight: ALWAYS ON"));
+                        setBanner(lbl, 2000ULL, false);
+                        break;
+                    }
+                    case 1:
+                        g_lighting.stepPreset(cmd.intArg != 0 ? cmd.intArg : +1);
+                        break;
+                    case 2:
+                        g_lighting.setIntensity(g_lighting.intensity() + cmd.floatArg);
+                        break;
+                    case 3:
+                        g_lighting.setRange(g_lighting.range() + cmd.floatArg);
+                        break;
+                    case 4:
+                        g_lighting.setRimStrength(g_lighting.rimStrength() + cmd.floatArg);
+                        break;
+                    case 5:
+                        g_lighting.setCrotchFill(!g_lighting.crotchFill());
+                        break;
+                    default: break;
+                }
+                g_lighting.writeToConfig(g_cfg);
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::LIGHT_CUSTOM_OP: {
+                const int slot = std::clamp(cmd.intArg, 0, SceneLighting::kMaxCustomLights - 1);
+                const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                switch (cmd.subArg) {
+                    case 0:
+                        g_lighting.toggleCustomLight(slot);
+                        break;
+                    case 1: {
+                        const Vector3 cp = g_freeCam.isActive() ? g_freeCam.getCamPos() : nat::getFinalRenderedCamCoord();
+                        g_lighting.placeCustomLightAt(slot, cp);
+                        char lb[96];
+                        std::snprintf(lb, sizeof(lb),
+                                      ru ? "Лампа #%d установлена у камеры" : "Light #%d placed at camera",
+                                      slot + 1);
+                        setBanner(lb, 1800ULL, false);
+                        break;
+                    }
+                    case 2: {
+                        g_lighting.snapCustomLightToFace(slot, buildCineShotContext(), -1);
+                        char lb[96];
+                        std::snprintf(lb, sizeof(lb),
+                                      ru ? "Лампа #%d привязана к лицу" : "Light #%d snapped to face",
+                                      slot + 1);
+                        setBanner(lb, 1800ULL, false);
+                        break;
+                    }
+                    case 3: {
+                        g_lighting.snapCustomLightToCenter(slot, buildCineShotContext());
+                        char lb[96];
+                        std::snprintf(lb, sizeof(lb),
+                                      ru ? "Лампа #%d установлена в центре сцены" : "Light #%d snapped to scene center",
+                                      slot + 1);
+                        setBanner(lb, 1800ULL, false);
+                        break;
+                    }
+                    case 4: {
+                        auto& cl = g_lighting.customLightMut(slot);
+                        const int n = static_cast<int>(light_math::LightColorPreset::COUNT);
+                        const int d = (cmd.intValue != 0) ? cmd.intValue : +1;
+                        cl.preset = static_cast<light_math::LightColorPreset>((static_cast<int>(cl.preset) + d + n) % n);
+                        break;
+                    }
+                    case 5: {
+                        auto& cl = g_lighting.customLightMut(slot);
+                        cl.intensity = std::clamp(cl.intensity + cmd.floatArg, 0.2f, 5.0f);
+                        break;
+                    }
+                    case 6: {
+                        auto& cl = g_lighting.customLightMut(slot);
+                        cl.range = std::clamp(cl.range + cmd.floatArg, 1.5f, 14.0f);
+                        break;
+                    }
+                    case 7:
+                        g_lighting.resetCustomLights();
+                        setBanner(ru ? "Студийные лампы сброшены" : "Custom studio lights reset", 1800ULL, false);
+                        break;
+                    default: break;
+                }
+                g_viewDirty = true;
+                break;
+            }
+
             default:
                 break;
         }
@@ -3752,6 +4111,37 @@ static void publishUiViewState() {
     v.cinematicShotTag = g_cineCam.currentShotLabel();
     v.edgingActive     = g_cfg.enableEdging;
     v.hudVisible       = g_hudVisible.load(std::memory_order_relaxed);
+
+    // Block 2: PhotoMode & Studio Lighting live telemetry for UI overlay
+    v.photoFrozen          = g_photoMode.isFrozen();
+    v.cameraRollDeg        = g_freeCam.isActive() ? g_freeCam.getRollDeg() : 0.0f;
+    v.dofEnabled           = g_photoMode.dofEnabled();
+    v.dofAutoFocus         = g_photoMode.dofAutoFocus();
+    v.dofFocusDist         = g_photoMode.lastFocusDist();
+    v.dofManualDist        = g_photoMode.dofManualDist();
+    v.dofStrength          = g_photoMode.dofStrength();
+    v.dofDirectorEnabled   = g_photoMode.dofDirectorEnabled();
+    for (int i = 0; i < 8; ++i) {
+        v.actorFacialPreset[i] = static_cast<int>(g_photoMode.actorExpr(i));
+    }
+    v.autoLightMode        = static_cast<int>(g_lighting.mode());
+    v.autoLightPreset      = static_cast<int>(g_lighting.preset());
+    v.autoLightIntensity   = g_lighting.intensity();
+    v.autoLightRange       = g_lighting.range();
+    v.autoLightRimStrength = g_lighting.rimStrength();
+    v.autoLightCrotchFill  = g_lighting.crotchFill();
+    v.autoLightDarkness    = g_lighting.smoothedDarkness();
+    v.autoLightInterior    = g_lighting.lastInterior();
+    v.autoLightHour        = g_lighting.lastHour();
+    v.activeLightCount     = g_lighting.activeLightCount();
+    for (int i = 0; i < 3; ++i) {
+        const auto& cl = g_lighting.customLight(i);
+        v.customLights[i].enabled   = cl.enabled;
+        v.customLights[i].preset    = static_cast<int>(cl.preset);
+        v.customLights[i].intensity = cl.intensity;
+        v.customLights[i].range     = cl.range;
+    }
+
     v.settings         = g_cfg;
     v.keyHints         = ui::KeyHintLabels::fromConfig(g_cfg);
     v.allScenes        = g_sceneCatalog;
@@ -4091,6 +4481,8 @@ static void onKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExten
     const DWORD kToggleHud    = g_keys.toggleHud.load(std::memory_order_relaxed);
     const DWORD kCinematicCam = g_keys.cinematicCam.load(std::memory_order_relaxed);
     const DWORD kHideAllUi    = g_keys.hideAllUi.load(std::memory_order_relaxed);
+    const DWORD kPhotoMode    = g_keys.photoMode.load(std::memory_order_relaxed);
+    const DWORD kAutoLight    = g_keys.autoLight.load(std::memory_order_relaxed);
 
     // ---- 0b. Master Hide/Show ALL UI key (default 'H'; works even when a menu is open) ----
     if (!isUpNow && !wasDownBefore && kHideAllUi != 0 && key == kHideAllUi &&
@@ -4193,12 +4585,43 @@ static void onKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExten
         g_ui.pushCommand(std::move(cmd));
         return;
     }
+    if (kPhotoMode != 0 && key == kPhotoMode && !wasDownBefore) {
+        g_ui.pushCommand({ui::UiCommandType::TOGGLE_PHOTOMODE});
+        return;
+    }
+    if (kAutoLight != 0 && key == kAutoLight && !wasDownBefore) {
+        const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (shiftDown) {
+            g_sigTogglePhotoStudio.store(true, std::memory_order_relaxed);
+        } else {
+            ui::UiCommand cmd{};
+            cmd.type   = ui::UiCommandType::LIGHT_SET_AUTO;
+            cmd.subArg = 0;
+            cmd.intArg = +1;
+            g_ui.pushCommand(std::move(cmd));
+        }
+        return;
+    }
     if (kSpeedDown != 0 && key == kSpeedDown) {
-        g_ui.pushCommand({ui::UiCommandType::SPEED_DELTA, -1});
+        if (g_photoFrozen.load(std::memory_order_relaxed)) {
+            ui::UiCommand cmd{};
+            cmd.type     = ui::UiCommandType::PHOTO_STEP_FRAME;
+            cmd.floatArg = -0.05f;
+            g_ui.pushCommand(std::move(cmd));
+        } else {
+            g_ui.pushCommand({ui::UiCommandType::SPEED_DELTA, -1});
+        }
         return;
     }
     if (kSpeedUp != 0 && key == kSpeedUp) {
-        g_ui.pushCommand({ui::UiCommandType::SPEED_DELTA, +1});
+        if (g_photoFrozen.load(std::memory_order_relaxed)) {
+            ui::UiCommand cmd{};
+            cmd.type     = ui::UiCommandType::PHOTO_STEP_FRAME;
+            cmd.floatArg = +0.05f;
+            g_ui.pushCommand(std::move(cmd));
+        } else {
+            g_ui.pushCommand({ui::UiCommandType::SPEED_DELTA, +1});
+        }
         return;
     }
     if (kAlignMenu != 0 && key == kAlignMenu && !wasDownBefore) {
@@ -4236,6 +4659,18 @@ static void onKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExten
         }
         if (key == VK_OEM_6) {  // ']' -> zoom out (widen FOV)
             g_sigFreeCamFovStep.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (key == 'N') {       // 'N' -> Dutch angle roll left
+            g_sigFreeCamRollStep.fetch_sub(1, std::memory_order_relaxed);
+            return;
+        }
+        if (key == 'M') {       // 'M' -> Dutch angle roll right
+            g_sigFreeCamRollStep.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (key == '0' && !wasDownBefore) {  // '0' -> reset roll to 0°
+            g_sigFreeCamRollReset.store(true, std::memory_order_relaxed);
             return;
         }
     } else if (g_cineCamActive.load(std::memory_order_relaxed) && !menuOpen) {
@@ -4502,6 +4937,15 @@ static void scriptMain() {
             g_viewDirty = true;
         }
 
+        if (g_sigTogglePhotoStudio.exchange(false, std::memory_order_relaxed)) {
+            if (g_thread.isActive()) {
+                refreshDetectedLanguageFromGame();
+                g_ui.togglePhotoStudio(0);
+                syncKbFilterMode();
+                g_viewDirty = true;
+            }
+        }
+
         if (g_sigToggleFreeCamOrbit.exchange(false, std::memory_order_relaxed)) {
             if (g_freeCam.isActive()) {
                 g_freeCam.toggleOrbit();
@@ -4518,6 +4962,35 @@ static void scriptMain() {
             char fb[48];
             std::snprintf(fb, sizeof(fb), "FreeCam FOV: %.0f°", g_freeCam.getFov());
             setBanner(fb, 1400ULL, false);
+        }
+
+        if (g_sigFreeCamRollReset.exchange(false, std::memory_order_relaxed)) {
+            if (g_freeCam.isActive()) {
+                if (cam_hook::isInstalled()) {
+                    cam_hook::g_camHook.fcRollReset.store(true, std::memory_order_relaxed);
+                }
+                g_freeCam.resetRoll();
+                const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                setBanner(ru ? "Крен камеры: 0°" : "Camera Roll: 0°", 1200ULL, false);
+                g_viewDirty = true;
+            }
+        }
+
+        const int rollSteps = g_sigFreeCamRollStep.exchange(0, std::memory_order_relaxed);
+        if (rollSteps != 0 && g_freeCam.isActive()) {
+            const float stepDeg = std::clamp(g_cfg.photoModeRollStepDeg, 1.0f, 15.0f);
+            const float deltaDeg = static_cast<float>(rollSteps) * stepDeg;
+            if (cam_hook::isInstalled()) {
+                const int centi = static_cast<int>(std::lround(deltaDeg * 100.0f));
+                cam_hook::g_camHook.fcRollDeltaCenti.fetch_add(centi, std::memory_order_relaxed);
+            }
+            g_freeCam.adjustRollDeg(deltaDeg);
+            char rb[64];
+            const bool ru = (i18n::getLang() == i18n::Lang::RU);
+            std::snprintf(rb, sizeof(rb),
+                          ru ? "Крен камеры: %+.0f°" : "Camera Roll: %+.0f°", g_freeCam.getRollDeg());
+            setBanner(rb, 1300ULL, false);
+            g_viewDirty = true;
         }
 
         if (g_sigCineNextShot.exchange(false, std::memory_order_relaxed)) {
@@ -4821,13 +5294,15 @@ static void scriptMain() {
                             cam_hook::g_camHook.fcOutPosZ.load(std::memory_order_relaxed)},
                     cam_hook::g_camHook.fcOutYaw.load(std::memory_order_relaxed),
                     cam_hook::g_camHook.fcOutPitch.load(std::memory_order_relaxed),
-                    cam_hook::g_camHook.fcOutFov.load(std::memory_order_relaxed));
+                    cam_hook::g_camHook.fcOutFov.load(std::memory_order_relaxed),
+                    cam_hook::g_camHook.fcOutRoll.load(std::memory_order_relaxed));
             }
             const bool allowQE = !menuOpen || (curPanel != ui::UiPanel::SEARCH_MENU &&
                                                curPanel != ui::UiPanel::SETTINGS_MENU &&
                                                curPanel != ui::UiPanel::APPEARANCE_MENU &&
                                                curPanel != ui::UiPanel::ACTORS_MENU &&
-                                               curPanel != ui::UiPanel::LIVING_WORLD_MENU);
+                                               curPanel != ui::UiPanel::LIVING_WORLD_MENU &&
+                                               curPanel != ui::UiPanel::PHOTO_STUDIO_MENU);
             g_freeCam.tick(dtSec, camCenter, /*allowLookInput=*/true,
                            /*allowMoveInput=*/!typingOrRebind,
                            /*allowArrowLook=*/!menuOpen, allowQE, camHookActive);
@@ -4841,7 +5316,8 @@ static void scriptMain() {
                     cine_math::Vec3{fp.x, fp.y, fp.z},
                     g_freeCam.getCamYawRad(), g_freeCam.getCamPitchRad(),
                     g_freeCam.orbitAzimuth(), g_freeCam.orbitElevation(), g_freeCam.orbitRadius(),
-                    g_freeCam.orbitPivotZ());
+                    g_freeCam.orbitPivotZ(),
+                    g_freeCam.getRollRad());
             } else if (camHookActive) {
                 cam_hook::publishOff();
             }
@@ -4909,6 +5385,36 @@ static void scriptMain() {
         }
         g_freeCamActive.store(g_freeCam.isActive(), std::memory_order_relaxed);
         g_cineCamActive.store(g_cineCam.isActive(), std::memory_order_relaxed);
+
+        // ---- 5a. Block 2: AutoLight / Studio Lighting Rig + PhotoMode DoF & Motion-Blur Guard ----
+        if (g_thread.isActive()) {
+            const cine_math::ShotContext studioCtx = buildCineShotContext();
+            g_freeCam.ensureRotationUnits();
+            const Vector3 liveCamPos = g_freeCam.isActive()
+                                           ? g_freeCam.getCamPos()
+                                           : nat::getFinalRenderedCamCoord();
+            const Vector3 liveCamRot = nat::getFinalRenderedCamRot(2);
+            const float   rotScale   = g_freeCam.rotIsDegrees() ? FreeCam::kDeg2Rad : 1.0f;
+            const float   cPitch     = g_freeCam.isActive() ? g_freeCam.getCamPitchRad() : (liveCamRot.x * rotScale);
+            const float   cYaw       = g_freeCam.isActive() ? g_freeCam.getCamYawRad()   : (liveCamRot.z * rotScale);
+            const Vector3 liveCamFwd{-std::sin(cYaw) * std::cos(cPitch),
+                                     std::cos(cYaw) * std::cos(cPitch),
+                                     std::sin(cPitch)};
+            const float   liveCamFov = g_freeCam.isActive()
+                                           ? g_freeCam.getFov()
+                                           : nat::getFinalRenderedCamFov();
+            const auto&   sceneActors = g_thread.actors();
+            const Ped     focusPed    = !sceneActors.empty() ? sceneActors[0].ped : curPlayerPed;
+
+            g_lighting.tick(dtSec, studioCtx, liveCamPos, liveCamFwd, true, focusPed, -1);
+
+            const Cam activeCamHandle = g_freeCam.isActive()
+                                            ? g_freeCam.camHandle()
+                                            : (g_cineCam.isActive() ? g_cineCam.camHandle() : Cam{0});
+            const bool isDirectorCam = g_cineCam.isActive() && g_cineCam.mode() == CineMode::Director;
+            g_photoMode.applyToActiveCam(activeCamHandle, g_freeCam.isActive(), isDirectorCam,
+                                         liveCamPos, liveCamFov, studioCtx);
+        }
 
         // ---- 5b. Update 3D -> 2D head pointer over currently highlighted actor ----
         if (g_thread.isActive()) {

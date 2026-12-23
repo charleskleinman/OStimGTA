@@ -103,6 +103,7 @@ public:
 
         // Start in Orbit mode framed nicely toward sceneCenter
         orbit_            = true;
+        rollRad_          = 0.0f;
         orbitPivotZ_      = 0.85f;
         orbitRadius_      = 2.35f;
         orbitRadiusTgt_   = orbitRadius_;
@@ -136,6 +137,58 @@ public:
         return true;
     }
 
+    // Seamless PhotoMode handoff: activates FreeCam inheriting the exact live camera pose/FOV/roll
+    // without jumping away from the current shot.
+    bool enableFromPose(Vector3 pos, float yawRad, float pitchRad, float rollRad,
+                        float fovDeg, Vector3 sceneCenter) {
+        if (active_) {
+            disable();
+        }
+        ensureRotationUnits();
+
+        orbit_       = false;
+        lastCenter_  = sceneCenter;
+        camPos_      = std::isfinite(pos.x + pos.y + pos.z) ? pos : sceneCenter;
+        yawRad_      = std::isfinite(yawRad) ? wrapPi(yawRad) : 0.0f;
+        pitchRad_    = std::isfinite(pitchRad) ? std::clamp(pitchRad, -89.5f * kDeg2Rad, 89.5f * kDeg2Rad) : 0.0f;
+        rollRad_     = std::isfinite(rollRad) ? std::clamp(rollRad, -45.0f * kDeg2Rad, 45.0f * kDeg2Rad) : 0.0f;
+        fov_         = std::isfinite(fovDeg) ? std::clamp(fovDeg, kMinFov, kMaxFov) : 55.0f;
+
+        // Initialize orbit parameters coherently in case the user toggles Orbit mode later
+        const Vector3 pivot{sceneCenter.x, sceneCenter.y, sceneCenter.z + orbitPivotZ_};
+        const float dx = camPos_.x - pivot.x;
+        const float dy = camPos_.y - pivot.y;
+        const float dz = camPos_.z - pivot.z;
+        const float horiz = std::sqrt(dx * dx + dy * dy);
+        const float r = std::sqrt(horiz * horiz + dz * dz);
+        orbitRadius_     = std::clamp(r, kMinRadius, kMaxRadius);
+        orbitRadiusTgt_  = orbitRadius_;
+        orbitElevation_  = std::clamp(std::atan2(dz, std::max(horiz, 0.01f)), -89.8f * kDeg2Rad, 89.8f * kDeg2Rad);
+        orbitElevTgt_    = orbitElevation_;
+        orbitAzimuth_    = std::atan2(-dx, dy);
+        orbitAzimuthTgt_ = orbitAzimuth_;
+
+        candidates_[0]       = joaat("DEFAULT_SCRIPTED_CAMERA");
+        candidates_[1]       = joaat("DEFAULT_SCRIPTED_FLY_CAMERA");
+        candidateIdx_        = 0;
+        verified_            = false;
+        haveGpRot_           = false;
+        haveCursor_          = false;
+        gpStaticFrames_      = 0;
+        gpPitchStaticFrames_ = 0;
+
+        if (!tryNextCandidate()) {
+            disable();
+            return false;
+        }
+
+        active_ = true;
+        ++initSerial_;
+        nat::setFocusPosAndVel(camPos_, Vector3{0.0f, 0.0f, 0.0f});
+        hooks::kb_filter::setMode(hooks::kb_filter::getMode() | hooks::kb_filter::FilterMode::FreeCamKeys);
+        return true;
+    }
+
     void disable() {
         destroyScriptCam();
         nat::clearFocus();
@@ -148,6 +201,7 @@ public:
         haveCursor_          = false;
         gpStaticFrames_      = 0;
         gpPitchStaticFrames_ = 0;
+        rollRad_             = 0.0f;
     }
 
     void onWheelDelta(int wheelDelta) {
@@ -421,6 +475,20 @@ public:
 
     float getSpeed() const { return speed_; }
 
+    // Camera Roll (Dutch Angle): -45° .. +45°
+    static constexpr float kMaxRollDeg = 45.0f;
+    void setRollDeg(float deg) {
+        if (!std::isfinite(deg)) deg = 0.0f;
+        rollRad_ = std::clamp(deg, -kMaxRollDeg, kMaxRollDeg) * kDeg2Rad;
+    }
+    void adjustRollDeg(float deltaDeg) {
+        if (!std::isfinite(deltaDeg)) return;
+        setRollDeg(getRollDeg() + deltaDeg);
+    }
+    void resetRoll() { rollRad_ = 0.0f; }
+    float getRollRad() const { return rollRad_; }
+    float getRollDeg() const { return rollRad_ * kRad2Deg; }
+
     bool     isActive() const       { return active_; }
     bool     isOrbit() const        { return orbit_; }
     Cam      camHandle() const      { return cam_; }
@@ -433,11 +501,14 @@ public:
     float    orbitRadius() const    { return orbitRadius_; }
     float    orbitPivotZ() const    { return orbitPivotZ_; }
 
-    void syncFromPerFrameHook(Vector3 pos, float yawRad, float pitchRad, float fovDeg) {
+    void syncFromPerFrameHook(Vector3 pos, float yawRad, float pitchRad, float fovDeg, float rollRad = 0.0f) {
         camPos_   = pos;
         yawRad_   = yawRad;
         pitchRad_ = pitchRad;
         fov_      = std::clamp(fovDeg, kMinFov, kMaxFov);
+        if (std::isfinite(rollRad)) {
+            rollRad_ = std::clamp(rollRad, -kMaxRollDeg * kDeg2Rad, kMaxRollDeg * kDeg2Rad);
+        }
     }
 
 private:
@@ -525,7 +596,7 @@ private:
     void applyCamTransform() {
         if (cam_ < 0) return;
         nat::setCamCoord(cam_, camPos_, false);
-        nat::setCamRot(cam_, Vector3{toGameAngle(pitchRad_), 0.0f, toGameAngle(yawRad_)}, 2, false);
+        nat::setCamRot(cam_, Vector3{toGameAngle(pitchRad_), toGameAngle(rollRad_), toGameAngle(yawRad_)}, 2, false);
         nat::setCamFov(cam_, fov_);
     }
 
@@ -576,6 +647,7 @@ private:
     Vector3 lastCenter_{};
     float   yawRad_   = 0.0f;
     float   pitchRad_ = 0.0f;
+    float   rollRad_  = 0.0f;
     float   speed_    = 3.0f;
     float   fov_      = 55.0f;
 

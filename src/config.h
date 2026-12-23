@@ -47,6 +47,8 @@ struct OStimConfig {
     DWORD keyToggleHud     = VK_OEM_MINUS;   // '-'
     DWORD keyCinematicCam  = 'C';            // C (in-scene: cycle Director -> POV Actor 0..N -> Off)
     DWORD keyHideAllUi     = 'H';            // H (toggle hiding ALL OStim UI: menus + HUD + hints)
+    DWORD keyPhotoMode     = 'J';            // J (in-scene: instant Freeze-Frame PhotoMode toggle)
+    DWORD keyAutoLight     = 'U';            // U (in-scene: cycle AutoLight Off/Auto/On; Shift+U: Photo & Lighting Studio)
 
     // ---- Gameplay ----
     char  language[16]          = "auto"; // "auto", "en", "fr", "de", "it", "es", "pt", "pl", "ru", "ko", "ja", "zh-cn", "zh-tw"
@@ -144,6 +146,21 @@ struct OStimConfig {
     bool  cinematicClimaxFocus    = true;   // instant hero close-up cut on orgasm
     float cinematicHandheld       = 0.70f;  // organic handheld sway strength (0.0 .. 1.5)
     bool  cinematicWallAvoid      = true;   // LOS wall/geometry pullback for cinematic camera
+
+    // ---- Lighting (AutoLight & Studio Rig) ----
+    int   autoLightMode         = 1;      // 0=Off, 1=Auto (night/interior), 2=AlwaysOn
+    int   autoLightPreset       = 0;      // 0=Neutral, 1=WarmSunset, 2=ViceNeon, 3=Moonlight, 4=Candle
+    float autoLightIntensity    = 1.35f;  // 0.2 .. 4.0
+    float autoLightRange        = 4.5f;   // meters (1.5 .. 12.0)
+    float autoLightRimStrength  = 0.75f;  // 0.0 .. 2.0 (back/hair edge separation)
+    bool  autoLightCrotchFill   = true;   // soft scene/intimate hip midpoint fill
+
+    // ---- PhotoMode & Depth of Field ----
+    bool  dofEnabled            = false;  // Depth of Field in PhotoMode / FreeCam
+    bool  dofAutoFocus          = true;   // auto-track active focus actor eyes
+    float dofStrength           = 0.65f;  // aperture blur strength (0.0 .. 1.0)
+    bool  dofDirectorEnabled    = false;  // also apply DoF in Cinematic Director mode
+    float photoModeRollStepDeg  = 3.0f;   // Dutch angle roll step per key tap (1.0 .. 15.0 deg)
 
     // ---- HUD ----
     bool  showExcitementBars    = true;
@@ -266,6 +283,19 @@ struct OStimConfig {
         cinematicClimaxFocus        = def.cinematicClimaxFocus;
         cinematicHandheld           = def.cinematicHandheld;
         cinematicWallAvoid          = def.cinematicWallAvoid;
+
+        autoLightMode               = def.autoLightMode;
+        autoLightPreset             = def.autoLightPreset;
+        autoLightIntensity          = def.autoLightIntensity;
+        autoLightRange              = def.autoLightRange;
+        autoLightRimStrength        = def.autoLightRimStrength;
+        autoLightCrotchFill         = def.autoLightCrotchFill;
+
+        dofEnabled                  = def.dofEnabled;
+        dofAutoFocus                = def.dofAutoFocus;
+        dofStrength                 = def.dofStrength;
+        dofDirectorEnabled          = def.dofDirectorEnabled;
+        photoModeRollStepDeg        = def.photoModeRollStepDeg;
 
         showExcitementBars          = def.showExcitementBars;
         matchBarColorToGender       = def.matchBarColorToGender;
@@ -620,6 +650,8 @@ struct OStimConfig {
                 else if (key == "KEYTOGGLEHUD")    keyToggleHud    = parseVk(val, keyToggleHud);
                 else if (key == "KEYCINEMATICCAM") keyCinematicCam = parseVk(val, keyCinematicCam);
                 else if (key == "KEYHIDEALLUI")    keyHideAllUi    = parseVk(val, keyHideAllUi);
+                else if (key == "KEYPHOTOMODE")    keyPhotoMode    = parseVk(val, keyPhotoMode);
+                else if (key == "KEYAUTOLIGHT")    keyAutoLight    = parseVk(val, keyAutoLight);
             } else if (section == "GAMEPLAY") {
                 if      (key == "LANGUAGE") {
                     std::string lv = trim(val);
@@ -724,6 +756,19 @@ struct OStimConfig {
                 else if (key == "CINEMATICCLIMAXFOCUS")    cinematicClimaxFocus    = parseBool(val, cinematicClimaxFocus);
                 else if (key == "CINEMATICHANDHELD")       cinematicHandheld       = parseFloat(val, cinematicHandheld, 0.0f, 1.5f);
                 else if (key == "CINEMATICWALLAVOID")      cinematicWallAvoid      = parseBool(val, cinematicWallAvoid);
+            } else if (section == "LIGHTING") {
+                if      (key == "AUTOLIGHTMODE")        autoLightMode        = parseInt(val, autoLightMode, 0, 2);
+                else if (key == "AUTOLIGHTPRESET")      autoLightPreset      = parseInt(val, autoLightPreset, 0, 4);
+                else if (key == "AUTOLIGHTINTENSITY")   autoLightIntensity   = parseFloat(val, autoLightIntensity, 0.2f, 4.0f);
+                else if (key == "AUTOLIGHTRANGE")       autoLightRange       = parseFloat(val, autoLightRange, 1.5f, 12.0f);
+                else if (key == "AUTOLIGHTRIMSTRENGTH") autoLightRimStrength = parseFloat(val, autoLightRimStrength, 0.0f, 2.0f);
+                else if (key == "AUTOLIGHTCROTCHFILL")  autoLightCrotchFill  = parseBool(val, autoLightCrotchFill);
+            } else if (section == "PHOTOMODE") {
+                if      (key == "DOFENABLED")           dofEnabled           = parseBool(val, dofEnabled);
+                else if (key == "DOFAUTOFOCUS")         dofAutoFocus         = parseBool(val, dofAutoFocus);
+                else if (key == "DOFSTRENGTH")          dofStrength          = parseFloat(val, dofStrength, 0.0f, 1.0f);
+                else if (key == "DOFDIRECTORENABLED")   dofDirectorEnabled   = parseBool(val, dofDirectorEnabled);
+                else if (key == "PHOTOMODEROLLSTEPDEG") photoModeRollStepDeg = parseFloat(val, photoModeRollStepDeg, 1.0f, 15.0f);
             } else if (section == "HUD") {
                 if      (key == "SHOWEXCITEMENTBARS")    showExcitementBars    = parseBool(val, showExcitementBars);
                 else if (key == "MATCHBARCOLORTOGENDER") matchBarColorToGender = parseBool(val, matchBarColorToGender);
@@ -791,7 +836,9 @@ struct OStimConfig {
         f << "keyPullout="      << vkToIniToken(keyPullout)      << " ; P - pullout / climax action (in-scene)\n";
         f << "keyToggleHud="    << vkToIniToken(keyToggleHud)    << " ; '-' - toggle HUD overlay\n";
         f << "keyCinematicCam=" << vkToIniToken(keyCinematicCam) << " ; C - cycle Cinematic Camera Director / First-Person POV (in-scene)\n";
-        f << "keyHideAllUi="    << vkToIniToken(keyHideAllUi)    << " ; H - hide/show ALL OStim UI (menus + HUD + hints)\n\n";
+        f << "keyHideAllUi="    << vkToIniToken(keyHideAllUi)    << " ; H - hide/show ALL OStim UI (menus + HUD + hints)\n";
+        f << "keyPhotoMode="    << vkToIniToken(keyPhotoMode)    << " ; J - instant Freeze-Frame PhotoMode toggle (in-scene)\n";
+        f << "keyAutoLight="    << vkToIniToken(keyAutoLight)    << " ; U - cycle AutoLight Off/Auto/On (Shift+U: Photo & Lighting Studio)\n\n";
 
         f << "[Gameplay]\n";
         f << "language="              << (language[0] ? language : "auto") << "\n";
@@ -929,6 +976,26 @@ struct OStimConfig {
         std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(cinematicHandheld, 0.0f, 1.5f));
         f << "cinematicHandheld="       << fbuf << "\n";
         f << "cinematicWallAvoid="      << bstr(cinematicWallAvoid) << "\n\n";
+
+        f << "[Lighting]\n";
+        f << "autoLightMode="        << std::clamp(autoLightMode, 0, 2) << " ; 0=Off, 1=Auto (night/interior), 2=AlwaysOn\n";
+        f << "autoLightPreset="      << std::clamp(autoLightPreset, 0, 4) << " ; 0=Neutral, 1=WarmSunset, 2=ViceNeon, 3=Moonlight, 4=Candle\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(autoLightIntensity, 0.2f, 4.0f));
+        f << "autoLightIntensity="   << fbuf << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(autoLightRange, 1.5f, 12.0f));
+        f << "autoLightRange="       << fbuf << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(autoLightRimStrength, 0.0f, 2.0f));
+        f << "autoLightRimStrength=" << fbuf << "\n";
+        f << "autoLightCrotchFill="  << bstr(autoLightCrotchFill) << "\n\n";
+
+        f << "[PhotoMode]\n";
+        f << "dofEnabled="           << bstr(dofEnabled) << "\n";
+        f << "dofAutoFocus="         << bstr(dofAutoFocus) << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(dofStrength, 0.0f, 1.0f));
+        f << "dofStrength="          << fbuf << "\n";
+        f << "dofDirectorEnabled="   << bstr(dofDirectorEnabled) << "\n";
+        std::snprintf(fbuf, sizeof(fbuf), "%.1f", std::clamp(photoModeRollStepDeg, 1.0f, 15.0f));
+        f << "photoModeRollStepDeg=" << fbuf << "\n\n";
 
         f << "[HUD]\n";
         f << "showExcitementBars="    << bstr(showExcitementBars)    << "\n";

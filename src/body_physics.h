@@ -31,6 +31,7 @@ namespace ostim::skel {
 inline std::atomic<bool>  g_enableBodyPhysics{true};
 inline std::atomic<float> g_bodyPhysicsStrength{1.0f};  // 0.0 .. 2.0 (default 1.0)
 inline std::atomic<bool>  g_enableBreathingAndSpasms{true};
+inline std::atomic<bool>  g_sceneFrozen{false};         // PhotoMode Freeze-Frame hold
 
 enum BodyPhysNode : int {
     kPhysBreastL   = 0,  // SEC_L_Full_Breast (fallback: BM_L_Breast)
@@ -259,8 +260,9 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
     BodyPhysicsState& st = g_bodyPhysState[actorIdx];
     const uintptr_t prevSkel = st.skelObj.load(std::memory_order_acquire);
     const double dtRaw = (st.init && st.lastSec > 0.0) ? (nowSec - st.lastSec) : 0.0;
+    const bool frozen    = g_sceneFrozen.load(std::memory_order_relaxed);
     const bool fresh     = (!st.init || prevSkel != skelObj || dtRaw < 0.0 || dtRaw > 0.25);
-    const bool sameFrame = (!fresh && dtRaw < 0.002);
+    const bool sameFrame = frozen || (!fresh && dtRaw < 0.002);
     const float dtTotal  = sameFrame ? 0.0f : static_cast<float>(std::min(dtRaw, 0.05));
 
     // World-down unit vector in ped object space (character -Z mapped via actor.qBasis).

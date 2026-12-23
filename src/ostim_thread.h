@@ -229,6 +229,26 @@ public:
     static constexpr float kRadToDeg = 180.0f / kPi;
 
     bool isActive() const { return active_; }
+    bool isPaused() const { return paused_; }
+    void setPaused(bool p) { paused_ = active_ && p; }
+    void stepPausedTime(float deltaSec) {
+        if (!active_ || !std::isfinite(deltaSec)) return;
+        const float nodeDur = std::max(0.15f, sceneDurationSec_);
+        phaseSec_ = std::fmod(phaseSec_ + deltaSec, nodeDur);
+        if (phaseSec_ < 0.0f) phaseSec_ += nodeDur;
+        for (ThreadActorState& a : actors_) {
+            const float dur = std::max(0.1f, a.clipDuration);
+            float t = a.animPhaseSec + deltaSec;
+            if (a.clipLooping && dur > 0.0f) {
+                t = std::fmod(t, dur);
+                if (t < 0.0f) t += dur;
+            } else {
+                t = std::clamp(t, 0.0f, dur);
+            }
+            a.animPhaseSec = t;
+        }
+        publishSnapshot();
+    }
     const SceneNode* currentNode() const { return currentNode_; }
     // Logical destination node for UI navigation options: during a transition or multi-hop route,
     // immediately expose the destination node's navigations so the menu never goes blank for 1-3s.
@@ -565,6 +585,7 @@ public:
         resetNoDirtStats();
 
         active_             = false;
+        paused_             = false;
         inAftercareMode_    = false;
         sceneElapsedSec_    = 0.0f;
         currentNode_        = nullptr;
@@ -620,6 +641,18 @@ public:
         if (noDirtAccum_ >= 1.0f) {
             noDirtAccum_ = 0.0f;
             washActorsDirt("periodic");
+        }
+
+        // PhotoMode Freeze-Frame: hold animation phase, excitement, audio & AutoMode
+        // while keeping live facial expression updates active so manual expression changes respond immediately!
+        if (paused_) {
+            facialAccum_ += dtSec;
+            if (facialAccum_ >= 0.05f) {
+                facialAccum_ = 0.0f;
+                pushFacialUpdates();
+            }
+            publishSnapshot();
+            return;
         }
 
         // 3. Advance scene & per-actor animation phase + fire timed annotations
@@ -1416,6 +1449,7 @@ public:
 
 private:
     bool                          active_           = false;
+    bool                          paused_           = false;
     GraphTable*                   graph_            = nullptr;
     AlignmentDB*                  align_            = nullptr;
     ThreadCallbacks               cb_{};

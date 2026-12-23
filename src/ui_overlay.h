@@ -81,6 +81,7 @@ enum class UiPanel : uint8_t {
     BODY_MORPH_MENU,
     ACTORS_MENU,
     LIVING_WORLD_MENU,
+    PHOTO_STUDIO_MENU,
 };
 
 enum class SceneCategory : uint8_t {
@@ -233,6 +234,8 @@ struct KeyHintLabels {
     std::string toggleHud    = "-";
     std::string cinematicCam = "C";
     std::string hideAllUi    = "H";
+    std::string photoMode    = "J";
+    std::string autoLight    = "U";
 
     static KeyHintLabels fromConfig(const OStimConfig& cfg) {
         KeyHintLabels k;
@@ -248,6 +251,8 @@ struct KeyHintLabels {
         k.toggleHud    = OStimConfig::vkToShortLabel(cfg.keyToggleHud);
         k.cinematicCam = OStimConfig::vkToShortLabel(cfg.keyCinematicCam);
         k.hideAllUi    = OStimConfig::vkToShortLabel(cfg.keyHideAllUi);
+        k.photoMode    = OStimConfig::vkToShortLabel(cfg.keyPhotoMode);
+        k.autoLight    = OStimConfig::vkToShortLabel(cfg.keyAutoLight);
         return k;
     }
 };
@@ -280,6 +285,34 @@ struct UiViewState {
     bool        edgingActive     = false;
     bool        actorsUndressed  = false;
     bool        hudVisible       = true;
+
+    // Block 2: PhotoMode (Freeze-Frame / Roll / DoF / Facial) & Studio Lighting live state
+    bool        photoFrozen          = false;
+    float       cameraRollDeg        = 0.0f;
+    bool        dofEnabled           = false;
+    bool        dofAutoFocus         = true;
+    float       dofFocusDist         = 1.6f;
+    float       dofManualDist        = 1.6f;
+    float       dofStrength          = 0.65f;
+    bool        dofDirectorEnabled   = false;
+    int         actorFacialPreset[8] = {};
+    int         autoLightMode        = 1;     // 0=Off, 1=Auto, 2=AlwaysOn
+    int         autoLightPreset      = 0;     // 0..4
+    float       autoLightIntensity   = 1.35f;
+    float       autoLightRange       = 4.5f;
+    float       autoLightRimStrength = 0.75f;
+    bool        autoLightCrotchFill  = true;
+    float       autoLightDarkness    = 0.0f;
+    bool        autoLightInterior    = false;
+    int         autoLightHour        = 12;
+    int         activeLightCount     = 0;
+    struct CustomLightView {
+        bool  enabled   = false;
+        int   preset    = 0;
+        float intensity = 1.60f;
+        float range     = 5.0f;
+    };
+    CustomLightView customLights[3]{};
 
     // Nearest adult NPC info (for START_MENU)
     bool        hasNearestNpc       = false;
@@ -460,6 +493,15 @@ enum class UiCommandType : uint8_t {
     CLEAR_SCENE_PROPS,
     TAKE_ARCHIVE_SCREENSHOT,
     SKIP_AFTERCARE,
+    // Block 2: PhotoMode & Studio Lighting commands
+    TOGGLE_PHOTOMODE,           // instant Freeze-Frame PhotoMode toggle
+    PHOTO_STEP_FRAME,           // floatArg = deltaSec (±0.05s) while frozen
+    PHOTO_ADJUST_ROLL,          // floatArg = deltaDeg, boolValue = true resets roll to 0
+    PHOTO_SET_DOF,              // subArg: 0=toggle, 1=autoFocus, 2=manualDist delta, 3=strength delta, 4=directorDof
+    PHOTO_SET_FACIAL,           // intArg = actorSlot, subArg = deltaPreset (-1/+1) or -99 clear all
+    PHOTO_RESET_ALL,            // reset roll + clear all manual facial overrides
+    LIGHT_SET_AUTO,             // subArg: 0=mode delta, 1=preset delta, 2=intensity delta, 3=range delta, 4=rim delta, 5=toggle crotchFill
+    LIGHT_CUSTOM_OP,            // intArg = slot (0..2), subArg: 0=toggle, 1=placeCam, 2=snapFace, 3=snapCenter, 4=preset delta, 5=intensity delta, 6=range delta, 7=resetAll
 };
 
 struct UiCommand {
@@ -641,7 +683,7 @@ public:
             if (panel_ == UiPanel::SCENE_MENU || panel_ == UiPanel::ALIGN_MENU ||
                 panel_ == UiPanel::SEARCH_MENU || panel_ == UiPanel::APPEARANCE_MENU ||
                 panel_ == UiPanel::BODY_MORPH_MENU || panel_ == UiPanel::ACTORS_MENU ||
-                panel_ == UiPanel::HUD_ONLY) {
+                panel_ == UiPanel::PHOTO_STUDIO_MENU || panel_ == UiPanel::HUD_ONLY) {
                 leaveSearchPanelLocked();
                 setRenamingSavedLocked(false);
                 panel_ = UiPanel::NONE;
@@ -805,6 +847,19 @@ public:
         setPanelLocked(p);
     }
 
+    void togglePhotoStudio(int tab = -1) {
+        std::lock_guard<std::mutex> lk(stateMtx_);
+        if (panel_ == UiPanel::PHOTO_STUDIO_MENU && (tab < 0 || photoStudioTab_ == tab)) {
+            panel_ = (view_.sceneActive && view_.hudVisible) ? UiPanel::HUD_ONLY : UiPanel::NONE;
+            updateHighlightedActorLocked();
+        } else {
+            if (tab >= 0 && tab <= 1) {
+                photoStudioTab_ = tab;
+            }
+            setPanelLocked(UiPanel::PHOTO_STUDIO_MENU);
+        }
+    }
+
     void closeMenu() {
         std::lock_guard<std::mutex> lk(stateMtx_);
         leaveSearchPanelLocked();
@@ -948,6 +1003,10 @@ public:
         const bool isLivingPrev      = isLivingPanel && (vk == 'Q' || vk == VK_GAMEPAD_LEFT_SHOULDER);
         const bool isLivingNext      = isLivingPanel && (vk == 'E' || vk == VK_GAMEPAD_RIGHT_SHOULDER);
 
+        const bool isPhotoPanel      = (panel_ == UiPanel::PHOTO_STUDIO_MENU);
+        const bool isPhotoPrev       = isPhotoPanel && (vk == 'Q' || vk == VK_GAMEPAD_LEFT_SHOULDER);
+        const bool isPhotoNext       = isPhotoPanel && (vk == 'E' || vk == VK_GAMEPAD_RIGHT_SHOULDER);
+
         const bool isPackPrev    = isSearchPanel && (vk == 'Q' || vk == VK_GAMEPAD_LEFT_SHOULDER);
         const bool isPackNext    = isSearchPanel && (vk == 'E' || vk == VK_GAMEPAD_RIGHT_SHOULDER);
         const bool isPageUp      = isSearchPanel && (vk == VK_PRIOR || vk == VK_GAMEPAD_LEFT_TRIGGER);
@@ -958,7 +1017,7 @@ public:
         if (!isNavUp && !isNavDown && !isNavLeft && !isNavRight && !isSelect && !isBack &&
             !isPackPrev && !isPackNext && !isPageUp && !isPageDown && !isJumpHome && !isJumpEnd &&
             !isTabPrev && !isTabNext && !isAppPrev && !isAppNext && !isActorsPrev && !isActorsNext &&
-            !isLivingPrev && !isLivingNext) {
+            !isLivingPrev && !isLivingNext && !isPhotoPrev && !isPhotoNext) {
             return false;
         }
 
@@ -968,7 +1027,8 @@ public:
             } else if (panel_ == UiPanel::ALIGN_MENU || panel_ == UiPanel::SEARCH_MENU ||
                        panel_ == UiPanel::FURNITURE_MENU || panel_ == UiPanel::SETTINGS_MENU ||
                        panel_ == UiPanel::KEYBINDS_MENU || panel_ == UiPanel::APPEARANCE_MENU ||
-                       panel_ == UiPanel::ACTORS_MENU || panel_ == UiPanel::LIVING_WORLD_MENU) {
+                       panel_ == UiPanel::ACTORS_MENU || panel_ == UiPanel::LIVING_WORLD_MENU ||
+                       panel_ == UiPanel::PHOTO_STUDIO_MENU) {
                 setPanelLocked(view_.sceneActive ? UiPanel::SCENE_MENU : UiPanel::START_MENU);
             } else {
                 panel_ = (view_.sceneActive && view_.hudVisible) ? UiPanel::HUD_ONLY : UiPanel::NONE;
@@ -1016,6 +1076,10 @@ public:
             case UiPanel::LIVING_WORLD_MENU:
                 handleLivingWorldMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect,
                                                  isLivingPrev, isLivingNext);
+                break;
+            case UiPanel::PHOTO_STUDIO_MENU:
+                handlePhotoStudioMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect,
+                                                 isPhotoPrev, isPhotoNext, shiftDown);
                 break;
             default:
                 break;
@@ -1073,6 +1137,9 @@ public:
         bool        sceneCompact = false;
         int         livingTab    = 0;
         int         serviceLoc   = 0;
+        int         photoTab     = 0;
+        int         photoActor   = 0;
+        int         customLight  = 0;
         char        renameBuf[kRenameBufCap] = {};
 
         {
@@ -1109,6 +1176,9 @@ public:
             sceneCompact  = sceneMenuCompact_;
             livingTab     = livingWorldTab_;
             serviceLoc    = serviceLocPref_;
+            photoTab      = photoStudioTab_;
+            photoActor    = photoActorIdx_;
+            customLight   = photoLightSlot_;
             std::memcpy(renameBuf, renameBuf_, sizeof(renameBuf));
         }
 
@@ -1117,7 +1187,8 @@ public:
             (curPanel == UiPanel::APPEARANCE_MENU ||
              curPanel == UiPanel::BODY_MORPH_MENU ||
              curPanel == UiPanel::ACTORS_MENU ||
-             curPanel == UiPanel::ALIGN_MENU)) {
+             curPanel == UiPanel::ALIGN_MENU ||
+             (curPanel == UiPanel::PHOTO_STUDIO_MENU && photoTab == 0))) {
             std::lock_guard<std::mutex> lk(headMarkerMtx_);
             hm = headMarker_;
         }
@@ -1179,6 +1250,9 @@ public:
             case UiPanel::LIVING_WORLD_MENU:
                 drawLivingWorldMenu(st, cursor, scroll, livingTab, serviceLoc);
                 break;
+            case UiPanel::PHOTO_STUDIO_MENU:
+                drawPhotoStudioMenu(st, cursor, scroll, photoTab, photoActor, customLight);
+                break;
             default:
                 break;
         }
@@ -1194,7 +1268,7 @@ private:
     static constexpr float kAlignPosSteps[4] = {0.005f, 0.01f, 0.05f, 0.10f};
     static constexpr float kAlignRotSteps[4] = {1.0f,   5.0f,  15.0f, 30.0f};
     static constexpr float kAlignSclSteps[4] = {0.005f, 0.01f, 0.02f, 0.05f};
-    static constexpr int   kSceneQuickActionCount = 16;
+    static constexpr int   kSceneQuickActionCount = 17;
     static constexpr int   kSearchQueryCap        = 64;
     static constexpr int   kSearchQueryMaxLen     = kSearchQueryCap - 1;
     static constexpr int   kRenameBufCap          = 48;
@@ -1396,7 +1470,7 @@ private:
     }
 
     // ---- Rebindable keys (KEYBINDS_MENU) ----
-    static constexpr int kKeybindCount = 12;
+    static constexpr int kKeybindCount = 14;
     struct KeybindRow {
         i18n::Str            labelId;
         DWORD OStimConfig::* field;
@@ -1417,7 +1491,9 @@ private:
             {Str::KbAutoMode,     &OStimConfig::keyAutoMode,     nullptr, nullptr},
             {Str::KbPullout,      &OStimConfig::keyPullout,      nullptr, nullptr},
             {Str::KbToggleHud,    &OStimConfig::keyToggleHud,    nullptr, nullptr},
-            {Str::KbToggleHud,    &OStimConfig::keyHideAllUi,    "Скрыть весь UI", "Hide All UI"},
+            {Str::KbToggleHud,    &OStimConfig::keyHideAllUi,    "Скрыть весь UI",          "Hide All UI"},
+            {Str::KbFreeCam,      &OStimConfig::keyPhotoMode,    "Фоторежим (Стоп-кадр)",   "PhotoMode (Freeze-Frame)"},
+            {Str::KbFreeCam,      &OStimConfig::keyAutoLight,    "Авто-свет / Студия",      "AutoLight / Studio"},
         };
         return rows;
     }
@@ -1803,6 +1879,8 @@ private:
                 hi = std::clamp(actorsMenuTargetIdx_, 0, n - 1);
             } else if (panel_ == UiPanel::ALIGN_MENU) {
                 hi = std::clamp(alignActorIdx_, 0, n - 1);
+            } else if (panel_ == UiPanel::PHOTO_STUDIO_MENU && photoStudioTab_ == 0) {
+                hi = std::clamp(photoActorIdx_, 0, n - 1);
             }
         }
         highlightedActorIdx_.store(hi, std::memory_order_relaxed);
@@ -2015,23 +2093,258 @@ private:
             case 4: setPanelLocked(UiPanel::APPEARANCE_MENU); break;
             case 6: pushCommand({UiCommandType::TOGGLE_FREECAM}); break;
             case 7: pushCommand({UiCommandType::TOGGLE_CINEMATIC_CAM}); break;
-            case 8: setPanelLocked(UiPanel::ALIGN_MENU); break;
-            case 9: setPanelLocked(UiPanel::SEARCH_MENU); break;
-            case 10:
+            case 8: setPanelLocked(UiPanel::PHOTO_STUDIO_MENU); break;
+            case 9: setPanelLocked(UiPanel::ALIGN_MENU); break;
+            case 10: setPanelLocked(UiPanel::SEARCH_MENU); break;
+            case 11:
                 pushCommand({UiCommandType::SCAN_FURNITURE});
                 setPanelLocked(UiPanel::FURNITURE_MENU);
                 break;
-            case 11: pushCommand({UiCommandType::TOGGLE_AUTOMODE}); break;
-            case 12: setPanelLocked(UiPanel::LIVING_WORLD_MENU); break;
-            case 13: setPanelLocked(UiPanel::SETTINGS_MENU); break;
-            case 14: setPanelLocked(UiPanel::KEYBINDS_MENU); break;
-            case 15:
+            case 12: pushCommand({UiCommandType::TOGGLE_AUTOMODE}); break;
+            case 13: setPanelLocked(UiPanel::LIVING_WORLD_MENU); break;
+            case 14: setPanelLocked(UiPanel::SETTINGS_MENU); break;
+            case 15: setPanelLocked(UiPanel::KEYBINDS_MENU); break;
+            case 16:
                 pushCommand({UiCommandType::END_SCENE});
                 panel_ = UiPanel::NONE;
                 updateHighlightedActorLocked();
                 break;
             default:
                 break;
+        }
+    }
+
+    void handlePhotoStudioMenuInputLocked(bool up, bool down, bool left, bool right, bool select,
+                                          bool tabPrev, bool tabNext, bool shiftDown) {
+        if (tabPrev || tabNext) {
+            photoStudioTab_ = (photoStudioTab_ + (tabNext ? 1 : 1)) % 2;
+            cursor_ = 0;
+            scroll_ = 0;
+            updateHighlightedActorLocked();
+            return;
+        }
+        const int dir = right ? +1 : (left ? -1 : 0);
+        const int actorCount = std::max(1, static_cast<int>(view_.actors.size()));
+        photoActorIdx_ = std::clamp(photoActorIdx_, 0, actorCount - 1);
+        photoLightSlot_ = std::clamp(photoLightSlot_, 0, 2);
+
+        if (photoStudioTab_ == 0) {
+            // Tab 0: PhotoMode (Freeze-Frame, Step, Roll, DoF, Facial Override)
+            constexpr int kRows = 11;
+            const int secs[3] = {0, 3, 8};
+            stepCursorSection(cursor_, scroll_, kRows, up, down, shiftDown, secs, 3);
+            if (dir == 0 && !select) return;
+
+            switch (cursor_) {
+                case 0:  // Freeze-Frame toggle
+                    pushCommand({UiCommandType::TOGGLE_PHOTOMODE});
+                    break;
+                case 1:  // Frame Step (-0.05s / +0.05s)
+                    if (dir != 0 || select) {
+                        UiCommand cmd{};
+                        cmd.type     = UiCommandType::PHOTO_STEP_FRAME;
+                        cmd.floatArg = (dir < 0) ? -0.05f : +0.05f;
+                        pushCommand(std::move(cmd));
+                    }
+                    break;
+                case 2: {  // Camera Roll (Dutch Angle)
+                    UiCommand cmd{};
+                    cmd.type = UiCommandType::PHOTO_ADJUST_ROLL;
+                    if (select && dir == 0) {
+                        cmd.boolValue = true;  // Enter resets roll to 0°
+                    } else {
+                        cmd.floatArg = static_cast<float>(dir) * std::clamp(view_.settings.photoModeRollStepDeg, 1.0f, 15.0f);
+                    }
+                    pushCommand(std::move(cmd));
+                    break;
+                }
+                case 3: {  // Depth of Field On/Off
+                    UiCommand cmd{};
+                    cmd.type   = UiCommandType::PHOTO_SET_DOF;
+                    cmd.subArg = 0;
+                    pushCommand(std::move(cmd));
+                    break;
+                }
+                case 4: {  // DoF Auto-Focus On/Off
+                    UiCommand cmd{};
+                    cmd.type   = UiCommandType::PHOTO_SET_DOF;
+                    cmd.subArg = 1;
+                    pushCommand(std::move(cmd));
+                    break;
+                }
+                case 5: {  // Focus Distance (manual adjust)
+                    if (dir != 0) {
+                        UiCommand cmd{};
+                        cmd.type     = UiCommandType::PHOTO_SET_DOF;
+                        cmd.subArg   = 2;
+                        cmd.floatArg = static_cast<float>(dir) * 0.15f;
+                        pushCommand(std::move(cmd));
+                    }
+                    break;
+                }
+                case 6: {  // DoF Blur Strength
+                    if (dir != 0) {
+                        UiCommand cmd{};
+                        cmd.type     = UiCommandType::PHOTO_SET_DOF;
+                        cmd.subArg   = 3;
+                        cmd.floatArg = static_cast<float>(dir) * 0.05f;
+                        pushCommand(std::move(cmd));
+                    }
+                    break;
+                }
+                case 7: {  // DoF in Cinematic Director
+                    UiCommand cmd{};
+                    cmd.type   = UiCommandType::PHOTO_SET_DOF;
+                    cmd.subArg = 4;
+                    pushCommand(std::move(cmd));
+                    break;
+                }
+                case 8: {  // Facial Override Target Actor
+                    const int d = (dir != 0) ? dir : +1;
+                    photoActorIdx_ = (photoActorIdx_ + d + actorCount) % actorCount;
+                    updateHighlightedActorLocked();
+                    break;
+                }
+                case 9: {  // Manual Facial Expression Preset
+                    UiCommand cmd{};
+                    cmd.type   = UiCommandType::PHOTO_SET_FACIAL;
+                    cmd.intArg = photoActorIdx_;
+                    cmd.subArg = (dir != 0) ? dir : +1;
+                    pushCommand(std::move(cmd));
+                    break;
+                }
+                case 10:  // Reset Roll & Facial Overrides
+                    if (select) {
+                        pushCommand({UiCommandType::PHOTO_RESET_ALL});
+                    }
+                    break;
+                default:
+                    break;
+            }
+        } else {
+            // Tab 1: Studio Lighting (AutoLight Rig + 3 Custom Placeable Lights)
+            constexpr int kRows = 12;
+            const int secs[2] = {0, 6};
+            stepCursorSection(cursor_, scroll_, kRows, up, down, shiftDown, secs, 2);
+            if (dir == 0 && !select) return;
+
+            switch (cursor_) {
+                case 0: {  // AutoLight Mode (Off / Auto / Always On)
+                    UiCommand cmd{};
+                    cmd.type   = UiCommandType::LIGHT_SET_AUTO;
+                    cmd.subArg = 0;
+                    cmd.intArg = (dir != 0) ? dir : +1;
+                    pushCommand(std::move(cmd));
+                    break;
+                }
+                case 1: {  // Color Temperature / Aesthetic Preset
+                    UiCommand cmd{};
+                    cmd.type   = UiCommandType::LIGHT_SET_AUTO;
+                    cmd.subArg = 1;
+                    cmd.intArg = (dir != 0) ? dir : +1;
+                    pushCommand(std::move(cmd));
+                    break;
+                }
+                case 2: {  // AutoLight Brightness
+                    if (dir != 0) {
+                        UiCommand cmd{};
+                        cmd.type     = UiCommandType::LIGHT_SET_AUTO;
+                        cmd.subArg   = 2;
+                        cmd.floatArg = static_cast<float>(dir) * 0.15f;
+                        pushCommand(std::move(cmd));
+                    }
+                    break;
+                }
+                case 3: {  // AutoLight Range
+                    if (dir != 0) {
+                        UiCommand cmd{};
+                        cmd.type     = UiCommandType::LIGHT_SET_AUTO;
+                        cmd.subArg   = 3;
+                        cmd.floatArg = static_cast<float>(dir) * 0.5f;
+                        pushCommand(std::move(cmd));
+                    }
+                    break;
+                }
+                case 4: {  // Rim Light Strength
+                    if (dir != 0) {
+                        UiCommand cmd{};
+                        cmd.type     = UiCommandType::LIGHT_SET_AUTO;
+                        cmd.subArg   = 4;
+                        cmd.floatArg = static_cast<float>(dir) * 0.10f;
+                        pushCommand(std::move(cmd));
+                    }
+                    break;
+                }
+                case 5: {  // Intimate / Scene Fill Toggle
+                    UiCommand cmd{};
+                    cmd.type   = UiCommandType::LIGHT_SET_AUTO;
+                    cmd.subArg = 5;
+                    pushCommand(std::move(cmd));
+                    break;
+                }
+                case 6: {  // Custom Light Slot (1..3): Left/Right selects slot, Enter toggles ON/OFF
+                    if (dir != 0) {
+                        photoLightSlot_ = (photoLightSlot_ + dir + 3) % 3;
+                    } else if (select) {
+                        UiCommand cmd{};
+                        cmd.type   = UiCommandType::LIGHT_CUSTOM_OP;
+                        cmd.intArg = photoLightSlot_;
+                        cmd.subArg = 0;  // toggle
+                        pushCommand(std::move(cmd));
+                    }
+                    break;
+                }
+                case 7: {  // Place Selected Custom Light at Camera
+                    if (select) {
+                        UiCommand cmd{};
+                        cmd.type   = UiCommandType::LIGHT_CUSTOM_OP;
+                        cmd.intArg = photoLightSlot_;
+                        cmd.subArg = 1;  // place at camera
+                        pushCommand(std::move(cmd));
+                    }
+                    break;
+                }
+                case 8: {  // Snap Selected Light to Face (Enter/Left) or Scene Center (Right)
+                    UiCommand cmd{};
+                    cmd.type   = UiCommandType::LIGHT_CUSTOM_OP;
+                    cmd.intArg = photoLightSlot_;
+                    cmd.subArg = (right) ? 3 : 2;  // 2=face, 3=center
+                    pushCommand(std::move(cmd));
+                    break;
+                }
+                case 9: {  // Selected Light Color Preset
+                    UiCommand cmd{};
+                    cmd.type     = UiCommandType::LIGHT_CUSTOM_OP;
+                    cmd.intArg   = photoLightSlot_;
+                    cmd.subArg   = 4;
+                    cmd.intValue = (dir != 0) ? dir : +1;
+                    pushCommand(std::move(cmd));
+                    break;
+                }
+                case 10: {  // Selected Light Brightness & Range (Left/Right brightness; Shift+Left/Right range)
+                    if (dir != 0) {
+                        UiCommand cmd{};
+                        cmd.type     = UiCommandType::LIGHT_CUSTOM_OP;
+                        cmd.intArg   = photoLightSlot_;
+                        cmd.subArg   = shiftDown ? 6 : 5;
+                        cmd.floatArg = static_cast<float>(dir) * (shiftDown ? 0.5f : 0.2f);
+                        pushCommand(std::move(cmd));
+                    }
+                    break;
+                }
+                case 11: {  // Reset All Custom Lights
+                    if (select) {
+                        UiCommand cmd{};
+                        cmd.type   = UiCommandType::LIGHT_CUSTOM_OP;
+                        cmd.intArg = 0;
+                        cmd.subArg = 7;
+                        pushCommand(std::move(cmd));
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
         }
     }
 
@@ -3331,6 +3644,29 @@ private:
             drawText(cb, badgeX + bw * 0.5f, y + 0.027f, 0.0105f, isPov ? col::kAccentPurple : col::kAccentPink, 1);
             badgeX -= badgeGap;
         }
+        if (st.photoFrozen) {
+            const float bw = panelWidth(0.044f);
+            badgeX -= bw;
+            drawRect(badgeX, y + 0.026f, bw, 0.017f, 0x14B8A644u);
+            drawText("FREEZE", badgeX + bw * 0.5f, y + 0.027f, 0.0102f, col::kAccentTeal, 1);
+            badgeX -= badgeGap;
+        }
+        if (st.dofEnabled && (st.freeCamActive || (st.cinematicCamMode == 1 && st.dofDirectorEnabled))) {
+            const float bw = panelWidth(0.028f);
+            badgeX -= bw;
+            drawRect(badgeX, y + 0.026f, bw, 0.017f, 0xA855F738u);
+            drawText("DoF", badgeX + bw * 0.5f, y + 0.027f, 0.0102f, col::kAccentPurple, 1);
+            badgeX -= badgeGap;
+        }
+        if (st.activeLightCount > 0) {
+            const float bw = panelWidth(0.036f);
+            badgeX -= bw;
+            drawRect(badgeX, y + 0.026f, bw, 0.017f, 0xF59E0B38u);
+            char lbuf[16];
+            std::snprintf(lbuf, sizeof(lbuf), "L:%d", st.activeLightCount);
+            drawText(lbuf, badgeX + bw * 0.5f, y + 0.027f, 0.0102f, col::kAccentAmber, 1);
+            badgeX -= badgeGap;
+        }
         if (st.edgingActive) {
             const float bw = panelWidth(0.038f);
             badgeX -= bw;
@@ -3410,30 +3746,36 @@ private:
         // ---- 1. Active-Mode Context Bar (right above general strip) ----
         char ctxStrip[320] = {};
         uint32_t ctxAccent = col::kAccentTeal;
-        if (st.freeCamActive) {
+        if (st.photoFrozen) {
             ctxAccent = col::kAccentTeal;
             std::snprintf(ctxStrip, sizeof(ctxStrip),
-                          ru ? "FreeCam:  [WASD] Полёт  [Q/E] Верх/Низ  [Shift/Alt] Скор.  [Tab] Орбита  [Колёсико / [ ]] Зум  [%s] Выход"
-                             : "FreeCam:  [WASD] Move  [Q/E] Up/Down  [Shift/Alt] Speed  [Tab] Orbit  [Wheel / [ ]] Zoom  [%s] Exit",
-                          k.freeCam.c_str());
+                          ru ? "ФОТОРЕЖИМ (СТОП-КАДР):  [,/.] Кадр ±0.05с  [N/M] Крен (0 Сброс)  [Shift+%s] Студия  [%s] Скрыть UI  [%s] Продолжить"
+                             : "PHOTOMODE (FROZEN):  [,/.] Step ±0.05s  [N/M] Roll (0 Reset)  [Shift+%s] Studio  [%s] Hide UI  [%s] Resume",
+                          k.autoLight.c_str(), k.hideAllUi.c_str(), k.photoMode.c_str());
+        } else if (st.freeCamActive) {
+            ctxAccent = col::kAccentTeal;
+            std::snprintf(ctxStrip, sizeof(ctxStrip),
+                          ru ? "FreeCam:  [WASD] Полёт  [Q/E] Верх/Низ  [N/M] Крен (0 Сброс)  [Tab] Орбита  [Колёсико/[ ]] Зум  [%s] Фото  [%s] Выход"
+                             : "FreeCam:  [WASD] Move  [Q/E] Up/Down  [N/M] Roll (0 Reset)  [Tab] Orbit  [Wheel/[ ]] Zoom  [%s] Photo  [%s] Exit",
+                          k.photoMode.c_str(), k.freeCam.c_str());
         } else if (st.cinematicCamMode == 1) {
             ctxAccent = col::kAccentPurple;
             std::snprintf(ctxStrip, sizeof(ctxStrip),
-                          ru ? "КИНО (Director):  [Tab] Сменить ракурс  [Колёсико / [ ]] Зум  [%s / Shift+%s] След./Пред. камера"
-                             : "DIRECTOR:  [Tab] Next Shot  [Wheel / [ ]] Zoom  [%s / Shift+%s] Next/Prev Cam",
-                          k.cinematicCam.c_str(), k.cinematicCam.c_str());
+                          ru ? "КИНО (Director):  [Tab] Сменить ракурс  [Колёсико / [ ]] Зум  [%s] Фото  [%s] Свет  [%s / Shift+%s] Камера"
+                             : "DIRECTOR:  [Tab] Next Shot  [Wheel / [ ]] Zoom  [%s] Photo  [%s] Light  [%s / Shift+%s] Camera",
+                          k.photoMode.c_str(), k.autoLight.c_str(), k.cinematicCam.c_str(), k.cinematicCam.c_str());
         } else if (st.cinematicCamMode == 2) {
             ctxAccent = col::kAccentPink;
             std::snprintf(ctxStrip, sizeof(ctxStrip),
-                          ru ? "POV %d:  [Мышь] Осмотр  [Колёсико / [ ]] Зум (FOV)  [%s / Shift+%s] След./Пред. камера"
-                             : "POV %d:  [Mouse] Look  [Wheel / [ ]] Zoom (FOV)  [%s / Shift+%s] Next/Prev Cam",
-                          st.cinematicPovIdx + 1, k.cinematicCam.c_str(), k.cinematicCam.c_str());
+                          ru ? "POV %d:  [Мышь] Осмотр  [Колёсико / [ ]] Зум (FOV)  [%s] Фото  [%s / Shift+%s] След./Пред. камера"
+                             : "POV %d:  [Mouse] Look  [Wheel / [ ]] Zoom (FOV)  [%s] Photo  [%s / Shift+%s] Next/Prev Cam",
+                          st.cinematicPovIdx + 1, k.photoMode.c_str(), k.cinematicCam.c_str(), k.cinematicCam.c_str());
         } else {
             ctxAccent = col::kTextDim;
             std::snprintf(ctxStrip, sizeof(ctxStrip),
-                          ru ? "Камера:  [Мышь] Обзор  [Колёсико] Зум  [%s] Вкл. POV/Кино  [%s] Вкл. FreeCam"
-                             : "Camera:  [Mouse] Look  [Wheel] Zoom  [%s] POV/Director  [%s] FreeCam",
-                          k.cinematicCam.c_str(), k.freeCam.c_str());
+                          ru ? "Камера:  [%s] POV/Кино  [%s] FreeCam  [%s] Фоторежим  [%s] Свет (Shift+%s Студия)"
+                             : "Camera:  [%s] POV/Director  [%s] FreeCam  [%s] PhotoMode  [%s] Light (Shift+%s Studio)",
+                          k.cinematicCam.c_str(), k.freeCam.c_str(), k.photoMode.c_str(), k.autoLight.c_str(), k.autoLight.c_str());
         }
 
         if (st.edgingActive) {
@@ -3804,46 +4146,61 @@ private:
                             rightCol = col::kTextDim;
                         }
                         break;
-                    case 8:
+                    case 8: {
+                        const bool ru = (i18n::getLang() == i18n::Lang::RU);
+                        label = ru ? "Фоторежим и Свет (Студия)" : "PhotoMode & Studio Lighting";
+                        if (st.photoFrozen) {
+                            rightTxt = "FREEZE (" + k.photoMode + ") ▸";
+                            rightCol = col::kAccentTeal;
+                        } else if (st.activeLightCount > 0) {
+                            rightTxt = "L:" + std::to_string(st.activeLightCount) + " (" + k.photoMode + "/" + k.autoLight + ") ▸";
+                            rightCol = col::kAccentAmber;
+                        } else {
+                            rightTxt = "(" + k.photoMode + "/" + k.autoLight + ") ▸";
+                            rightCol = col::kAccentTeal;
+                        }
+                        break;
+                    }
+                    case 9:
                         label = tr(Str::SceneAlign);
                         rightTxt = "(" + k.alignMenu + ") ▸";
                         rightCol = col::kAccentBlue;
                         break;
-                    case 9:
+                    case 10:
                         label = tr(Str::SceneSearch);
                         rightTxt = "(" + k.searchMenu + ") ▸";
                         rightCol = col::kAccentPurple;
                         break;
-                    case 10:
+                    case 11:
                         label = tr(Str::SceneFurniture);
                         rightTxt = "▸";
                         rightCol = col::kAccentAmber;
                         break;
-                    case 11:
+                    case 12:
                         label = tr(Str::SceneAutoMode);
                         rightTxt = st.autoModeActive
                                        ? (std::string(tr(Str::On)) + " (" + k.autoMode + ")")
                                        : (std::string(tr(Str::Off)) + " (" + k.autoMode + ")");
                         rightCol = st.autoModeActive ? col::kAccentGreen : col::kTextDim;
                         break;
-                    case 12: {
+                    case 13: {
                         const bool isRu = (i18n::getLang() == i18n::Lang::RU);
                         label = isRu ? "Живой мир / Пропы / Архив" : "Living World / Props / Archive";
                         rightTxt = st.settings.privateMode ? (isRu ? "ПРИВАТ ▸" : "PRIVATE ▸") : "▸";
                         rightCol = col::kAccentGreen;
                         break;
                     }
-                    case 13:
+                    case 14:
                         label = tr(Str::StartSettings);
                         rightTxt = "INI ▸";
                         rightCol = col::kTextSecondary;
                         break;
-                    case 14:
+                    case 15:
                         label = tr(Str::StartKeybinds);
                         rightTxt = "KEY ▸";
                         rightCol = col::kAccentTeal;
                         break;
-                    case 15:
+                    case 16:
                         label = tr(Str::SceneEnd);
                         rightTxt = "(" + k.endScene + ")";
                         rightCol = col::kAccentRed;
@@ -5479,6 +5836,279 @@ private:
                  x + 0.010f, fy + 0.007f, 0.0115f, col::kTextDim, 0);
     }
 
+    static const char* lightPresetLabel(int p, bool ru) {
+        switch (p) {
+            case 1: return ru ? "Тёплый закат (3200K)" : "Warm Sunset (3200K)";
+            case 2: return ru ? "Vice Неон (Pink/Cyan)" : "Vice Neon (Pink/Cyan)";
+            case 3: return ru ? "Лунный свет (7200K)" : "Moonlight (7200K)";
+            case 4: return ru ? "Свеча (2400K)" : "Candlelight (2400K)";
+            default: return ru ? "Нейтральный (5600K)" : "Neutral Studio (5600K)";
+        }
+    }
+
+    static const char* lightModeLabel(int m, bool ru) {
+        switch (m) {
+            case 0: return ru ? "Выкл" : "Off";
+            case 2: return ru ? "Всегда Вкл" : "Always On";
+            default: return ru ? "Авто (Ночь/Интерьер)" : "Auto (Night/Interior)";
+        }
+    }
+
+    static const char* facialPresetLabel(int p, bool ru) {
+        switch (p) {
+            case 1:  return ru ? "Нейтральное" : "Neutral";
+            case 2:  return ru ? "Удовольствие" : "Pleasure";
+            case 3:  return ru ? "Интенсивное" : "Intense";
+            case 4:  return ru ? "Кульминация" : "Climax";
+            case 5:  return ru ? "Ахегао" : "Ahegao";
+            case 6:  return ru ? "Послевкусие" : "Afterglow";
+            case 7:  return ru ? "Поцелуй" : "Kiss";
+            case 8:  return ru ? "Открытый рот" : "Open Mouth";
+            case 9:  return ru ? "Смущение" : "Shy";
+            case 10: return ru ? "Улыбка" : "Smile";
+            default: return ru ? "Авто (Сцена)" : "Auto (Scene)";
+        }
+    }
+
+    // 10. PHOTO_STUDIO_MENU — 2-Tab PhotoMode (Freeze/Roll/DoF/Facial) & Studio Lighting Toolkit
+    void drawPhotoStudioMenu(const UiViewState& st, int cursor, int scroll,
+                             int tab, int actorIdx, int lightSlot) {
+        const bool ru = (i18n::getLang() == i18n::Lang::RU);
+        const int totalRows = (tab == 0) ? 11 : 12;
+        clampScroll(cursor, scroll, totalRows);
+
+        const float x = panelWidth(0.018f);
+        constexpr float y = 0.045f;
+        const float w = panelWidth(0.360f);
+        constexpr float headerH = 0.056f;
+        constexpr float tabsH   = 0.030f;
+        constexpr float rowH    = 0.032f;
+        constexpr float footerH = 0.030f;
+
+        const int visible = std::min(totalRows, kMaxVisibleRows);
+        const float listH = static_cast<float>(visible) * rowH + 0.010f;
+        const float h     = headerH + tabsH + listH + footerH;
+
+        const uint32_t accent = (tab == 0) ? col::kAccentTeal : col::kAccentAmber;
+        drawFrameBox(x, y, w, h, col::kPanelBg, col::kBorder);
+
+        char sub[128];
+        if (tab == 0) {
+            std::snprintf(sub, sizeof(sub),
+                          ru ? "%s  •  Крен %.0f°  •  Фокус %.2fм" : "%s  •  Roll %.0f°  •  Focus %.2fm",
+                          st.photoFrozen ? (ru ? "СТОП-КАДР" : "FROZEN") : (ru ? "Живая сцена" : "Live Scene"),
+                          st.cameraRollDeg, st.dofFocusDist);
+        } else {
+            std::snprintf(sub, sizeof(sub),
+                          ru ? "Активно ламп: %d  •  %02d:00 (%s)" : "Active Lights: %d  •  %02d:00 (%s)",
+                          st.activeLightCount, st.autoLightHour,
+                          st.autoLightInterior ? (ru ? "Интерьер" : "Interior") : (ru ? "Улица" : "Outdoor"));
+        }
+        drawPanelHeader(x, y, w, headerH,
+                        ru ? "Фоторежим и Студийный Свет" : "PhotoMode & Studio Lighting",
+                        sub, accent);
+
+        // 2-Tab Bar (Q / E)
+        const float ty = y + headerH + 0.004f;
+        const float tabW = (w - 0.016f) * 0.5f;
+        const char* tabNames[2] = {
+            ru ? "Фото / DoF / Мимика" : "Photo / DoF / Facial",
+            ru ? "Свет и Лампы (1–3)"  : "Lighting & Custom (1–3)"
+        };
+        for (int t = 0; t < 2; ++t) {
+            const bool active = (t == tab);
+            const float tx = x + 0.008f + static_cast<float>(t) * tabW;
+            const uint32_t tAccent = (t == 0) ? col::kAccentTeal : col::kAccentAmber;
+            const uint32_t tBg     = active ? ((t == 0) ? 0x14B8A655u : 0xF59E0B55u) : col::kTabInactiveBg;
+            drawRect(tx + 0.001f, ty, tabW - 0.002f, tabsH - 0.006f, tBg);
+            if (active) {
+                drawRect(tx + 0.001f, ty + tabsH - 0.0085f, tabW - 0.002f, 0.0025f, tAccent);
+            }
+            drawText(tabNames[t], tx + tabW * 0.5f, ty + 0.005f, 0.0114f,
+                     active ? col::kTextPrimary : col::kTextSecondary, 1);
+        }
+
+        auto boolTxt = [](bool v) { return i18n::tr(v ? i18n::Str::On : i18n::Str::Off); };
+        auto boolCol = [](bool v) { return v ? col::kAccentGreen : col::kTextDim; };
+
+        const int actorCount = std::max(1, static_cast<int>(st.actors.size()));
+        const int safeActor  = std::clamp(actorIdx, 0, actorCount - 1);
+        const int safeSlot   = std::clamp(lightSlot, 0, 2);
+
+        const float listY = y + headerH + tabsH + 0.004f;
+        for (int vi = 0; vi < visible; ++vi) {
+            const int idx = scroll + vi;
+            if (idx >= totalRows) break;
+            const float ry = listY + static_cast<float>(vi) * rowH;
+            const bool sel = (idx == cursor);
+
+            if ((tab == 0 && (idx == 3 || idx == 8)) || (tab == 1 && idx == 6)) {
+                drawRect(x + 0.010f, ry - 0.001f, w - 0.020f, 0.0014f, col::kSeparator);
+            }
+            if (sel) {
+                drawRect(x + 0.006f, ry + 0.0015f, w - 0.016f, rowH - 0.003f,
+                         (tab == 0) ? 0x14B8A638u : 0xF59E0B38u);
+                drawRect(x + 0.006f, ry + 0.0015f, 0.0032f, rowH - 0.003f, accent);
+            }
+
+            const char* lbl = "";
+            char val[96] = {};
+            uint32_t vc = accent;
+
+            if (tab == 0) {
+                switch (idx) {
+                    case 0:
+                        lbl = ru ? "Стоп-кадр (Freeze-Frame)" : "Freeze-Frame PhotoMode";
+                        std::snprintf(val, sizeof(val), "%s (%s)", boolTxt(st.photoFrozen), st.keyHints.photoMode.c_str());
+                        vc = boolCol(st.photoFrozen);
+                        break;
+                    case 1:
+                        lbl = ru ? "Шаг кадра (±0.05с)" : "Frame Step (±0.05s)";
+                        std::snprintf(val, sizeof(val), "%s", st.photoFrozen ? "◄ -0.05s | +0.05s ►" : (ru ? "(Вкл. стоп-кадр)" : "(Freeze first)"));
+                        vc = st.photoFrozen ? col::kAccentTeal : col::kTextDim;
+                        break;
+                    case 2:
+                        lbl = ru ? "Крен камеры (Dutch Angle)" : "Camera Roll (Dutch Angle)";
+                        std::snprintf(val, sizeof(val), "◄ %+.0f° ►  [Enter=0]", st.cameraRollDeg);
+                        vc = (std::fabs(st.cameraRollDeg) > 0.5f) ? col::kAccentPink : col::kTextSecondary;
+                        break;
+                    case 3:
+                        lbl = ru ? "Глубина резкости (DoF)" : "Depth of Field (DoF)";
+                        std::snprintf(val, sizeof(val), "%s", boolTxt(st.dofEnabled));
+                        vc = boolCol(st.dofEnabled);
+                        break;
+                    case 4:
+                        lbl = ru ? "Автофокус на глаза актёра" : "DoF Auto-Focus on Eyes";
+                        std::snprintf(val, sizeof(val), "%s", boolTxt(st.dofAutoFocus));
+                        vc = boolCol(st.dofAutoFocus);
+                        break;
+                    case 5:
+                        lbl = ru ? "Дистанция фокуса" : "Focus Distance";
+                        if (st.dofAutoFocus) {
+                            std::snprintf(val, sizeof(val), "%s %.2f m", ru ? "Авто:" : "Auto:", st.dofFocusDist);
+                            vc = col::kTextSecondary;
+                        } else {
+                            std::snprintf(val, sizeof(val), "◄ %.2f m ►", st.dofManualDist);
+                            vc = col::kAccentTeal;
+                        }
+                        break;
+                    case 6:
+                        lbl = ru ? "Сила размытия (Апертура)" : "DoF Blur Strength";
+                        std::snprintf(val, sizeof(val), "◄ %d%% ►", static_cast<int>(std::lround(st.dofStrength * 100.0f)));
+                        vc = col::kAccentPurple;
+                        break;
+                    case 7:
+                        lbl = ru ? "DoF в режиме Кино (Director)" : "DoF in Cinematic Director";
+                        std::snprintf(val, sizeof(val), "%s", boolTxt(st.dofDirectorEnabled));
+                        vc = boolCol(st.dofDirectorEnabled);
+                        break;
+                    case 8: {
+                        lbl = ru ? "Актёр (Ручная мимика)" : "Actor (Manual Facial)";
+                        const std::string aName = (safeActor < static_cast<int>(st.actors.size()) && !st.actors[safeActor].label.empty())
+                                                      ? st.actors[safeActor].label
+                                                      : (std::string(i18n::tr(i18n::Str::ActorLabel)) + " " + std::to_string(safeActor + 1));
+                        std::snprintf(val, sizeof(val), "◄ [%d/%d] %s ►", safeActor + 1, actorCount,
+                                      truncateUtf8(aName, 16).c_str());
+                        vc = col::kAccentPink;
+                        break;
+                    }
+                    case 9: {
+                        lbl = ru ? "Выражение лица" : "Facial Expression";
+                        const int ep = (safeActor < 8) ? st.actorFacialPreset[safeActor] : 0;
+                        std::snprintf(val, sizeof(val), "◄ %s ►", facialPresetLabel(ep, ru));
+                        vc = (ep == 0) ? col::kTextSecondary : col::kAccentPink;
+                        break;
+                    }
+                    case 10:
+                        lbl = ru ? "Сбросить крен и мимику" : "Reset Roll & Facial Overrides";
+                        std::snprintf(val, sizeof(val), "[Enter]");
+                        vc = col::kAccentAmber;
+                        break;
+                    default:
+                        break;
+                }
+            } else {
+                const auto& cl = st.customLights[safeSlot];
+                switch (idx) {
+                    case 0:
+                        lbl = ru ? "Режим AutoLight" : "AutoLight Mode";
+                        std::snprintf(val, sizeof(val), "◄ %s ►", lightModeLabel(st.autoLightMode, ru));
+                        vc = (st.autoLightMode == 0) ? col::kTextDim : col::kAccentGreen;
+                        break;
+                    case 1:
+                        lbl = ru ? "Цветовая температура / Стиль" : "Color Temperature / Preset";
+                        std::snprintf(val, sizeof(val), "◄ %s ►", lightPresetLabel(st.autoLightPreset, ru));
+                        vc = col::kAccentAmber;
+                        break;
+                    case 2:
+                        lbl = ru ? "Яркость FaceLight" : "FaceLight Brightness";
+                        std::snprintf(val, sizeof(val), "◄ %.2fx ►", st.autoLightIntensity);
+                        vc = col::kAccentAmber;
+                        break;
+                    case 3:
+                        lbl = ru ? "Радиус освещения" : "Light Range";
+                        std::snprintf(val, sizeof(val), "◄ %.1f m ►", st.autoLightRange);
+                        vc = col::kAccentAmber;
+                        break;
+                    case 4:
+                        lbl = ru ? "Контровой свет (RimLight)" : "RimLight Strength";
+                        std::snprintf(val, sizeof(val), "◄ %d%% ►", static_cast<int>(std::lround(st.autoLightRimStrength * 100.0f)));
+                        vc = col::kAccentTeal;
+                        break;
+                    case 5:
+                        lbl = ru ? "Заполняющий свет сцены" : "Intimate / Scene Fill";
+                        std::snprintf(val, sizeof(val), "%s", boolTxt(st.autoLightCrotchFill));
+                        vc = boolCol(st.autoLightCrotchFill);
+                        break;
+                    case 6:
+                        lbl = ru ? "Слот ручной лампы (Enter Вкл)" : "Custom Light Slot (Enter Toggle)";
+                        std::snprintf(val, sizeof(val), "◄ #%d [%s] ►", safeSlot + 1, boolTxt(cl.enabled));
+                        vc = cl.enabled ? col::kAccentGreen : col::kTextDim;
+                        break;
+                    case 7:
+                        lbl = ru ? "Поставить лампу в камеру" : "Place Light at Camera";
+                        std::snprintf(val, sizeof(val), "[Enter]");
+                        vc = col::kAccentTeal;
+                        break;
+                    case 8:
+                        lbl = ru ? "Привязать к лицу / центру" : "Snap to Face / Center";
+                        std::snprintf(val, sizeof(val), ru ? "◄ Лицо | Центр ►" : "◄ Face | Center ►");
+                        vc = col::kAccentBlue;
+                        break;
+                    case 9:
+                        lbl = ru ? "Цвет ручной лампы" : "Slot Color Preset";
+                        std::snprintf(val, sizeof(val), "◄ %s ►", lightPresetLabel(cl.preset, ru));
+                        vc = col::kAccentPink;
+                        break;
+                    case 10:
+                        lbl = ru ? "Яркость / Радиус (Shift)" : "Brightness / Range (Shift)";
+                        std::snprintf(val, sizeof(val), "◄ %.1fx / %.1fm ►", cl.intensity, cl.range);
+                        vc = col::kAccentAmber;
+                        break;
+                    case 11:
+                        lbl = ru ? "Выключить все ручные лампы" : "Reset All Custom Lights";
+                        std::snprintf(val, sizeof(val), "[Enter]");
+                        vc = col::kAccentRed;
+                        break;
+                    default:
+                        break;
+                }
+            }
+
+            drawText(lbl, x + 0.012f, ry + 0.008f, 0.0130f,
+                     sel ? col::kTextPrimary : col::kTextSecondary, 0);
+            drawText(val, x + w - 0.012f, ry + 0.0085f, 0.0118f, vc, 2);
+        }
+
+        drawScrollbar(x + w - 0.006f, listY, listH - 0.010f, scroll, visible, totalRows);
+
+        const float fy = y + h - footerH;
+        drawRect(x, fy, w, footerH, col::kFooterBg);
+        drawText(ru ? "Q/E Вкладка   ◄/► Значение   Enter Действие   Backspace Назад"
+                    : "Q/E Tab   ◄/► Adjust   Enter Action   Backspace Back",
+                 x + 0.010f, fy + 0.007f, 0.0108f, col::kTextDim, 0);
+    }
+
     static void drawStatusBanner(const std::string& msg) {
         const float w = panelWidth(0.32f);
         constexpr float h = 0.032f;
@@ -5521,6 +6151,9 @@ private:
     bool                  renamingSaved_               = false;
     bool                  renamingCastPreset_          = false;
     bool                  sceneMenuCompact_            = false;
+    int                   photoStudioTab_              = 0;  // 0=PhotoMode/DoF/Facial, 1=Studio Lighting
+    int                   photoActorIdx_               = 0;
+    int                   photoLightSlot_              = 0;
     bool                  allUiHidden_                 = false;
     std::atomic<bool>     allUiHiddenAtomic_{false};
     bool                  preferBackNavOnNextScene_    = false;

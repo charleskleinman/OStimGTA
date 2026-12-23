@@ -93,6 +93,7 @@ struct CamHookSnapshot {
     cine_math::Vec3 fcInitPos{};
     float           fcInitYawRad    = 0.0f;
     float           fcInitPitchRad  = 0.0f;
+    float           fcInitRollRad   = 0.0f;
     float           fcInitOrbAz     = 0.0f;
     float           fcInitOrbElev   = 0.14f;
     float           fcInitOrbRad    = 2.35f;
@@ -106,9 +107,11 @@ struct CamHookState {
     std::atomic<uint32_t>   writes{0};
     std::atomic<uint32_t>   faults{0};
 
-    // Pending wheel/FOV impulses from scriptMain -> per-frame hook
+    // Pending wheel/FOV/Roll impulses from scriptMain -> per-frame hook
     std::atomic<int>        fcWheelDelta{0};
-    std::atomic<int>        fcFovDeltaCenti{0};  // degrees * 100
+    std::atomic<int>        fcFovDeltaCenti{0};   // degrees * 100
+    std::atomic<int>        fcRollDeltaCenti{0};  // degrees * 100
+    std::atomic<bool>       fcRollReset{false};
 
     // Latest FreeCam pose written back to scriptMain for setFocusPosAndVel / UI
     std::atomic<float>      fcOutPosX{0.0f};
@@ -116,6 +119,7 @@ struct CamHookState {
     std::atomic<float>      fcOutPosZ{0.0f};
     std::atomic<float>      fcOutYaw{0.0f};
     std::atomic<float>      fcOutPitch{0.0f};
+    std::atomic<float>      fcOutRoll{0.0f};
     std::atomic<float>      fcOutFov{55.0f};
     std::atomic<bool>       fcOutValid{false};
 
@@ -139,6 +143,7 @@ struct CamHookState {
     cine_math::Vec3         fcPos{};
     float                   fcYawRad         = 0.0f;
     float                   fcPitchRad       = 0.0f;
+    float                   fcRollRad        = 0.0f;
     float                   fcFovCur         = 55.0f;
     float                   fcOrbAz          = 0.0f;
     float                   fcOrbAzTgt       = 0.0f;
@@ -576,6 +581,7 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
             g_camHook.fcPos        = s.fcInitPos;
             g_camHook.fcYawRad     = s.fcInitYawRad;
             g_camHook.fcPitchRad   = s.fcInitPitchRad;
+            g_camHook.fcRollRad    = std::clamp(s.fcInitRollRad, -45.0f * cine_math::kDeg2Rad, 45.0f * cine_math::kDeg2Rad);
             g_camHook.fcFovCur     = s.fcFov;
             g_camHook.fcOrbAz      = s.fcInitOrbAz;
             g_camHook.fcOrbAzTgt   = s.fcInitOrbAz;
@@ -587,7 +593,7 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
             hooks::kb_filter::consumeRawMouse(dummyX, dummyY);
         }
 
-        // Consume pending wheel & FOV impulses from scriptMain
+        // Consume pending wheel, FOV & Roll impulses from scriptMain
         const int wDelta = g_camHook.fcWheelDelta.exchange(0, std::memory_order_relaxed);
         if (wDelta != 0) {
             const float notches = std::clamp(static_cast<float>(wDelta) / 120.0f, -6.0f, 6.0f);
@@ -602,6 +608,16 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
         const int fovCenti = g_camHook.fcFovDeltaCenti.exchange(0, std::memory_order_relaxed);
         if (fovCenti != 0) {
             g_camHook.fcFovCur = std::clamp(g_camHook.fcFovCur + static_cast<float>(fovCenti) * 0.01f, 20.0f, 100.0f);
+        }
+        if (g_camHook.fcRollReset.exchange(false, std::memory_order_relaxed)) {
+            g_camHook.fcRollRad = 0.0f;
+        }
+        const int rollCenti = g_camHook.fcRollDeltaCenti.exchange(0, std::memory_order_relaxed);
+        if (rollCenti != 0) {
+            constexpr float kMaxRollRad = 45.0f * cine_math::kDeg2Rad;
+            g_camHook.fcRollRad = std::clamp(
+                g_camHook.fcRollRad + static_cast<float>(rollCenti) * 0.01f * cine_math::kDeg2Rad,
+                -kMaxRollRad, kMaxRollRad);
         }
 
         // Per-frame 80-FPS raw mouse look
@@ -675,7 +691,7 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
         }
 
         if (guardedWriteCamFrame(g_camHook.gameBase, s.camHandle,
-                                 g_camHook.fcPos, g_camHook.fcPitchRad, 0.0f,
+                                 g_camHook.fcPos, g_camHook.fcPitchRad, g_camHook.fcRollRad,
                                  g_camHook.fcYawRad, g_camHook.fcFovCur)) {
             g_camHook.writes.fetch_add(1u, std::memory_order_relaxed);
             g_camHook.fcOutPosX.store(g_camHook.fcPos.x, std::memory_order_relaxed);
@@ -683,6 +699,7 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
             g_camHook.fcOutPosZ.store(g_camHook.fcPos.z, std::memory_order_relaxed);
             g_camHook.fcOutYaw.store(g_camHook.fcYawRad, std::memory_order_relaxed);
             g_camHook.fcOutPitch.store(g_camHook.fcPitchRad, std::memory_order_relaxed);
+            g_camHook.fcOutRoll.store(g_camHook.fcRollRad, std::memory_order_relaxed);
             g_camHook.fcOutFov.store(g_camHook.fcFovCur, std::memory_order_relaxed);
             g_camHook.fcOutValid.store(true, std::memory_order_release);
         }
@@ -789,7 +806,8 @@ inline void publishFreeCam(int camHandle,
                            float initOrbAz,
                            float initOrbElev,
                            float initOrbRad,
-                           float orbitPivotZ) {
+                           float orbitPivotZ,
+                           float initRollRad = 0.0f) {
     auto& dst = g_camHook.snap;
     const uint32_t s = dst.seq.load(std::memory_order_relaxed);
     dst.seq.store((s + 1u) | 1u, std::memory_order_release);
@@ -807,6 +825,7 @@ inline void publishFreeCam(int camHandle,
     dst.fcInitPos     = initPos;
     dst.fcInitYawRad  = initYawRad;
     dst.fcInitPitchRad = initPitchRad;
+    dst.fcInitRollRad  = initRollRad;
     dst.fcInitOrbAz   = initOrbAz;
     dst.fcInitOrbElev = initOrbElev;
     dst.fcInitOrbRad  = initOrbRad;

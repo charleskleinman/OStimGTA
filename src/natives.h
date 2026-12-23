@@ -89,6 +89,17 @@ constexpr uint64_t IS_CINEMATIC_CAM_RENDERING            = 0xCE552407408387F8ull
 constexpr uint64_t IS_CINEMATIC_IDLE_CAM_RENDERING       = 0x7A1B32DF74B52D9Aull;
 constexpr uint64_t _TRIGGER_CINEMATIC_CAM_EXIT           = 0x2C3F3E766539A5C9ull;
 constexpr uint64_t _CAM_SET_SCRIPTED_SCENE_MODE          = 0xB1C4929E3F0CECF8ull;
+constexpr uint64_t SET_CAM_MOTION_BLUR_STRENGTH          = 0x9BE7E061BA0276ECull;
+constexpr uint64_t _SET_CAM_FOCUS_DISTANCE               = 0xE48A98CDEE0CD449ull;
+constexpr uint64_t _SET_CAM_DOF_PARAMS                   = 0x0B0E404D1B486BA1ull;
+
+// ---- Studio Lighting, Clock & Interior Detection (verified vi-natives) ----
+constexpr uint64_t DRAW_LIGHT_WITH_RANGE                 = 0xF206D80B2D261FB3ull;
+constexpr uint64_t GET_CLOCK_HOURS                       = 0x3D4E6E6637D30DF7ull;
+constexpr uint64_t GET_CLOCK_MINUTES                     = 0x47DC2440B1E9DDCEull;
+constexpr uint64_t GET_INTERIOR_FROM_ENTITY              = 0xA89B909E4BE89767ull;
+constexpr uint64_t GET_INTERIOR_AT_COORDS                = 0xA3B96F8F322C9361ull;
+constexpr uint64_t IS_COLLISION_MARKED_OUTSIDE           = 0xAE81DA4D0D6EC694ull;
 
 // ---- Screen Fade, Raycast, Ground, MetaPed & Facial Mood ----
 constexpr uint64_t _INITIATE_SCREEN_FADE_OUT             = 0xF9D89F596FC8A650ull;
@@ -180,8 +191,7 @@ constexpr uint64_t PLAYER_ID                             = 0xFC2F1F29B079BB50ull
 constexpr uint64_t GET_PLAYER_WANTED_LEVEL               = 0x73170ED21D71AB87ull;  // GTA V 0xE28E54788CE8F12D
 constexpr uint64_t SET_PLAYER_WANTED_LEVEL               = 0xB10825A4C600E639ull;  // GTA V 0x39FF19C64EF7DA5B
 constexpr uint64_t SET_PLAYER_WANTED_LEVEL_NOW           = 0x680032901F582E1Bull;  // GTA V 0xE0A7D1E497FFCD6F
-constexpr uint64_t GET_INTERIOR_FROM_ENTITY              = 0xBF8E5944DEF845AFull;  // GTA V 0x2107BA504071A6BB
-constexpr uint64_t GET_CLOCK_HOURS                       = 0x4B2DF480DADDC359ull;  // GTA V 0x25223CA6B4D20B7F
+// (GET_INTERIOR_FROM_ENTITY & GET_CLOCK_HOURS defined above with verified vi-natives hashes)
 
 }  // namespace nid
 
@@ -554,6 +564,115 @@ inline void setScriptedSceneMode(bool enable) {
     if (nativeExists(nid::_CAM_SET_SCRIPTED_SCENE_MODE)) {
         vh::invoke<void>(nid::_CAM_SET_SCRIPTED_SCENE_MODE, enable ? TRUE : FALSE);
     }
+}
+inline void setCamMotionBlurStrength(Cam cam, float strength) {
+    if (cam == 0 || !std::isfinite(strength) || !nativeExists(nid::SET_CAM_MOTION_BLUR_STRENGTH)) return;
+    vh::invoke<void>(nid::SET_CAM_MOTION_BLUR_STRENGTH, cam, std::clamp(strength, 0.0f, 1.0f));
+}
+inline bool setCamFocusDistanceSafe(Cam cam, float distMeters) {
+    static bool s_faulted = false;
+    if (s_faulted || cam == 0 || !std::isfinite(distMeters) || !nativeExists(nid::_SET_CAM_FOCUS_DISTANCE)) {
+        return false;
+    }
+    __try {
+        vh::invoke<void>(nid::_SET_CAM_FOCUS_DISTANCE, cam, std::clamp(distMeters, 0.15f, 100.0f));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        s_faulted = true;
+        return false;
+    }
+}
+// Standard RAGE DoF parameter block passed by aligned pointer to CAM::_SET_CAM_DOF_PARAMS.
+// Guarded with nativeExists + SEH + one-shot fault latch so unknown builds stay 100% crash-free.
+struct alignas(16) CamDofParamsBlock {
+    uint64_t nearInFocusPlane   = 0;  // float bit-packed in low 32 bits (RAGE script struct slot = 8 bytes)
+    uint64_t farInFocusPlane    = 0;
+    uint64_t nearOutOfFocus     = 0;
+    uint64_t farOutOfFocus      = 0;
+    uint64_t dofStrength        = 0;
+    uint64_t shallowMode        = 0;
+    uint64_t reserved[6]        = {};
+};
+inline uint64_t packScriptFloat(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return static_cast<uint64_t>(bits);
+}
+inline bool setCamDofParamsSafe(Cam cam,
+                                float nearOutOfFocus,
+                                float nearInFocus,
+                                float farInFocus,
+                                float farOutOfFocus,
+                                float strength,
+                                bool shallowMode) {
+    static bool s_faulted = false;
+    if (s_faulted || cam == 0 || !nativeExists(nid::_SET_CAM_DOF_PARAMS)) return false;
+    if (!std::isfinite(nearOutOfFocus + nearInFocus + farInFocus + farOutOfFocus + strength)) return false;
+    alignas(16) CamDofParamsBlock blk{};
+    blk.nearInFocusPlane = packScriptFloat(std::max(0.05f, nearInFocus));
+    blk.farInFocusPlane  = packScriptFloat(std::max(nearInFocus + 0.05f, farInFocus));
+    blk.nearOutOfFocus   = packScriptFloat(std::max(0.01f, nearOutOfFocus));
+    blk.farOutOfFocus    = packScriptFloat(std::max(farInFocus + 0.10f, farOutOfFocus));
+    blk.dofStrength      = packScriptFloat(std::clamp(strength, 0.0f, 1.0f));
+    blk.shallowMode      = shallowMode ? 1ull : 0ull;
+    __try {
+        vh::invoke<void>(nid::_SET_CAM_DOF_PARAMS, cam, reinterpret_cast<Any>(&blk));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        s_faulted = true;
+        return false;
+    }
+}
+
+// ---- Studio Lighting, Clock & Interior Detection ----
+inline bool drawLightWithRange(Vector3 pos, int r, int g, int b, float range, float intensity) {
+    if (!nativeExists(nid::DRAW_LIGHT_WITH_RANGE)) return false;
+    if (!std::isfinite(pos.x + pos.y + pos.z + range + intensity)) return false;
+    if (intensity <= 0.001f || range <= 0.05f) return false;
+    vh::invoke<void>(nid::DRAW_LIGHT_WITH_RANGE,
+                     pos,
+                     std::clamp(r, 0, 255),
+                     std::clamp(g, 0, 255),
+                     std::clamp(b, 0, 255),
+                     std::clamp(range, 0.1f, 35.0f),
+                     std::clamp(intensity, 0.0f, 25.0f));
+    return true;
+}
+inline bool getClockTimeSafe(int& outHour, int& outMinute) {
+    outHour   = 12;
+    outMinute = 0;
+    if (!nativeExists(nid::GET_CLOCK_HOURS)) return false;
+    __try {
+        outHour = std::clamp(vh::invoke<int>(nid::GET_CLOCK_HOURS), 0, 23);
+        if (nativeExists(nid::GET_CLOCK_MINUTES)) {
+            outMinute = std::clamp(vh::invoke<int>(nid::GET_CLOCK_MINUTES), 0, 59);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+inline bool isEntityOrCoordsInterior(Entity e, Vector3 pos, bool& outOutsideCollision) {
+    outOutsideCollision = true;
+    bool inInterior = false;
+    __try {
+        if (e.valid() && nativeExists(nid::GET_INTERIOR_FROM_ENTITY)) {
+            if (vh::invoke<int>(nid::GET_INTERIOR_FROM_ENTITY, e) != 0) {
+                inInterior = true;
+            }
+        }
+        if (!inInterior && nativeExists(nid::GET_INTERIOR_AT_COORDS)) {
+            if (vh::invoke<int>(nid::GET_INTERIOR_AT_COORDS, pos) != 0) {
+                inInterior = true;
+            }
+        }
+        if (nativeExists(nid::IS_COLLISION_MARKED_OUTSIDE)) {
+            outOutsideCollision = (vh::invoke<BOOL>(nid::IS_COLLISION_MARKED_OUTSIDE, pos) != FALSE);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return inInterior;
+    }
+    return inInterior;
 }
 
 inline void forcePedUnarmed(Ped ped) {

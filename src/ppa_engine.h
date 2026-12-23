@@ -30,6 +30,7 @@ static constexpr float kDegToRad  = kPi / 180.0f;
 // Runtime settings (written on scriptMain, read lock-free on pose thread)
 inline std::atomic<bool>  g_enabled{true};
 inline std::atomic<float> g_strength{1.0f};  // 0.0..2.0
+inline std::atomic<bool>  g_frozen{false};   // PhotoMode Freeze-Frame hold
 
 // Lock-free thrust-impact impulse channel: PPA (male actor) writes upward/forward jolt impulse
 // into the receiving partner's slot; body_physics.h atomically consumes & clears it on the receiver's tick.
@@ -256,8 +257,9 @@ inline PpaOutput stepActor(PpaActorState& st,
         st.reset(in.skelObj, in.nowSec, targetErect);
     }
 
-    const double rawDt = in.nowSec - st.lastSec;
-    const float  dt    = (rawDt > 0.0 && rawDt <= 0.10) ? static_cast<float>(rawDt) : 0.0f;
+    const bool   frozen = g_frozen.load(std::memory_order_relaxed);
+    const double rawDt  = in.nowSec - st.lastSec;
+    const float  dt     = (!frozen && rawDt > 0.0 && rawDt <= 0.10) ? static_cast<float>(rawDt) : 0.0f;
     st.lastSec = in.nowSec;
 
     // Smooth erection follow
