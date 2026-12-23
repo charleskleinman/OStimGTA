@@ -1534,6 +1534,13 @@ private:
             }
             return;
         }
+        if (actionIdx == 6 && (left || right)) {
+            UiCommand cmd{};
+            cmd.type     = UiCommandType::TOGGLE_CINEMATIC_CAM;
+            cmd.intValue = left ? -1 : +1;
+            pushCommand(std::move(cmd));
+            return;
+        }
 
         if (!select) return;
         switch (actionIdx) {

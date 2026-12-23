@@ -1106,11 +1106,22 @@ static ThreadCallbacks makeThreadCallbacks() {
 
     cb.onFacialUpdate = [](Ped ped, const std::string& exprName, float excitement,
                            float speed, float lookPitch, float lookYaw) {
+        const auto& actorsEarly = g_thread.actors();
+        const ThreadActorState* actEarly = nullptr;
+        for (const auto& a : actorsEarly) {
+            if (a.ped == ped) { actEarly = &a; break; }
+        }
+        constexpr uint32_t kLowerSlotMask = (1u << (32 - 30)) | (1u << (52 - 30)) |
+                                            (1u << (53 - 30)) | (1u << (54 - 30));
+        const bool lowerUndressed = vicepeds::isCustomPed(ped) ||
+                                    (actEarly && (actEarly->undressed || ((actEarly->strippedMask & kLowerSlotMask) != 0u)));
         if (!g_cfg.enableFacial) {
             face_driver::setEnabled(false);
             g_facial.clearActor(ped);
             g_exprDirector.clearActor(ped);
-            g_skelMgr.setActorFacial(ped, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false);
+            g_skelMgr.setActorFacial(ped, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false,
+                                     0.0f, false, false, skel::PenisTargetMode::None, false,
+                                     0.0f, 1.0f, false, false, false, lowerUndressed);
             return;
         }
         // Generic excitement tiers delegate to FacialEngine Layer 4 smooth curve (and allow Layer 2 events);
@@ -1283,7 +1294,7 @@ static ThreadCallbacks makeThreadCallbacks() {
                                  isOralGiverExpr, isOralReceiver, ptMode, act && act->isKissing,
                                  excitement * 0.01f, act ? act->stamina : 1.0f,
                                  act && act->isClimaxing, act && act->isAfterglow,
-                                 eyeGazeActive);
+                                 eyeGazeActive, lowerUndressed);
     };
 
     cb.onPlaySound = [](const std::string& category, Vector3 pos, bool isFemale) {
@@ -1674,6 +1685,8 @@ static void stopActiveScene(bool redress) {
         g_cineCam.stop();
         g_cineCamActive.store(false, std::memory_order_relaxed);
     }
+    g_skelMgr.clearPovHideHead();
+    hair_fix::setPovHideHairSkelObj(0);
     if (g_sceneZoomCam.isActive()) {
         g_sceneZoomCam.disable();
     }
@@ -1802,6 +1815,21 @@ static bool startSceneWithPeds(std::vector<Ped> peds, const SceneNode* explicitN
         g_cineCam.applyConfig(g_cfg);
         if (g_cineCam.startDirector(buildCineShotContext(), g_freeCam.rotIsDegrees())) {
             g_cineCamActive.store(true, std::memory_order_relaxed);
+        }
+    } else {
+        // Default on scene start: First-Person POV on Actor 0 (POV 1)
+        if (g_sceneZoomCam.isActive()) {
+            g_sceneZoomCam.disable();
+        }
+        g_freeCam.ensureRotationUnits();
+        g_cineCam.applyConfig(g_cfg);
+        if (g_cineCam.startPOV(0, buildCineShotContext(), g_freeCam.rotIsDegrees())) {
+            g_cineCamActive.store(true, std::memory_order_relaxed);
+            const auto& actors = g_thread.actors();
+            if (!actors.empty()) {
+                g_skelMgr.setPovHideHeadPed(actors[0].ped);
+                hair_fix::setPovHideHairSkelObj(g_skelMgr.getActorSkelObj(actors[0].ped));
+            }
         }
     }
 
@@ -2160,13 +2188,12 @@ static void processUiCommands() {
                     g_freeCam.ensureRotationUnits();
                     g_cineCam.applyConfig(g_cfg);
                     const cine_math::ShotContext ctx = buildCineShotContext();
-                    const CineMode nextMode = g_cineCam.cycleMode(ctx, g_freeCam.rotIsDegrees());
+                    const int dir = (cmd.intValue < 0) ? -1 : +1;
+                    const CineMode nextMode = g_cineCam.cycleMode(ctx, g_freeCam.rotIsDegrees(), dir);
                     g_cineCamActive.store(nextMode != CineMode::Off, std::memory_order_relaxed);
                     if (nextMode == CineMode::Director) {
-                        g_ui.closeMenu();
                         setBanner(i18n::tr(i18n::Str::MsgCineDirectorOn), 2800ULL, false);
                     } else if (nextMode == CineMode::FirstPersonPOV) {
-                        g_ui.closeMenu();
                         const int pIdx = g_cineCam.povActorIdx();
                         const auto& actors = g_thread.actors();
                         const std::string aName = (pIdx >= 0 && pIdx < static_cast<int>(actors.size()))
@@ -3204,7 +3231,11 @@ static void onKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExten
         return;
     }
     if (kCinematicCam != 0 && key == kCinematicCam && !wasDownBefore) {
-        g_ui.pushCommand({ui::UiCommandType::TOGGLE_CINEMATIC_CAM});
+        const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        ui::UiCommand cmd{};
+        cmd.type     = ui::UiCommandType::TOGGLE_CINEMATIC_CAM;
+        cmd.intValue = shiftDown ? -1 : +1;
+        g_ui.pushCommand(std::move(cmd));
         return;
     }
     if (kSpeedDown != 0 && key == kSpeedDown) {
@@ -3728,6 +3759,8 @@ static void scriptMain() {
             }
             if (!g_thread.isActive()) {
                 g_cineCam.stop();
+                g_skelMgr.clearPovHideHead();
+    hair_fix::setPovHideHairSkelObj(0);
                 if (camHookActive) cam_hook::publishOff();
             } else {
                 if (wheelDelta != 0) {
@@ -3735,10 +3768,19 @@ static void scriptMain() {
                 }
                 const cine_math::ShotContext shotCtx = buildCineShotContext();
                 g_cineCam.tick(dtSec, shotCtx, g_freeCam.rotIsDegrees(),
-                               /*allowLookInput=*/!menuOpen, nat::playerPedId(), camHookActive);
+                               /*allowLookInput=*/true, nat::playerPedId(), camHookActive);
+                const auto& actors = g_thread.actors();
+                if (g_cineCam.isActive() && g_cineCam.mode() == CineMode::FirstPersonPOV &&
+                    g_cineCam.povActorIdx() >= 0 && g_cineCam.povActorIdx() < static_cast<int>(actors.size())) {
+                    const Ped povPed = actors[static_cast<size_t>(g_cineCam.povActorIdx())].ped;
+                    g_skelMgr.setPovHideHeadPed(povPed);
+                    hair_fix::setPovHideHairSkelObj(g_skelMgr.getActorSkelObj(povPed));
+                } else {
+                    g_skelMgr.clearPovHideHead();
+    hair_fix::setPovHideHairSkelObj(0);
+                }
                 if (camHookActive && g_cineCam.isActive()) {
                     int8_t skelSlots[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
-                    const auto& actors = g_thread.actors();
                     for (int i = 0; i < static_cast<int>(actors.size()) && i < 8; ++i) {
                         skelSlots[i] = g_skelMgr.getActorSlotIdx(actors[static_cast<size_t>(i)].ped);
                     }
@@ -3747,12 +3789,14 @@ static void scriptMain() {
                         g_cineCam.shotStartQpcSec(), g_cineCam.shotSerial(), g_cineCam.shotHardCut(),
                         g_cineCam.povActorIdx(), g_cineCam.povFovDeg(), g_cineCam.fovOffsetDeg(),
                         g_cineCam.distMult(), g_cineCam.handheldStrength(), g_cineCam.lastWallMaxDist(),
-                        /*allowLookInput=*/!menuOpen, shotCtx, skelSlots);
+                        /*allowLookInput=*/true, shotCtx, skelSlots);
                 } else if (camHookActive) {
                     cam_hook::publishOff();
                 }
             }
         } else {
+            g_skelMgr.clearPovHideHead();
+    hair_fix::setPovHideHairSkelObj(0);
             if (camHookActive) {
                 cam_hook::publishOff();
             }

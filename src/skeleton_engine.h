@@ -1377,6 +1377,7 @@ struct FacialControlState {
     bool            isClimaxing     = false;
     bool            isAfterglow     = false;
     bool            eyeGazeLocked   = false;  // true when Auto-Eye Contact or explicit scene gaze owns eyeball orientation
+    bool            lowerUndressed  = false;  // true when lower clothing is off (or VicePeds nude custom model)
 };
 
 // Erect shaft shape shared by the apply pass and the penetration aim solver
@@ -1785,6 +1786,10 @@ struct ActorPoseSlot {
     int16_t   lipUpperBoneIdx      = -1;  // FB_C_LipUpper (for oral penis-to-mouth aim)
     int16_t   lipLowerBoneIdx      = -1;  // FB_C_LipLower
     int16_t   headBoneIdx          = -1;  // SKEL_Head
+    int16_t   torsoBoneIdx         = -1;  // SKEL_Neck0 / SKEL_Spine3 upper-chest bone for POV torso-relative yaw clamp
+    int16_t   neck1BoneIdx         = -1;  // SKEL_Neck1 (or Neck2 fallback) world bone for POV neck-avoidance cone
+    int16_t   headSlotIdx          = -1;  // SKEL_Neck1 (flat neck-base plane) slot for POV head hide
+    int16_t   neck2SlotIdx         = -1;  // SKEL_Neck2 (collapses upper neck + head flat inside Neck1 plane)
     int16_t   lHandBoneIdx         = -1;  // SKEL_L_Hand (fallback for palm aim)
     int16_t   rHandBoneIdx         = -1;  // SKEL_R_Hand
     int16_t   lThumbBoneIdx        = -1;  // SKEL_L_Finger02 (thumb tip -> finger ring center)
@@ -1871,6 +1876,7 @@ struct ActorPoseSlot {
     int16_t   aimHipBoneIdx[2]    = {-1, -1};                  // SKEL_L_Thigh, SKEL_R_Thigh
     float     aimPelvBindToChar[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // SKEL_Pelvis world rot * this = character axes
     float     headBindToChar[4]    = {0.0f, 0.0f, 0.0f, 1.0f}; // SKEL_Head world rot * this = character axes (R,F,U) in world
+    float     torsoBindToChar[4]   = {0.0f, 0.0f, 0.0f, 1.0f}; // Upper-chest world rot * this = character axes (R,F,U) in world
 
     // Soft-tissue & garment-morph bones (SEC_*, BM_*, MH_*, RB_*, GM_* — excluding penis/scrotum):
     //   - SEC_*/BM_*/MH_*/RB_* (isGarment=0): hold this ped's captured morphed rest rot+trans (+ zero-intercept
@@ -2722,7 +2728,22 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
     int16_t dummySlot = -1;
     bindFacial("fb_c_lipupper", "fb_retargeting_c_lipupper", outSlot.lipUpperBoneIdx, dummySlot);
     bindFacial("fb_c_liplower", "fb_retargeting_c_liplower", outSlot.lipLowerBoneIdx, dummySlot);
-    bindFacial("skel_head", nullptr, outSlot.headBoneIdx, dummySlot);
+    bindFacial("skel_head", nullptr, outSlot.headBoneIdx, outSlot.headSlotIdx);
+    // Flatten SKEL_Neck1 flush at collarbone base (keeping cross-section width to avoid deep skin pinch)
+    // and collapse SKEL_Neck2 (upper neck + head + face) flat inside that plane.
+    {
+        int16_t n1Bone = -1, n1Slot = -1, n2Bone = -1, n2Slot = -1;
+        bindFacial("skel_neck1", nullptr, n1Bone, n1Slot);
+        bindFacial("skel_neck2", nullptr, n2Bone, n2Slot);
+        if (n1Slot >= 0) {
+            outSlot.neck1BoneIdx = n1Bone;
+            outSlot.headSlotIdx  = n1Slot;
+            outSlot.neck2SlotIdx = n2Slot;
+        } else if (n2Slot >= 0) {
+            outSlot.neck1BoneIdx = n2Bone;
+            outSlot.headSlotIdx = n2Slot;
+        }
+    }
     if (outSlot.headBoneIdx >= 0 && outSlot.lipUpperBoneIdx >= 0 && outSlot.lipLowerBoneIdx >= 0) {
         float mObj[3], mChar[3];
         for (int k = 0; k < 3; ++k) {
@@ -2962,6 +2983,18 @@ inline bool bindActorSkeleton(Ped ped, ActorPoseSlot& outSlot, CalibratedBasis* 
         math::qconj(allBones[outSlot.headBoneIdx].bindObjRot, qBindInv);
         math::qmul(qBindInv, basis.qBasis, outSlot.headBindToChar);
         qmath::normalize(outSlot.headBindToChar);
+    }
+    {
+        int iTorso = findBone("skel_neck0");
+        if (iTorso < 0) iTorso = findBone("skel_spine3");
+        if (iTorso < 0) iTorso = findBone("skel_spine2");
+        if (iTorso >= 0) {
+            outSlot.torsoBoneIdx = static_cast<int16_t>(iTorso);
+            float qBindInv[4];
+            math::qconj(allBones[iTorso].bindObjRot, qBindInv);
+            math::qmul(qBindInv, basis.qBasis, outSlot.torsoBindToChar);
+            qmath::normalize(outSlot.torsoBindToChar);
+        }
     }
 
     // 6b. Driver bones of the learned helper rules (+ live bind-time driver rotations to strip
@@ -5367,6 +5400,9 @@ struct alignas(64) ActorContactCache {
     float     eyePos[3]   = {0.0f, 0.0f, 0.0f};         // exact SKEL_Head-derived eyeball midpoint (no lip/jaw tilt)
     float     eyeFwdW[3]  = {0.0f, 1.0f, 0.0f};         // exact neutral gaze forward (+Y of SKEL_Head)
     float     eyeUpW[3]   = {0.0f, 0.0f, 1.0f};         // exact neutral gaze up (+X of SKEL_Head)
+    float     neckPos[3]  = {0.0f, 0.0f, 0.0f};         // SKEL_Neck1 world pos (pre-collapse) for POV neck-avoidance cone
+    float     torsoFwdW[3]= {0.0f, 1.0f, 0.0f};         // Upper-chest forward (+Y char) for torso-relative POV yaw clamp
+    float     torsoUpW[3] = {0.0f, 0.0f, 1.0f};         // Upper-chest up (+Z char)
     float     lPalmPos[3] = {0.0f, 0.0f, 0.0f};
     float     rPalmPos[3] = {0.0f, 0.0f, 0.0f};
     float     minBodyZ    = 1e9f;
@@ -5378,13 +5414,16 @@ struct alignas(64) ActorContactCache {
     uint8_t   hasFaceFwd  = 0;
     uint8_t   hasLipUp    = 0;
     uint8_t   hasEyePose  = 0;
+    uint8_t   hasNeck     = 0;
+    uint8_t   hasTorso    = 0;
     uint8_t   hasLPalm    = 0;
     uint8_t   hasRPalm    = 0;
     uint8_t   hasMinBodyZ = 0;
     uint8_t   hasHips     = 0;
 };
-inline ActorContactCache    g_actorContactCache[kMaxActors];
-inline std::atomic<double>  g_geoOralGiverSec[kMaxActors];
+inline ActorContactCache      g_actorContactCache[kMaxActors];
+inline std::atomic<double>    g_geoOralGiverSec[kMaxActors];
+inline std::atomic<uintptr_t> g_povHideHeadSkelObj{0};  // Active First-Person POV actor's crSkeleton (collapses SKEL_Head scale post-pose)
 
 inline bool isGeoOralGiver(int actorIdx) {
     if (actorIdx < 0 || actorIdx >= kMaxActors) return false;
@@ -5676,6 +5715,24 @@ inline void applyPoseToActor(const ActivePoseState* state,
     auto localSlot = [&](int slotIdx) -> float* {
         return reinterpret_cast<float*>(buf + static_cast<size_t>(slotIdx) * 48);
     };
+
+    // Restore neck/head local scale before pose/contact queries so eyePos/mouthPos/oral-aim always see unscaled head.
+    if (actor.headSlotIdx >= 0 && actor.headSlotIdx < n) {
+        float* ht = localSlot(actor.headSlotIdx);
+        if (ht[8] < 0.99f || ht[9] < 0.99f || ht[10] < 0.99f) {
+            ht[8]  = 1.0f;
+            ht[9]  = 1.0f;
+            ht[10] = 1.0f;
+        }
+    }
+    if (actor.neck2SlotIdx >= 0 && actor.neck2SlotIdx < n) {
+        float* nt = localSlot(actor.neck2SlotIdx);
+        if (nt[8] < 0.99f || nt[9] < 0.99f || nt[10] < 0.99f) {
+            nt[8]  = 1.0f;
+            nt[9]  = 1.0f;
+            nt[10] = 1.0f;
+        }
+    }
 
     const bool syncFrame = !diag::off(diag::kFrame) &&
                            (frame > 0x10000 && map > 0x10000 && (frame & 15u) == 0 && actor.totalBones > 0);
@@ -5972,6 +6029,12 @@ inline void applyPoseToActor(const ActivePoseState* state,
     //     erect scale ONLY on k==1 (MH_C_Penis01) and 1.0 on all others!
     //     Applying oralAim + PPA here (BEFORE guardedSkelUpdate) ensures zero tearing/jitter across all passes.
     if (actor.penis.hasPenis) {
+        ostim::ppa::PpaOutput ppaOut{};
+        if (!fc.lowerUndressed) {
+            // Keep penis flaccid inside clothing until lower garments are stripped
+            ostim::ppa::resetActor(actorIdx);
+            ppaOut.erectFactor = 0.0f;
+        } else {
         ostim::ppa::PpaInput ppaIn{};
         ppaIn.skelObj       = skelObj;
         ppaIn.nowSec        = nowSec;
@@ -6006,7 +6069,8 @@ inline void applyPoseToActor(const ActivePoseState* state,
             ppaIn.hasParentWorldQ = guardedWorldRot(skelObj, parIdx, ppaIn.parentWorldQ);
         }
 
-        const ostim::ppa::PpaOutput ppaOut = ostim::ppa::updateActor(actorIdx, ppaIn);
+        ppaOut = ostim::ppa::updateActor(actorIdx, ppaIn);
+        }
 
         if (ppaOut.erectFactor > 0.002f) {
             for (int k = 0; k < PenisRig::kBoneCount; ++k) {
@@ -6233,7 +6297,24 @@ inline void applyPoseToActor(const ActivePoseState* state,
             }
         }
 
-        if (gotM || gotEyePose || gotLP || gotRP || gotMinZ || gotHips) {
+        float nPos[3] = {};
+        const bool gotNeck = (actor.neck1BoneIdx >= 0) && guardedWorldPos(skelObj, actor.neck1BoneIdx, nPos);
+        float tFwd[3] = {0.0f, 1.0f, 0.0f}, tUp[3] = {0.0f, 0.0f, 1.0f};
+        bool  gotTorso = false;
+        if (actor.torsoBoneIdx >= 0) {
+            float qT[4] = {}, torsoCharQ[4] = {};
+            if (guardedWorldRot(skelObj, actor.torsoBoneIdx, qT)) {
+                math::qmul(qT, actor.torsoBindToChar, torsoCharQ);
+                qmath::normalize(torsoCharQ);
+                const float axFwd[3] = {0.0f, 1.0f, 0.0f};
+                const float axUp[3]  = {0.0f, 0.0f, 1.0f};
+                math::qrot(torsoCharQ, axFwd, tFwd);
+                math::qrot(torsoCharQ, axUp,  tUp);
+                if (math::vnorm(tFwd) && math::vnorm(tUp)) gotTorso = true;
+            }
+        }
+
+        if (gotM || gotEyePose || gotNeck || gotTorso || gotLP || gotRP || gotMinZ || gotHips) {
             ActorContactCache& cc = g_actorContactCache[actorIdx];
             const uint32_t s = cc.seq.load(std::memory_order_relaxed);
             cc.seq.store((s + 1u) | 1u, std::memory_order_release);
@@ -6243,6 +6324,8 @@ inline void applyPoseToActor(const ActivePoseState* state,
             cc.hasFaceFwd  = gotFwd     ? 1 : 0;
             cc.hasLipUp    = gotLipUp   ? 1 : 0;
             cc.hasEyePose  = gotEyePose ? 1 : 0;
+            cc.hasNeck     = gotNeck    ? 1 : 0;
+            cc.hasTorso    = gotTorso   ? 1 : 0;
             cc.hasLPalm    = gotLP      ? 1 : 0;
             cc.hasRPalm    = gotRP      ? 1 : 0;
             cc.hasMinBodyZ = gotMinZ    ? 1 : 0;
@@ -6254,6 +6337,11 @@ inline void applyPoseToActor(const ActivePoseState* state,
                 std::memcpy(cc.eyePos,  ePos, 12);
                 std::memcpy(cc.eyeFwdW, eFwd, 12);
                 std::memcpy(cc.eyeUpW,  eUp,  12);
+            }
+            if (gotNeck)    std::memcpy(cc.neckPos,  nPos, 12);
+            if (gotTorso) {
+                std::memcpy(cc.torsoFwdW, tFwd, 12);
+                std::memcpy(cc.torsoUpW,  tUp,  12);
             }
             if (gotLP)   std::memcpy(cc.lPalmPos, lpPos, 12);
             if (gotRP)   std::memcpy(cc.rPalmPos, rpPos, 12);
@@ -6273,7 +6361,7 @@ inline void applyPoseToActor(const ActivePoseState* state,
     //     - Vaginal/Anal: aims at the mapped receiver's opening (calcPenetrationAim), limited correction, NO lenBoost!
     //     - Other:   disabled (boobjob/footjob/thighjob/etc. use pure sosBend; NEVER pulls to mouth!)
     //     - None:    strict close-range (<0.16m, faceDot > 0.35) oral fallback only
-    if (actorIdx >= 0 && actorIdx < kMaxActors && actor.penis.hasPenis) {
+    if (actorIdx >= 0 && actorIdx < kMaxActors && actor.penis.hasPenis && fc.lowerUndressed) {
         OralAimState& aim = g_oralAim[actorIdx];
         if (aim.skelObj != skelObj) {
             aim.skelObj       = skelObj;
@@ -6744,6 +6832,18 @@ inline void applyPoseToActor(const ActivePoseState* state,
                 guardedSkelUpdate(skelObj);
             }
         }
+    }
+
+    // 6. First-Person POV Head Hide: collapse SKEL_Neck1 (and all child neck/head/facial bones)
+    //    in-place AFTER eyePos/mouthPos have been published (no translation shift into chest),
+    //    paired with strand-hair BBox culling in hair_bald_fix.h.
+    if (actor.headSlotIdx >= 0 && actor.headSlotIdx < n &&
+        skelObj == g_povHideHeadSkelObj.load(std::memory_order_acquire)) {
+        float* ht = localSlot(actor.headSlotIdx);
+        ht[8]  = 0.0001f;
+        ht[9]  = 0.0001f;
+        ht[10] = 0.0001f;
+        guardedSkelUpdate(skelObj);
     }
 }
 
@@ -7362,7 +7462,8 @@ public:
                         float stamina01 = 1.0f,
                         bool isClimaxing = false,
                         bool isAfterglow = false,
-                        bool eyeGazeLocked = false) {
+                        bool eyeGazeLocked = false,
+                        bool lowerUndressed = false) {
         const int idx = findByPed(ped);
         if (idx < 0) return;
         FacialControlState& fc = slots_[idx].pose.facial;
@@ -7382,6 +7483,7 @@ public:
         fc.isClimaxing     = isClimaxing;
         fc.isAfterglow     = isAfterglow;
         fc.eyeGazeLocked   = eyeGazeLocked;
+        fc.lowerUndressed  = lowerUndressed;
         const float mouthAction = (isGivingOral || isKissing) ? 1.0f : 0.0f;
         if (mouthAction != fc.mouthActionTo) {
             const double nowSec = math::qpcSeconds();
@@ -7392,12 +7494,32 @@ public:
         publishAll();
     }
 
-    // Lock-free slot index lookup for per-frame camera hook's live 80-FPS actor contact cache reads
+    // Returns the compacted live index in g_liveState->actors[] / g_actorContactCache[] for `ped`.
+    // Note: publishAll() compacts occupied slots into [0..outIdx), so after removing an actor
+    // (e.g. switching from 3P to 2P), findByPed(ped) can differ from the live cache index!
     int8_t getActorSlotIdx(Ped ped) const {
+        if (!ped.valid()) return static_cast<int8_t>(-1);
+        int outIdx = 0;
+        for (int i = 0; i < kMaxActors && outIdx < kMaxActors; ++i) {
+            const ManagedActor& ma = slots_[i];
+            if (!ma.occupied || !ma.pose.active || !ma.clip) continue;
+            if (ma.ped == ped) return static_cast<int8_t>(outIdx);
+            ++outIdx;
+        }
+        return static_cast<int8_t>(-1);
+    }
+
+    // Hide only the active First-Person POV actor's head (collapses SKEL_Head scale post-pose; body stays visible).
+    // Call clearPovHideHead() when exiting POV or stopping the scene.
+    void clearPovHideHead() {
+        g_povHideHeadSkelObj.store(0, std::memory_order_release);
+    }
+    void setPovHideHeadPed(Ped ped) {
         const int idx = findByPed(ped);
-        return (idx >= 0 && idx < kMaxActors && slots_[idx].occupied && slots_[idx].pose.active)
-                   ? static_cast<int8_t>(idx)
-                   : static_cast<int8_t>(-1);
+        const uintptr_t skel = (idx >= 0 && slots_[idx].occupied && slots_[idx].pose.active)
+                                   ? slots_[idx].pose.skelObj
+                                   : 0;
+        g_povHideHeadSkelObj.store(skel, std::memory_order_release);
     }
 
     // Lock-free world-space query of an actor's face bridge (eye center), face forward/up axes, and hip center.
@@ -7412,8 +7534,11 @@ public:
         const uintptr_t skelObj = slots_[idx].pose.skelObj;
         if (skelObj < 0x10000) return false;
 
+        const int liveIdx = getActorSlotIdx(ped);
+        if (liveIdx < 0 || liveIdx >= kMaxActors) return false;
+
         const double nowSec = math::qpcSeconds();
-        const ActorContactCache& cc = g_actorContactCache[idx];
+        const ActorContactCache& cc = g_actorContactCache[liveIdx];
         for (int att = 0; att < 3; ++att) {
             const uint32_t s0 = cc.seq.load(std::memory_order_acquire);
             if ((s0 & 1u) != 0u) continue;

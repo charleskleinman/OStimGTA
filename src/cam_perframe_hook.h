@@ -126,6 +126,7 @@ struct CamHookState {
     double                  totalTimeSec     = 0.0;
     HookCamMode             lastMode         = HookCamMode::Off;
     uint32_t                lastShotSerial   = 0;
+    int                     lastPovActorIdx  = -1;
     cine_math::CameraPose   cineCurPose{};
     bool                    cinePoseInit     = false;
     float                   povGlanceYaw     = 0.0f;
@@ -297,15 +298,27 @@ inline bool readLiveActorPose(int skelSlotIdx, double nowSec, cine_math::ActorPo
     for (int att = 0; att < 3; ++att) {
         const uint32_t s0 = cc.seq.load(std::memory_order_acquire);
         if ((s0 & 1u) != 0u) continue;
-        if (!cc.hasMouth) return ioBrief.valid;
-        float m[3], f[3], u[3], h[3];
-        std::memcpy(m, cc.mouthPos, 12);
-        std::memcpy(f, cc.headFwdW, 12);
-        std::memcpy(u, cc.lipUpW, 12);
-        std::memcpy(h, cc.hipMidPos, 12);
-        const uint8_t hasF = cc.hasFaceFwd;
-        const uint8_t hasU = cc.hasLipUp;
-        const uint8_t hasH = cc.hasHips;
+        if (!cc.hasEyePose && !cc.hasMouth) return ioBrief.valid;
+        float e[3], m[3], f[3], u[3], h[3], nk[3], tf[3], tu[3];
+        const uint8_t hasEye = cc.hasEyePose;
+        const uint8_t hasF   = hasEye ? 1 : cc.hasFaceFwd;
+        const uint8_t hasU   = hasEye ? 1 : cc.hasLipUp;
+        const uint8_t hasH   = cc.hasHips;
+        const uint8_t hasNk  = cc.hasNeck;
+        const uint8_t hasTr  = cc.hasTorso;
+        if (hasEye) {
+            std::memcpy(e, cc.eyePos,  12);
+            std::memcpy(f, cc.eyeFwdW, 12);
+            std::memcpy(u, cc.eyeUpW,  12);
+        } else {
+            std::memcpy(m, cc.mouthPos, 12);
+            std::memcpy(f, cc.headFwdW, 12);
+            std::memcpy(u, cc.lipUpW,   12);
+        }
+        std::memcpy(h,  cc.hipMidPos, 12);
+        std::memcpy(nk, cc.neckPos,   12);
+        std::memcpy(tf, cc.torsoFwdW, 12);
+        std::memcpy(tu, cc.torsoUpW,  12);
         const double  ts   = cc.updatedSec;
         std::atomic_thread_fence(std::memory_order_acquire);
         if (cc.seq.load(std::memory_order_acquire) != s0) continue;
@@ -313,16 +326,23 @@ inline bool readLiveActorPose(int skelSlotIdx, double nowSec, cine_math::ActorPo
 
         if (!hasF || !skel::math::vnorm(f)) { f[0] = 0.0f; f[1] = 1.0f; f[2] = 0.0f; }
         if (!hasU || !skel::math::vnorm(u)) { u[0] = 0.0f; u[1] = 0.0f; u[2] = 1.0f; }
-        const float ex = m[0] + u[0] * 0.062f;
-        const float ey = m[1] + u[1] * 0.062f;
-        const float ez = m[2] + u[2] * 0.062f;
+        const float ex = hasEye ? e[0] : (m[0] + u[0] * 0.062f);
+        const float ey = hasEye ? e[1] : (m[1] + u[1] * 0.062f);
+        const float ez = hasEye ? e[2] : (m[2] + u[2] * 0.062f);
         if (!std::isfinite(ex + ey + ez)) return ioBrief.valid;
-        ioBrief.valid   = true;
-        ioBrief.eyePos  = {ex, ey, ez};
-        ioBrief.faceFwd = {f[0], f[1], f[2]};
-        ioBrief.faceUp  = {u[0], u[1], u[2]};
-        ioBrief.hipPos  = hasH ? cine_math::Vec3{h[0], h[1], h[2]}
-                               : cine_math::Vec3{ex, ey, ez - 0.65f};
+        ioBrief.valid    = true;
+        ioBrief.eyePos   = {ex, ey, ez};
+        ioBrief.faceFwd  = {f[0], f[1], f[2]};
+        ioBrief.faceUp   = {u[0], u[1], u[2]};
+        ioBrief.hasNeck  = (hasNk != 0) && std::isfinite(nk[0] + nk[1] + nk[2]);
+        if (ioBrief.hasNeck) ioBrief.neckPos = {nk[0], nk[1], nk[2]};
+        ioBrief.hasTorso = (hasTr != 0) && skel::math::vnorm(tf) && skel::math::vnorm(tu);
+        if (ioBrief.hasTorso) {
+            ioBrief.torsoFwd = {tf[0], tf[1], tf[2]};
+            ioBrief.torsoUp  = {tu[0], tu[1], tu[2]};
+        }
+        ioBrief.hipPos   = hasH ? cine_math::Vec3{h[0], h[1], h[2]}
+                                : cine_math::Vec3{ex, ey, ez - 0.65f};
         return true;
     }
     return ioBrief.valid;
@@ -423,10 +443,12 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
 
         const bool modeChanged = (g_camHook.lastMode != s.mode);
         const bool shotChanged = (s.shotSerial != g_camHook.lastShotSerial);
-        g_camHook.lastMode       = s.mode;
-        g_camHook.lastShotSerial = s.shotSerial;
+        const bool povChanged  = (s.mode == HookCamMode::CinematicPOV && s.povActorIdx != g_camHook.lastPovActorIdx);
+        g_camHook.lastMode        = s.mode;
+        g_camHook.lastShotSerial  = s.shotSerial;
+        g_camHook.lastPovActorIdx = (s.mode == HookCamMode::CinematicPOV) ? s.povActorIdx : -1;
 
-        if (modeChanged && s.mode == HookCamMode::CinematicPOV) {
+        if ((modeChanged || povChanged) && s.mode == HookCamMode::CinematicPOV) {
             g_camHook.povGlanceYaw   = 0.0f;
             g_camHook.povGlancePitch = 0.0f;
             int dummyX = 0, dummyY = 0;
@@ -463,15 +485,29 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
                 constexpr float kScale = 0.0028f;
                 if (std::abs(rawDx) < 2000) g_camHook.povGlanceYaw   -= static_cast<float>(rawDx) * kScale;
                 if (std::abs(rawDy) < 2000) g_camHook.povGlancePitch -= static_cast<float>(rawDy) * kScale;
-                g_camHook.povGlanceYaw   = std::clamp(g_camHook.povGlanceYaw,   -0.70f, 0.70f);
-                g_camHook.povGlancePitch = std::clamp(g_camHook.povGlancePitch, -0.52f, 0.52f);
+                g_camHook.povGlanceYaw   = cine_math::wrapPi(g_camHook.povGlanceYaw);
+                g_camHook.povGlancePitch = std::clamp(g_camHook.povGlancePitch, -2.10f, 1.80f);
             }
             tgt = cine_math::evaluateFirstPersonPOV(
                 ctx.actors[pIdx], g_camHook.povGlanceYaw, g_camHook.povGlancePitch,
-                s.povFovDeg, s.handheldStrength, static_cast<float>(g_camHook.totalTimeSec));
+                s.povFovDeg, s.handheldStrength, static_cast<float>(g_camHook.totalTimeSec),
+                &ctx, pIdx);
+            // Snap accumulated glance back to torso/neck boundary when clamped so mouse has zero dead-zone
+            {
+                float bPitch = 0.0f, bYaw = 0.0f;
+                cine_math::dirToPitchYaw(ctx.actors[pIdx].faceFwd, bPitch, bYaw);
+                const float yawErr = std::abs(cine_math::wrapPi(tgt.yawRad - (bYaw + g_camHook.povGlanceYaw)));
+                const float pitErr = std::abs(tgt.pitchRad - std::clamp(bPitch + g_camHook.povGlancePitch, -1.48f, 1.45f));
+                if (yawErr > 0.02f) {
+                    g_camHook.povGlanceYaw = cine_math::wrapPi(tgt.yawRad - bYaw);
+                }
+                if (pitErr > 0.02f) {
+                    g_camHook.povGlancePitch = std::clamp(tgt.pitchRad - bPitch, -2.10f, 1.80f);
+                }
+            }
         }
 
-        if (!g_camHook.cinePoseInit || modeChanged || (shotChanged && s.shotHardCut)) {
+        if (!g_camHook.cinePoseInit || modeChanged || povChanged || (shotChanged && s.shotHardCut)) {
             g_camHook.cineCurPose  = tgt;
             g_camHook.cinePoseInit = true;
         } else {

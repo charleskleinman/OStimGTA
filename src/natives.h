@@ -72,6 +72,7 @@ constexpr uint64_t SET_CAM_ACTIVE                        = 0x9EC7FF3778D6A435ull
 constexpr uint64_t SET_CAM_COORD                         = 0x611B6219061182BEull;
 constexpr uint64_t SET_CAM_ROT                           = 0xF52878E69C20597Eull;
 constexpr uint64_t SET_CAM_FOV                           = 0x77262BD6D89991A6ull;
+constexpr uint64_t SET_CAM_NEAR_CLIP                     = 0x8D59EC9B56DBFD7Dull;
 constexpr uint64_t RENDER_SCRIPT_CAMS                    = 0x1B6BD1B0CCD7EE98ull;
 constexpr uint64_t DESTROY_CAM                           = 0x2802AEBAB1981F49ull;
 constexpr uint64_t DOES_CAM_EXIST                        = 0x89B028FBEAC52BA8ull;
@@ -429,6 +430,9 @@ inline void setCamRot(Cam cam, Vector3 rot, int rotOrder = 2, bool p3 = false) {
 }
 inline void setCamFov(Cam cam, float fov) {
     vh::invoke<void>(nid::SET_CAM_FOV, cam, fov);
+}
+inline void setCamNearClip(Cam cam, float nearClip) {
+    vh::invoke<void>(nid::SET_CAM_NEAR_CLIP, cam, nearClip);
 }
 inline void renderScriptCams(bool render, bool ease = false, int easeTime = 0,
                              bool p3 = true, bool p4 = false, int p5 = 0) {

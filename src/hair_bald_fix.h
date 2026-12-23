@@ -576,6 +576,11 @@ private:
 //  Global Runtime State & Diagnostics
 // ============================================================================
 inline std::atomic<bool>     g_enabled{true};
+inline std::atomic<uintptr_t> g_povHideHairSkelObj{0};  // Active First-Person POV actor's crSkeleton (culls strand-hair BBox)
+
+inline void setPovHideHairSkelObj(uintptr_t skelObj) {
+    g_povHideHairSkelObj.store(skelObj, std::memory_order_release);
+}
 inline std::atomic<bool>     g_installed{false};
 inline std::atomic<uint32_t> g_frameStamp{1};
 inline uintptr_t             g_gameBase     = 0;
@@ -1058,10 +1063,34 @@ inline bool guardedExpandBBox(uintptr_t   groom,
     }
 }
 
+inline bool guardedCullBBox(uintptr_t groom, uintptr_t outBox) {
+    if (!plausiblePtr(groom) || !plausiblePtr(outBox) || !g_gameBase) return true;
+    __try {
+        Vec4Aligned vLo{{0.0f, 0.0f, -1000.0f, 0.0f}};
+        Vec4Aligned vHi{{0.0f, 0.0f, -1000.0f, 0.0f}};
+        using PackFn = void(__fastcall*)(uintptr_t, const float*, const float*);
+        reinterpret_cast<PackFn>(g_gameBase + smh::kPackBBoxRva)(groom, vLo.v, vHi.v);
+        float* ob = reinterpret_cast<float*>(outBox);
+        // Inverted/underground outBox culls strand-hair cleanly and prevents downstream BBox expansion
+        ob[0] =  1.0f; ob[1] =  1.0f; ob[2] = -1000.0f; ob[3] = 0.0f;
+        ob[4] = -1.0f; ob[5] = -1.0f; ob[6] = -1002.0f; ob[7] = 0.0f;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 inline void onUpdateBBox(uintptr_t groom, uintptr_t outBox, uintptr_t skelPtr) {
-    if (!g_enabled.load(std::memory_order_relaxed)) return;
     if (g_diag.bboxFaults.load(std::memory_order_relaxed) >= kMaxFaults) return;
     if (!plausiblePtr(groom) || !plausiblePtr(outBox) || !plausiblePtr(skelPtr)) return;
+    const uintptr_t hideSkel = g_povHideHairSkelObj.load(std::memory_order_acquire);
+    if (hideSkel != 0 && skelPtr == hideSkel) {
+        if (!guardedCullBBox(groom, outBox)) {
+            g_diag.bboxFaults.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return;
+    }
+    if (!g_enabled.load(std::memory_order_relaxed)) return;
     g_diag.bboxCalls.fetch_add(1u, std::memory_order_relaxed);
 
     float skelMin[3] = {}, skelMax[3] = {};
