@@ -64,6 +64,8 @@ inline bool isExecutable(uintptr_t addr, size_t n = 1) {
     return addr + n <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
 }
 
+#ifndef OSTIM_PENGVIN
+
 enum class PatchKind : uint8_t {
     None        = 0,  // Already installed / rebound to our existing persistent stub
     WriteCode   = 1,  // Requires SuspendThread + RIP check + memcpy of `len` bytes at `patchAddr`
@@ -1690,5 +1692,548 @@ inline void uninstall(bool waitForDrain = true) {
 inline bool isActive() { return g_hookedCount > 0; }
 
 }  // namespace kb_filter
+
+#else  // defined(OSTIM_PENGVIN)
+
+// ============================================================================
+//  PengVIn Native Linux Implementation (ABI v1.2–v1.6 Detours & Input Filter)
+// ============================================================================
+namespace pose_hook {
+
+using PoseCallback = void (*)(uintptr_t skel, uintptr_t frame, uintptr_t map);
+
+inline uint32_t           kSkelPoseRva = 0x04DA5740u;
+static constexpr size_t   kPatchSize   = 19;
+static constexpr uint8_t  kOrigProlog[kPatchSize] = {
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+    0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xEC, 0x28, 0x01, 0x00, 0x00,
+};
+
+// Kept for source compatibility with Windows stub builders in cloth_pose_hook.h / smh_hooks.h.
+inline void emitBytes(uint8_t*& p, std::initializer_list<uint8_t> bytes) {
+    for (uint8_t b : bytes) *p++ = b;
+}
+inline void emitRel32(uint8_t*& p, const volatile void* dest) {
+    const int64_t rel = reinterpret_cast<intptr_t>(dest) - (reinterpret_cast<intptr_t>(p) + 4);
+    const int32_t d   = static_cast<int32_t>(rel);
+    std::memcpy(p, &d, 4);
+    p += 4;
+}
+
+inline std::atomic<PoseCallback> g_cb{nullptr};
+inline std::atomic<int>          g_inFlight{0};
+inline uintptr_t                 g_origFn = 0;
+inline uint64_t                  g_handle = 0;
+inline uintptr_t                 g_target = 0;
+
+using OrigPoseFn = uint64_t(__fastcall*)(uintptr_t, uintptr_t, uintptr_t);
+
+inline uint64_t __fastcall detourPose(uintptr_t skel, uintptr_t frame, uintptr_t map) {
+    const auto orig = reinterpret_cast<OrigPoseFn>(g_origFn);
+    const uint64_t ret = orig ? orig(skel, frame, map) : 0;
+    g_inFlight.fetch_add(1, std::memory_order_acq_rel);
+    PoseCallback cb = g_cb.load(std::memory_order_acquire);
+    if (cb) cb(skel, frame, map);
+    g_inFlight.fetch_sub(1, std::memory_order_release);
+    return ret;
+}
+
+inline bool install(uintptr_t gameBase, bool* outChained = nullptr) {
+    if (outChained) *outChained = false;
+    if (!gameBase) return false;
+    if (g_handle != 0) return true;
+    const uintptr_t target = gameBase + kSkelPoseRva;
+    g_target = target;
+    g_handle = pv_detour_install(target, kOrigProlog, kPatchSize,
+                                 reinterpret_cast<uintptr_t>(&detourPose), &g_origFn);
+    return g_handle != 0;
+}
+
+inline void setCallback(PoseCallback cb) {
+    g_cb.store(cb, std::memory_order_release);
+}
+
+inline void detach(uintptr_t, bool waitForDrain) {
+    g_cb.store(nullptr, std::memory_order_release);
+    if (g_handle != 0) {
+        pv_detour_remove(g_handle, g_target);
+        g_handle = 0;
+    }
+    if (waitForDrain) {
+        const ULONGLONG t0 = GetTickCount64();
+        while (g_inFlight.load(std::memory_order_acquire) > 0 && (GetTickCount64() - t0) < 1000ULL) {
+            YieldProcessor();
+        }
+    }
+}
+
+inline bool isInstalled() { return g_handle != 0; }
+
+}  // namespace pose_hook
+
+namespace job_hook {
+
+using JobCallback     = void (*)(uintptr_t job);
+using Job3ArgCallback = void (*)(uintptr_t a1, uintptr_t a2, uintptr_t a3);
+using JobWrapOrigFn   = uint64_t(__fastcall*)(uintptr_t job);
+using JobWrapCallback = uint64_t (*)(uintptr_t job, JobWrapOrigFn orig);
+
+static constexpr uint32_t kPoseJobRva = 0x048AB3F0u;
+static constexpr size_t   kPoseJobLen = 15;
+static constexpr uint8_t  kPoseJobOrig[kPoseJobLen] = {
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53,
+    0x48, 0x83, 0xEC, 0x30,
+    0x48, 0x8B, 0x41, 0x40,
+};
+
+static constexpr uint32_t kCopyJobRva = 0x048ADB00u;
+static constexpr size_t   kCopyJobLen = 16;
+static constexpr uint8_t  kCopyJobOrig[kCopyJobLen] = {
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+    0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83, 0xEC, 0x38,
+};
+
+static constexpr uint32_t kHairCollectRva = 0x0518B610u;
+static constexpr size_t   kHairCollectLen = 19;
+static constexpr uint8_t  kHairCollectOrig[kHairCollectLen] = {
+    0x56, 0x57,
+    0x48, 0x81, 0xEC, 0x28, 0x01, 0x00, 0x00,
+    0xC7, 0x81, 0xC4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+struct alignas(16) JobStubPage {
+    uint64_t         magic;
+    uint64_t         target;
+    void* volatile   activeHook;
+    volatile LONG    inFlight;
+    uint32_t         installed;
+    uint8_t          saved[24];
+    uint64_t         tramp;
+    RUNTIME_FUNCTION rf;
+    uint8_t          unwind[12];
+    uint8_t          stub[0x68];
+    uint8_t          trampCode[0x40];
+};
+
+struct Slot {
+    const char*    envVar;
+    uint64_t       magic;
+    uint32_t       rva;
+    size_t         patchLen;
+    const uint8_t* origBytes;
+    JobStubPage*   stub;
+    void (*build)(JobStubPage*, uint64_t magic, uintptr_t target, size_t patchLen, uint64_t chainTarget) = nullptr;
+};
+
+inline Slot g_poseJob = {
+    "__OSTIMGTA_PJOB_STUB_V1", 0x31424F4A504D544FULL, kPoseJobRva, kPoseJobLen, kPoseJobOrig, nullptr
+};
+inline Slot g_copyJob = {
+    "__OSTIMGTA_CJOB_STUB_V1", 0x31424F4A434D544FULL, kCopyJobRva, kCopyJobLen, kCopyJobOrig, nullptr
+};
+inline Slot g_hairCollectJob = {
+    "__OSTIMGTA_HAIRCOL_STUB_V1", 0x314C4F4352494148ULL, kHairCollectRva, kHairCollectLen, kHairCollectOrig, nullptr
+};
+
+// Kept for source compatibility with cloth_pose_hook.h::buildWrapStub (unused on PengVIn).
+inline void buildJobStub(JobStubPage*, uint64_t, uintptr_t, size_t, uint64_t) {}
+
+namespace detail {
+
+enum class PvSlotKind : uint8_t { Post1Arg = 0, Post3Arg5Pass = 1, Wrap1Arg = 2, Pre1Arg = 3 };
+
+struct PvSlotState {
+    uint64_t                 magic    = 0;
+    uint64_t                 handle   = 0;
+    uintptr_t                target   = 0;
+    uintptr_t                origFn   = 0;
+    PvSlotKind               kind     = PvSlotKind::Post1Arg;
+    std::atomic<void*>       cb{nullptr};
+    std::atomic<int>         inFlight{0};
+    JobStubPage              compatPage{};
+};
+
+static constexpr int kMaxPvJobSlots = 8;
+inline PvSlotState g_pvSlots[kMaxPvJobSlots];
+
+template <int N>
+inline uint64_t __fastcall trampPost1(uintptr_t a1) {
+    auto& st = g_pvSlots[N];
+    const auto orig = reinterpret_cast<uint64_t(__fastcall*)(uintptr_t)>(st.origFn);
+    const uint64_t ret = orig ? orig(a1) : 0;
+    st.inFlight.fetch_add(1, std::memory_order_acq_rel);
+    auto cb = reinterpret_cast<JobCallback>(st.cb.load(std::memory_order_acquire));
+    if (cb) cb(a1);
+    st.inFlight.fetch_sub(1, std::memory_order_release);
+    return ret;
+}
+
+template <int N>
+inline uint64_t __fastcall trampPost3(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) {
+    auto& st = g_pvSlots[N];
+    const auto orig = reinterpret_cast<uint64_t(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(st.origFn);
+    const uint64_t ret = orig ? orig(a1, a2, a3, a4, a5) : 0;
+    st.inFlight.fetch_add(1, std::memory_order_acq_rel);
+    auto cb = reinterpret_cast<Job3ArgCallback>(st.cb.load(std::memory_order_acquire));
+    if (cb) cb(a1, a2, a3);
+    st.inFlight.fetch_sub(1, std::memory_order_release);
+    return ret;
+}
+
+template <int N>
+inline uint64_t __fastcall trampWrap1(uintptr_t a1) {
+    auto& st = g_pvSlots[N];
+    const auto orig = reinterpret_cast<JobWrapOrigFn>(st.origFn);
+    st.inFlight.fetch_add(1, std::memory_order_acq_rel);
+    auto cb = reinterpret_cast<JobWrapCallback>(st.cb.load(std::memory_order_acquire));
+    const uint64_t ret = cb ? cb(a1, orig) : (orig ? orig(a1) : 0);
+    st.inFlight.fetch_sub(1, std::memory_order_release);
+    return ret;
+}
+
+template <int N>
+inline uint64_t __fastcall trampPre1(uintptr_t a1) {
+    auto& st = g_pvSlots[N];
+    st.inFlight.fetch_add(1, std::memory_order_acq_rel);
+    auto cb = reinterpret_cast<JobCallback>(st.cb.load(std::memory_order_acquire));
+    if (cb) cb(a1);
+    st.inFlight.fetch_sub(1, std::memory_order_release);
+    const auto orig = reinterpret_cast<uint64_t(__fastcall*)(uintptr_t)>(st.origFn);
+    return orig ? orig(a1) : 0;
+}
+
+inline uintptr_t detourFnFor(int idx, PvSlotKind kind) {
+    static const uintptr_t kPost1[kMaxPvJobSlots] = {
+        reinterpret_cast<uintptr_t>(&trampPost1<0>), reinterpret_cast<uintptr_t>(&trampPost1<1>),
+        reinterpret_cast<uintptr_t>(&trampPost1<2>), reinterpret_cast<uintptr_t>(&trampPost1<3>),
+        reinterpret_cast<uintptr_t>(&trampPost1<4>), reinterpret_cast<uintptr_t>(&trampPost1<5>),
+        reinterpret_cast<uintptr_t>(&trampPost1<6>), reinterpret_cast<uintptr_t>(&trampPost1<7>),
+    };
+    static const uintptr_t kPost3[kMaxPvJobSlots] = {
+        reinterpret_cast<uintptr_t>(&trampPost3<0>), reinterpret_cast<uintptr_t>(&trampPost3<1>),
+        reinterpret_cast<uintptr_t>(&trampPost3<2>), reinterpret_cast<uintptr_t>(&trampPost3<3>),
+        reinterpret_cast<uintptr_t>(&trampPost3<4>), reinterpret_cast<uintptr_t>(&trampPost3<5>),
+        reinterpret_cast<uintptr_t>(&trampPost3<6>), reinterpret_cast<uintptr_t>(&trampPost3<7>),
+    };
+    static const uintptr_t kWrap1[kMaxPvJobSlots] = {
+        reinterpret_cast<uintptr_t>(&trampWrap1<0>), reinterpret_cast<uintptr_t>(&trampWrap1<1>),
+        reinterpret_cast<uintptr_t>(&trampWrap1<2>), reinterpret_cast<uintptr_t>(&trampWrap1<3>),
+        reinterpret_cast<uintptr_t>(&trampWrap1<4>), reinterpret_cast<uintptr_t>(&trampWrap1<5>),
+        reinterpret_cast<uintptr_t>(&trampWrap1<6>), reinterpret_cast<uintptr_t>(&trampWrap1<7>),
+    };
+    static const uintptr_t kPre1[kMaxPvJobSlots] = {
+        reinterpret_cast<uintptr_t>(&trampPre1<0>), reinterpret_cast<uintptr_t>(&trampPre1<1>),
+        reinterpret_cast<uintptr_t>(&trampPre1<2>), reinterpret_cast<uintptr_t>(&trampPre1<3>),
+        reinterpret_cast<uintptr_t>(&trampPre1<4>), reinterpret_cast<uintptr_t>(&trampPre1<5>),
+        reinterpret_cast<uintptr_t>(&trampPre1<6>), reinterpret_cast<uintptr_t>(&trampPre1<7>),
+    };
+    if (idx < 0 || idx >= kMaxPvJobSlots) return 0;
+    if (kind == PvSlotKind::Pre1Arg) return kPre1[idx];
+    if (kind == PvSlotKind::Wrap1Arg) return kWrap1[idx];
+    if (kind == PvSlotKind::Post3Arg5Pass) return kPost3[idx];
+    return kPost1[idx];
+}
+
+inline PvSlotKind classifySlot(const Slot& s) {
+    if (s.magic == 0x314450554D41434FULL) return PvSlotKind::Pre1Arg;        // cam_hook::g_camSlot
+    if (s.magic == 0x31424F4A48544C43ULL) return PvSlotKind::Wrap1Arg;       // cloth::g_clothJob
+    if (s.magic == 0x31584F4242484D53ULL ||                                  // smh::g_bboxSlot
+        s.magic == 0x31204D4953484D53ULL ||                                  // smh::g_simSlot
+        s.magic == 0x31584242484D534FULL) {                                  // hair_fix::g_bboxSlot
+        return PvSlotKind::Post3Arg5Pass;
+    }
+    return PvSlotKind::Post1Arg;
+}
+
+inline int findOrAllocSlot(uint64_t magic) {
+    for (int i = 0; i < kMaxPvJobSlots; ++i) {
+        if (g_pvSlots[i].magic == magic) return i;
+    }
+    for (int i = 0; i < kMaxPvJobSlots; ++i) {
+        if (g_pvSlots[i].magic == 0) {
+            g_pvSlots[i].magic = magic;
+            return i;
+        }
+    }
+    return -1;
+}
+
+}  // namespace detail
+
+inline bool installSlot(Slot& s, uintptr_t gameBase, JobCallback cb) {
+    if (!gameBase || !s.rva) return false;
+    const int idx = detail::findOrAllocSlot(s.magic);
+    if (idx < 0) return false;
+    auto& st = detail::g_pvSlots[idx];
+    st.cb.store(reinterpret_cast<void*>(cb), std::memory_order_release);
+    if (st.handle == 0) {
+        st.kind   = detail::classifySlot(s);
+        st.target = gameBase + s.rva;
+        const uintptr_t det = detail::detourFnFor(idx, st.kind);
+        st.handle = pv_detour_install(st.target, s.origBytes, s.patchLen, det, &st.origFn);
+        if (st.handle == 0) {
+            st.cb.store(nullptr, std::memory_order_release);
+            return false;
+        }
+    }
+    st.compatPage.magic      = s.magic;
+    st.compatPage.target     = st.target;
+    st.compatPage.activeHook = reinterpret_cast<void*>(cb);
+    st.compatPage.installed  = 1;
+    s.stub                   = &st.compatPage;
+    return true;
+}
+
+inline void detachSlot(Slot& s, uintptr_t, bool waitForDrain) {
+    const int idx = detail::findOrAllocSlot(s.magic);
+    if (idx < 0) return;
+    auto& st = detail::g_pvSlots[idx];
+    st.cb.store(nullptr, std::memory_order_release);
+    st.compatPage.activeHook = nullptr;
+    if (st.handle != 0) {
+        pv_detour_remove(st.handle, st.target);
+        st.handle = 0;
+        st.compatPage.installed = 0;
+    }
+    if (waitForDrain) {
+        const ULONGLONG t0 = GetTickCount64();
+        while (st.inFlight.load(std::memory_order_acquire) > 0 && (GetTickCount64() - t0) < 1000ULL) {
+            YieldProcessor();
+        }
+    }
+}
+
+}  // namespace job_hook
+
+namespace expr_hook {
+
+using ExprCallback = void (*)(uintptr_t frameProxy);
+
+inline uint32_t           kExprProcessAllRva = 0x0011B580u;
+static constexpr size_t   kPatchSize         = 16;
+static constexpr uint8_t  kOrigProlog[kPatchSize] = {
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+    0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83, 0xEC, 0x78,
+};
+
+inline std::atomic<ExprCallback> g_cb{nullptr};
+inline std::atomic<int>          g_inFlight{0};
+inline uintptr_t                 g_origFn = 0;
+inline uint64_t                  g_handle = 0;
+inline uintptr_t                 g_target = 0;
+
+using OrigExprFn = uint64_t(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                         uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+
+inline uint64_t __fastcall detourExpr(uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4,
+                                      uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t a8) {
+    g_inFlight.fetch_add(1, std::memory_order_acq_rel);
+    ExprCallback cb = g_cb.load(std::memory_order_acquire);
+    if (cb) cb(a2);
+    g_inFlight.fetch_sub(1, std::memory_order_release);
+    const auto orig = reinterpret_cast<OrigExprFn>(g_origFn);
+    return orig ? orig(a1, a2, a3, a4, a5, a6, a7, a8) : 0;
+}
+
+inline bool install(uintptr_t gameBase, bool* outChained = nullptr) {
+    if (outChained) *outChained = false;
+    if (!gameBase) return false;
+    if (g_handle != 0) return true;
+    g_target = gameBase + kExprProcessAllRva;
+    g_handle = pv_detour_install(g_target, kOrigProlog, kPatchSize,
+                                 reinterpret_cast<uintptr_t>(&detourExpr), &g_origFn);
+    return g_handle != 0;
+}
+
+inline void setCallback(ExprCallback cb) {
+    g_cb.store(cb, std::memory_order_release);
+}
+
+inline void detach(uintptr_t, bool waitForDrain) {
+    g_cb.store(nullptr, std::memory_order_release);
+    if (g_handle != 0) {
+        pv_detour_remove(g_handle, g_target);
+        g_handle = 0;
+    }
+    if (waitForDrain) {
+        const ULONGLONG t0 = GetTickCount64();
+        while (g_inFlight.load(std::memory_order_acquire) > 0 && (GetTickCount64() - t0) < 1000ULL) {
+            YieldProcessor();
+        }
+    }
+}
+
+inline bool isInstalled() { return g_handle != 0; }
+
+}  // namespace expr_hook
+
+inline bool installAllHooksBatch(uintptr_t gameBase,
+                                 pose_hook::PoseCallback poseCb,
+                                 job_hook::JobCallback poseJobCb,
+                                 job_hook::JobCallback copyJobCb,
+                                 job_hook::JobCallback hairColCb,
+                                 bool* outChained = nullptr,
+                                 bool* outHairColOk = nullptr,
+                                 expr_hook::ExprCallback exprCb = nullptr,
+                                 bool* outExprOk = nullptr,
+                                 bool* outExprChained = nullptr) {
+    if (outChained)     *outChained     = false;
+    if (outHairColOk)   *outHairColOk   = false;
+    if (outExprOk)      *outExprOk      = false;
+    if (outExprChained) *outExprChained = false;
+    if (!gameBase) return false;
+
+    if (!pose_hook::install(gameBase, outChained)) return false;
+    pose_hook::setCallback(poseCb);
+
+    job_hook::installSlot(job_hook::g_poseJob, gameBase, poseJobCb);
+    job_hook::installSlot(job_hook::g_copyJob, gameBase, copyJobCb);
+    const bool hairOk = job_hook::installSlot(job_hook::g_hairCollectJob, gameBase, hairColCb);
+    if (outHairColOk) *outHairColOk = hairOk;
+
+    if (exprCb != nullptr) {
+        const bool exprOk = expr_hook::install(gameBase, outExprChained);
+        if (exprOk) expr_hook::setCallback(exprCb);
+        if (outExprOk) *outExprOk = exprOk;
+    }
+    return true;
+}
+
+namespace kb_filter {
+
+enum class FilterMode : uint32_t {
+    None           = 0u,
+    MenuKeys       = 1u << 0,
+    FreeCamKeys    = 1u << 1,
+    MenuAndFreeCam = (1u << 0) | (1u << 1),
+    AllKeys        = 1u << 2,
+};
+
+inline constexpr FilterMode operator|(FilterMode a, FilterMode b) {
+    return static_cast<FilterMode>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+}
+inline constexpr FilterMode operator&(FilterMode a, FilterMode b) {
+    return static_cast<FilterMode>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b));
+}
+inline constexpr bool hasMode(FilterMode m, FilterMode flag) {
+    return (static_cast<uint32_t>(m) & static_cast<uint32_t>(flag)) != 0u;
+}
+
+using CustomKeyPredicate = bool (*)(int vk);
+
+inline std::atomic<uint32_t>           g_mode{static_cast<uint32_t>(FilterMode::None)};
+inline std::atomic<DWORD>              g_toggleVk{0};
+inline std::atomic<CustomKeyPredicate> g_customPred{nullptr};
+inline std::atomic<bool>               g_captureWheel{false};
+inline std::atomic<ULONGLONG>          g_lastRawMoveMs{0};
+inline std::atomic<bool>               g_installed{false};
+
+inline void setMode(FilterMode m) {
+    g_mode.store(static_cast<uint32_t>(m), std::memory_order_relaxed);
+    uint32_t pvMask = 0;
+    if (hasMode(m, FilterMode::AllKeys)) {
+        pvMask |= 1u;  // PENGVIN_BLOCK_KEYBOARD
+    }
+    if (hasMode(m, FilterMode::MenuKeys)) {
+        pvMask |= 2u;  // PENGVIN_BLOCK_PAD_NAV
+    }
+    if (hasMode(m, FilterMode::FreeCamKeys)) {
+        pvMask |= 8u;  // PENGVIN_BLOCK_MOUSE
+    }
+    pv_kb_set_block_mask(pvMask);
+    pv_kb_set_want_text(hasMode(m, FilterMode::AllKeys));
+}
+
+inline FilterMode getMode()       { return static_cast<FilterMode>(g_mode.load(std::memory_order_relaxed)); }
+inline void setToggleVk(DWORD vk) { g_toggleVk.store(vk, std::memory_order_relaxed); }
+inline void setCustomPredicate(CustomKeyPredicate fn) { g_customPred.store(fn, std::memory_order_relaxed); }
+
+inline bool shouldBlockKey(int vk) {
+    const FilterMode mode = getMode();
+    if (mode == FilterMode::None) return false;
+    if (vk <= 0 || vk >= 256) return false;
+    if (vk >= VK_LBUTTON && vk <= VK_XBUTTON2) return false;
+
+    const CustomKeyPredicate pred = g_customPred.load(std::memory_order_relaxed);
+    if (pred && pred(vk)) return true;
+
+    const DWORD tVk = g_toggleVk.load(std::memory_order_relaxed);
+    if (tVk && static_cast<DWORD>(vk) == tVk) return true;
+
+    if (hasMode(mode, FilterMode::AllKeys)) return true;
+
+    if (hasMode(mode, FilterMode::MenuKeys)) {
+        switch (vk) {
+        case VK_UP: case VK_DOWN: case VK_LEFT: case VK_RIGHT:
+        case VK_RETURN: case VK_SPACE: case VK_BACK: case VK_ESCAPE:
+        case VK_OEM_COMMA: case VK_OEM_PERIOD: case VK_END:
+            return true;
+        default: break;
+        }
+    }
+
+    if (hasMode(mode, FilterMode::FreeCamKeys)) {
+        switch (vk) {
+        case 'W': case 'A': case 'S': case 'D':
+        case 'Q': case 'E': case 'R': case 'F':
+        case 'C': case 'Z': case 'X':
+        case VK_SPACE:
+        case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+        case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+        case VK_MENU: case VK_LMENU: case VK_RMENU:
+        case VK_UP: case VK_DOWN: case VK_LEFT: case VK_RIGHT:
+            return true;
+        default: break;
+        }
+    }
+    return false;
+}
+
+inline bool pvBlockKeyAdapter(uint8_t vk) {
+    return shouldBlockKey(static_cast<int>(vk));
+}
+
+inline void setWheelCapture(bool enable) {
+    g_captureWheel.store(enable, std::memory_order_relaxed);
+    if (!enable) (void)pv_kb_consume_wheel_delta();
+}
+
+inline int consumeWheelDelta() {
+    const int d = static_cast<int>(pv_kb_consume_wheel_delta());
+    return g_captureWheel.load(std::memory_order_relaxed) ? d : 0;
+}
+
+inline void consumeRawMouse(int& dx, int& dy) {
+    int32_t rdx = 0, rdy = 0;
+    uint64_t lastMs = 0;
+    pv_kb_consume_raw_mouse(&rdx, &rdy, &lastMs);
+    dx = static_cast<int>(rdx);
+    dy = static_cast<int>(rdy);
+    g_lastRawMoveMs.store(static_cast<ULONGLONG>(lastMs), std::memory_order_relaxed);
+}
+
+inline int install(DWORD toggleVk = 0) {
+    setToggleVk(toggleVk);
+    pv_kb_set_blocker(&pvBlockKeyAdapter);
+    g_installed.store(true, std::memory_order_release);
+    return 1;
+}
+
+inline void uninstall(bool /*waitForDrain*/ = true) {
+    setMode(FilterMode::None);
+    setWheelCapture(false);
+    setCustomPredicate(nullptr);
+    pv_kb_set_blocker(nullptr);
+    g_installed.store(false, std::memory_order_release);
+}
+
+inline bool isActive() { return g_installed.load(std::memory_order_relaxed); }
+
+}  // namespace kb_filter
+
+#endif  // OSTIM_PENGVIN
 
 }  // namespace ostim::hooks

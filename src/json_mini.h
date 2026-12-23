@@ -576,8 +576,15 @@ inline void dumpValue(const JsonValue& v, int indent, int level, std::string& ou
 }
 
 inline std::filesystem::path utf8Path(const std::string& p) {
+#ifdef OSTIM_PENGVIN
+    std::string norm = p;
+    for (char& c : norm) if (c == '\\') c = '/';
+    return std::filesystem::path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(norm.data()), norm.size()));
+#else
     return std::filesystem::path(
         std::u8string_view(reinterpret_cast<const char8_t*>(p.data()), p.size()));
+#endif
 }
 
 }  // namespace json_detail

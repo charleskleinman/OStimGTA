@@ -403,7 +403,11 @@ inline bool readSnapshot(CamHookSnapshot& outCopy) {
 }
 
 // Per-render-frame callback invoked right at the start of camManager::Update() (80+ FPS!).
+#ifdef OSTIM_PENGVIN
+inline void onCamPreUpdate(uintptr_t /*unused*/) {
+#else
 inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
+#endif
     g_camHook.calls.fetch_add(1u, std::memory_order_relaxed);
 
     CamHookSnapshot s;

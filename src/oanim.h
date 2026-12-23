@@ -576,7 +576,12 @@ public:
         if (d.empty()) return;
         std::lock_guard<std::mutex> lk(mtx_);
         std::string s = d;
+#ifdef OSTIM_PENGVIN
+        for (char& c : s) if (c == '\\') c = '/';
+        if (s.back() != '/') s.push_back('/');
+#else
         if (s.back() != '\\' && s.back() != '/') s.push_back('\\');
+#endif
         if (std::find(searchDirs_.begin(), searchDirs_.end(), s) == searchDirs_.end()) {
             searchDirs_.insert(searchDirs_.begin(), std::move(s));
         }
@@ -588,7 +593,12 @@ public:
         auto addDir = [&](const std::string& d) {
             if (d.empty()) return;
             std::string s = d;
+#ifdef OSTIM_PENGVIN
+            for (char& c : s) if (c == '\\') c = '/';
+            if (s.back() != '/') s.push_back('/');
+#else
             if (s.back() != '\\' && s.back() != '/') s.push_back('\\');
+#endif
             searchDirs_.push_back(s);
         };
         if (!gameDir.empty()) {

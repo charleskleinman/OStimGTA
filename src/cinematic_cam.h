@@ -10,7 +10,7 @@
 #include <cmath>
 #include <cstdint>
 
-#if defined(_WIN32) && !defined(OSTIM_CINE_MATH_ONLY)
+#if (defined(_WIN32) || defined(OSTIM_PENGVIN)) && !defined(OSTIM_CINE_MATH_ONLY)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -632,7 +632,7 @@ inline CameraPose evaluateFirstPersonPOV(const ActorPoseBrief& actor,
 
 }  // namespace cine_math
 
-#if defined(_WIN32) && !defined(OSTIM_CINE_MATH_ONLY)
+#if (defined(_WIN32) || defined(OSTIM_PENGVIN)) && !defined(OSTIM_CINE_MATH_ONLY)
 
 // ============================================================================
 //  CinematicCam — Fiber 1 (scriptMain) Runtime Director + First-Person POV

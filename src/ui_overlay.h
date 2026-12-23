@@ -481,23 +481,28 @@ private:
     }
 
     std::string resolvePath(const std::string& raw) const {
+#ifdef OSTIM_PENGVIN
+        const char sep = '/';
+#else
+        const char sep = '\\';
+#endif
         std::string norm = raw;
         for (char& c : norm) {
-            if (c == '/') c = '\\';
+            if (c == '/' || c == '\\') c = sep;
         }
-        while (!norm.empty() && norm.front() == '\\') norm.erase(norm.begin());
+        while (!norm.empty() && norm.front() == sep) norm.erase(norm.begin());
 
         const bool hasPng = (norm.size() >= 4 &&
                              _stricmp(norm.c_str() + norm.size() - 4, ".png") == 0);
         const std::string withExt = hasPng ? norm : (norm + ".png");
 
-        // Check standard layout (<dataDir>\icons\<path>.png), then converted OStim tree
-        // (<dataDir>\icons\icons\<path>.png), then direct (<dataDir>\<path>.png).
-        const std::string c1 = dataDir_ + "\\icons\\" + withExt;
+        // Check standard layout (<dataDir>/icons/<path>.png), then converted OStim tree
+        // (<dataDir>/icons/icons/<path>.png), then direct (<dataDir>/<path>.png).
+        const std::string c1 = dataDir_ + sep + "icons" + sep + withExt;
         if (fileExists(c1)) return c1;
-        const std::string c2 = dataDir_ + "\\icons\\icons\\" + withExt;
+        const std::string c2 = dataDir_ + sep + "icons" + sep + "icons" + sep + withExt;
         if (fileExists(c2)) return c2;
-        const std::string c3 = dataDir_ + "\\" + withExt;
+        const std::string c3 = dataDir_ + sep + withExt;
         if (fileExists(c3)) return c3;
 
         return {};

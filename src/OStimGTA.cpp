@@ -3300,8 +3300,23 @@ static void scriptMain() {
         const bool camHookOk = cam_hook::install(gameBase);
         logf("CamPerFrameHook: installed=%d (rva=0x%08X)", camHookOk ? 1 : 0, cam_hook::kCamUpdateRva);
     }
+
+    auto pjoin = [](const std::string& a, const char* b) -> std::string {
+        std::string r = a;
+#ifdef OSTIM_PENGVIN
+        const char sep = '/';
+        for (char& c : r) if (c == '\\') c = '/';
+#else
+        const char sep = '\\';
+#endif
+        if (!r.empty() && r.back() != '/' && r.back() != '\\') r.push_back(sep);
+        for (const char* p = b; *p; ++p) {
+            r.push_back((*p == '\\' || *p == '/') ? sep : *p);
+        }
+        return r;
+    };
     if (g_cfg.dumpSignatureBytes && !g_dllDir.empty()) {
-        addr::dumpKnownBytes(gameBase, g_dllDir + "\\OStimGTA_signature_bytes.txt", &skel::skelLog);
+        addr::dumpKnownBytes(gameBase, pjoin(g_dllDir, "OStimGTA_signature_bytes.txt"), &skel::skelLog);
     }
 
     // 3. Install persistent reload-safe IAT keyboard filter
@@ -3313,7 +3328,7 @@ static void scriptMain() {
     // 4. Configure .oanim LRU cache
     g_animCache.setBaseDirs(g_gameDir, g_dllDir);
     if (!g_cfg.dataDir.empty()) {
-        g_animCache.addSearchDir(g_cfg.dataDir + "\\animations");
+        g_animCache.addSearchDir(pjoin(g_cfg.dataDir, "animations"));
     }
 
     // 5. Load OStim scene graph, actions, translations & animation manifest
@@ -3323,33 +3338,33 @@ static void scriptMain() {
     // 5b. Load OStim facial expressions (needs the graph's action aliases)
     if (!g_cfg.dataDir.empty()) {
         g_exprLib.load(
-            g_cfg.dataDir + "\\data\\facial expressions",
+            pjoin(g_cfg.dataDir, "data/facial expressions"),
             [](const std::string& t) { const ActionDef* ad = g_graph.findAction(t); return ad ? ad->id : t; },
             [](const std::string& msg) { logf("%s", msg.c_str()); });
     }
 
     // 5c. Baked hand contacts (optional)
     if (!g_cfg.dataDir.empty()) {
-        const bool ok = contacts::load(g_cfg.dataDir + "\\data\\contact_tracks.bin");
+        const bool ok = contacts::load(pjoin(g_cfg.dataDir, "data/contact_tracks.bin"));
         logf("Contact tracks: %s", ok ? "loaded" : "not available, hands use per-frame detection only");
     }
 
     // 6. Load persistent per-(combo, scene, actor) alignment database & appearance presets
-    g_alignPath = (!g_cfg.dataDir.empty() ? (g_cfg.dataDir + "\\alignment.json")
-                                          : (g_dllDir + "\\OStimGTA_alignment.json"));
+    g_alignPath = (!g_cfg.dataDir.empty() ? pjoin(g_cfg.dataDir, "alignment.json")
+                                          : pjoin(g_dllDir, "OStimGTA_alignment.json"));
     g_alignDB.load(g_alignPath);
 
-    const std::string presetsPath = (!g_cfg.dataDir.empty() ? (g_cfg.dataDir + "\\appearance_presets.ini")
-                                                            : (g_dllDir + "\\appearance_presets.ini"));
+    const std::string presetsPath = (!g_cfg.dataDir.empty() ? pjoin(g_cfg.dataDir, "appearance_presets.ini")
+                                                            : pjoin(g_dllDir, "appearance_presets.ini"));
     g_appearancePresets.loadPresets(presetsPath);
 
-    const std::string savedCharsPath = (!g_cfg.dataDir.empty() ? (g_cfg.dataDir + "\\saved_characters.ini")
-                                                               : (g_dllDir + "\\saved_characters.ini"));
+    const std::string savedCharsPath = (!g_cfg.dataDir.empty() ? pjoin(g_cfg.dataDir, "saved_characters.ini")
+                                                               : pjoin(g_dllDir, "saved_characters.ini"));
     g_savedChars.load(savedCharsPath);
 
     // 6b. Detect VicePeds custom imported characters (carrier-garment protection + Actors Menu)
-    const std::string vpGendersPath = (!g_cfg.dataDir.empty() ? (g_cfg.dataDir + "\\vicepeds_genders.ini")
-                                                              : (g_dllDir + "\\vicepeds_genders.ini"));
+    const std::string vpGendersPath = (!g_cfg.dataDir.empty() ? pjoin(g_cfg.dataDir, "vicepeds_genders.ini")
+                                                              : pjoin(g_dllDir, "vicepeds_genders.ini"));
     vicepeds::loadGenderOverrides(vpGendersPath);
     if (vicepeds::reload(g_dllDir, g_gameDir)) {
         logf("VicePeds detected: loaded=%zu adultMenu=%zu jasonReplaced=%d luciaReplaced=%d",
@@ -3834,8 +3849,36 @@ static void uiScriptMain() {
 }  // namespace
 
 // ============================================================================
-//  DLL Entry Point (Reload-Safe for ViceHook Insert Reload!)
+//  Entry Points (Windows DllMain / PengVIn Native Linux attach & detach)
 // ============================================================================
+#ifdef OSTIM_PENGVIN
+extern "C" void ostim_pengvin_attach(void* modHandle) {
+    HMODULE hModule = static_cast<HMODULE>(modHandle);
+    g_module = hModule;
+    g_stopping.store(false, std::memory_order_relaxed);
+    scriptRegister(hModule, scriptMain);
+    scriptRegister(hModule, uiScriptMain);
+    keyboardHandlerRegister(onKey);
+}
+
+extern "C" void ostim_pengvin_detach(void* modHandle, bool processTerminating) {
+    HMODULE hModule = static_cast<HMODULE>(modHandle);
+    g_stopping.store(true, std::memory_order_release);
+    SetEnvironmentVariableA("__OSTIMGTA_MENU_OPEN", "0");
+    SetEnvironmentVariableA("__OSTIMGTA_SCENE_ACTIVE", "0");
+    ostim::cloth::shutdown(ostim::skel::g_base, processTerminating);
+    ostim::hair_fix::shutdown(ostim::skel::g_base, processTerminating);
+    ostim::smh::shutdown(ostim::skel::g_base, processTerminating);
+    ostim::skel::shutdown(processTerminating);
+    ostim::face_driver::resetHardForUnload();
+    ostim::hooks::kb_filter::uninstall(!processTerminating);
+    ostim::shutdownUndresser(processTerminating);
+    if (!processTerminating) {
+        keyboardHandlerUnregister(onKey);
+        scriptUnregister(hModule);
+    }
+}
+#else
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
@@ -3871,3 +3914,4 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
     }
     return TRUE;
 }
+#endif

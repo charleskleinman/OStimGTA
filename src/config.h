@@ -432,11 +432,22 @@ struct OStimConfig {
 
     // Resolves effective dataDir with automatic dev-tree fallback
     void resolveDataDir(const std::string& dllDir, const std::string& gameDir = {}) {
-        auto stripSlash = [](std::string p) {
+        auto normSep = [](std::string p) {
+#ifdef OSTIM_PENGVIN
+            for (char& c : p) if (c == '\\') c = '/';
+#endif
+            return p;
+        };
+        auto stripSlash = [&](std::string p) {
+            p = normSep(std::move(p));
             while (p.size() > 3 && (p.back() == '\\' || p.back() == '/')) p.pop_back();
             return p;
         };
-
+#ifdef OSTIM_PENGVIN
+        const char sep = '/';
+#else
+        const char sep = '\\';
+#endif
         if (!configuredDataDir.empty()) {
             const std::string cand = stripSlash(configuredDataDir);
             if (isValidDataDir(cand)) {
@@ -445,19 +456,27 @@ struct OStimConfig {
             }
         }
 
-        const std::string dllCand = dllDir.empty() ? std::string() : stripSlash(dllDir + "\\OStimGTA");
+        const std::string dllCand = dllDir.empty() ? std::string() : stripSlash(dllDir + sep + "OStimGTA");
         if (isValidDataDir(dllCand)) {
             dataDir = dllCand;
             return;
         }
+#ifdef OSTIM_PENGVIN
+        // PengVIn mod folders may place animations/, data/, icons/ directly alongside libostimgta.so.
+        const std::string directModCand = stripSlash(dllDir);
+        if (!directModCand.empty() && isValidDataDir(directModCand)) {
+            dataDir = directModCand;
+            return;
+        }
+#endif
 
         if (!gameDir.empty()) {
-            const std::string modsCand = stripSlash(gameDir + "\\mods\\OStimGTA");
+            const std::string modsCand = stripSlash(gameDir + sep + "mods" + sep + "OStimGTA");
             if (isValidDataDir(modsCand)) {
                 dataDir = modsCand;
                 return;
             }
-            const std::string gameCand = stripSlash(gameDir + "\\OStimGTA");
+            const std::string gameCand = stripSlash(gameDir + sep + "OStimGTA");
             if (isValidDataDir(gameCand)) {
                 dataDir = gameCand;
                 return;
@@ -474,7 +493,11 @@ struct OStimConfig {
 
     // Loads OStimGTA.ini from <dllDir>\OStimGTA.ini, auto-creating it on first run.
     bool loadFromIni(const std::string& dllDir, const std::string& gameDir = {}) {
+#ifdef OSTIM_PENGVIN
+        iniPath = dllDir.empty() ? "OStimGTA.ini" : (dllDir + "/OStimGTA.ini");
+#else
         iniPath = dllDir.empty() ? "OStimGTA.ini" : (dllDir + "\\OStimGTA.ini");
+#endif
 
         std::ifstream f(iniPath);
         if (!f.is_open()) {

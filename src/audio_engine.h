@@ -27,6 +27,8 @@
 
 namespace ostim {
 
+#ifndef OSTIM_PENGVIN
+
 class AudioEngine {
 public:
     static constexpr int         kMaxVoices         = 16;
@@ -703,5 +705,245 @@ private:
     bool                                                   ready_          = false;
     uint32_t                                               rngState_       = 0x6D2B79F5u;
 };
+
+#else  // defined(OSTIM_PENGVIN)
+
+// Native PengVIn spatial 3D WAV engine backed by host->audio.spatial_* (zero external libs).
+class AudioEngine {
+public:
+    static constexpr int kMaxVoices = 16;
+
+    AudioEngine() = default;
+    ~AudioEngine() = default;
+    AudioEngine(const AudioEngine&) = delete;
+    AudioEngine& operator=(const AudioEngine&) = delete;
+
+    bool init(const std::string& baseDirUtf8) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        stopAllLocked();
+        categories_.clear();
+        lastPlayedIdx_.clear();
+        totalClips_ = 0;
+
+        std::string soundsRoot = ostim::pv::normPath(baseDirUtf8);
+        while (!soundsRoot.empty() && soundsRoot.back() == '/') soundsRoot.pop_back();
+        if (soundsRoot.size() < 7 ||
+            _stricmp(soundsRoot.c_str() + soundsRoot.size() - 7, "/sounds") != 0) {
+            soundsRoot += "/sounds";
+        }
+
+        loadCategoryLocked("moan_f",    soundsRoot + "/actor/moan/female");
+        loadCategoryLocked("moan_m",    soundsRoot + "/actor/moan/male");
+        loadCategoryLocked("climax_f",  soundsRoot + "/actor/climax/female");
+        loadCategoryLocked("climax_m",  soundsRoot + "/actor/climax/male");
+        loadCategoryLocked("thrust",    soundsRoot + "/effects/thrust");
+        loadCategoryLocked("suck",      soundsRoot + "/effects/suck");
+        loadCategoryLocked("suck_stop", soundsRoot + "/effects/suck_stop");
+        loadCategoryLocked("spank",     soundsRoot + "/effects/spank");
+        loadCategoryLocked("hj",        soundsRoot + "/effects/HJ");
+
+        rngState_ = static_cast<uint32_t>(GetTickCount64() & 0xFFFFFFFFULL) | 1u;
+        ready_    = true;
+        return true;
+    }
+
+    bool init(const std::wstring& baseDir) {
+        char buf[MAX_PATH] = {};
+        if (!baseDir.empty()) {
+            WideCharToMultiByte(CP_UTF8, 0, baseDir.c_str(), -1, buf, sizeof(buf), nullptr, nullptr);
+        }
+        return init(std::string(buf));
+    }
+
+    void shutdown(bool /*processTerminating*/ = false) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        stopAllLocked();
+        ready_ = false;
+        categories_.clear();
+        lastPlayedIdx_.clear();
+        totalClips_ = 0;
+    }
+
+    void setVolume(float vol)     { std::lock_guard<std::mutex> lk(mtx_); volume_     = std::clamp(vol, 0.0f, 1.0f); }
+    float getVolume() const       { std::lock_guard<std::mutex> lk(mtx_); return volume_; }
+    void setMoanVolume(float vol) { std::lock_guard<std::mutex> lk(mtx_); moanVolume_ = std::clamp(vol, 0.0f, 1.0f); }
+    float getMoanVolume() const   { std::lock_guard<std::mutex> lk(mtx_); return moanVolume_; }
+    void setSfxVolume(float vol)  { std::lock_guard<std::mutex> lk(mtx_); sfxVolume_  = std::clamp(vol, 0.0f, 1.0f); }
+    float getSfxVolume() const    { std::lock_guard<std::mutex> lk(mtx_); return sfxVolume_; }
+    void setMuted(bool muted)     { std::lock_guard<std::mutex> lk(mtx_); muted_      = muted; }
+    bool isMuted() const          { std::lock_guard<std::mutex> lk(mtx_); return muted_; }
+    bool isReady() const          { std::lock_guard<std::mutex> lk(mtx_); return ready_; }
+    size_t totalClipsLoaded() const { std::lock_guard<std::mutex> lk(mtx_); return totalClips_; }
+
+    void stopAll() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        stopAllLocked();
+    }
+    void stop() { stopAll(); }
+
+    bool playCategory(const std::string& cat,
+                      Vector3 soundPos,
+                      Vector3 camPos,
+                      float camYawRad,
+                      float pitchScale = 1.0f) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!ready_ || muted_ || volume_ <= 0.001f) return false;
+
+        const bool  isVocal = (cat.rfind("moan", 0) == 0 || cat.rfind("climax", 0) == 0);
+        const float catVol  = isVocal ? moanVolume_ : sfxVolume_;
+        const float effVol  = std::clamp(volume_ * catVol, 0.0f, 1.0f);
+        if (effVol <= 0.001f) return false;
+
+        auto it = categories_.find(cat);
+        if (it == categories_.end() || it->second.empty()) return false;
+        const auto& clips = it->second;
+
+        size_t idx = nextRand() % clips.size();
+        auto lastIt = lastPlayedIdx_.find(cat);
+        if (clips.size() > 1 && lastIt != lastPlayedIdx_.end() && lastIt->second == idx) {
+            idx = (idx + 1 + (nextRand() % (clips.size() - 1))) % clips.size();
+        }
+        lastPlayedIdx_[cat] = idx;
+        const WavClip& clip = clips[idx];
+        if (clip.samples.empty()) return false;
+
+        pv_audio_set_listener(camPos.x, camPos.y, camPos.z, camYawRad);
+        const float clampedPitch = std::clamp(std::isfinite(pitchScale) ? pitchScale : 1.0f, 0.5f, 2.0f);
+        const uint32_t effRate   = std::max<uint32_t>(8000u, static_cast<uint32_t>(clip.sampleRate * clampedPitch + 0.5f));
+        const uint32_t voice     = pv_audio_play_spatial(
+            clip.samples.data(), clip.samples.size(), effRate, clip.channels,
+            soundPos.x, soundPos.y, soundPos.z, 1.25f, 28.0f, effVol);
+        if (voice == 0) return false;
+
+        if (activeVoices_.size() >= kMaxVoices) {
+            pv_audio_stop_voice(activeVoices_.front());
+            activeVoices_.erase(activeVoices_.begin());
+        }
+        activeVoices_.push_back(voice);
+        return true;
+    }
+
+private:
+    struct WavClip {
+        uint32_t           sampleRate = 44100;
+        uint16_t           channels   = 1;
+        std::vector<float> samples;
+    };
+
+    static bool loadWavFile(const std::string& path, WavClip& out) {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f.is_open()) return false;
+        const std::streamsize fileSize = f.tellg();
+        if (fileSize < 44 || fileSize > 32 * 1024 * 1024) return false;
+        f.seekg(0, std::ios::beg);
+        std::vector<uint8_t> buf(static_cast<size_t>(fileSize));
+        if (!f.read(reinterpret_cast<char*>(buf.data()), fileSize)) return false;
+
+        if (std::memcmp(buf.data(), "RIFF", 4) != 0 || std::memcmp(buf.data() + 8, "WAVE", 4) != 0) {
+            return false;
+        }
+        uint16_t audioFmt = 0, channels = 0, bitsPerSample = 0;
+        uint32_t sampleRate = 0;
+        const uint8_t* dataPtr = nullptr;
+        uint32_t       dataLen = 0;
+
+        size_t pos = 12;
+        while (pos + 8 <= buf.size()) {
+            const uint8_t* hdr = buf.data() + pos;
+            uint32_t chunkSize = 0;
+            std::memcpy(&chunkSize, hdr + 4, 4);
+            pos += 8;
+            if (pos + chunkSize > buf.size()) break;
+
+            if (std::memcmp(hdr, "fmt ", 4) == 0 && chunkSize >= 16) {
+                std::memcpy(&audioFmt,      buf.data() + pos + 0, 2);
+                std::memcpy(&channels,      buf.data() + pos + 2, 2);
+                std::memcpy(&sampleRate,    buf.data() + pos + 4, 4);
+                std::memcpy(&bitsPerSample, buf.data() + pos + 14, 2);
+            } else if (std::memcmp(hdr, "data", 4) == 0) {
+                dataPtr = buf.data() + pos;
+                dataLen = chunkSize;
+            }
+            pos += chunkSize + (chunkSize & 1u);
+        }
+        if (!dataPtr || dataLen == 0 || channels == 0 || channels > 2 || sampleRate < 8000) {
+            return false;
+        }
+
+        out.sampleRate = sampleRate;
+        out.channels   = channels;
+        out.samples.clear();
+
+        if (audioFmt == 1 && bitsPerSample == 16) {
+            const size_t n = dataLen / 2;
+            out.samples.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                int16_t s = 0;
+                std::memcpy(&s, dataPtr + i * 2, 2);
+                out.samples[i] = static_cast<float>(s) / 32768.0f;
+            }
+            return !out.samples.empty();
+        }
+        if (audioFmt == 1 && bitsPerSample == 8) {
+            out.samples.resize(dataLen);
+            for (size_t i = 0; i < dataLen; ++i) {
+                out.samples[i] = (static_cast<float>(dataPtr[i]) - 128.0f) / 128.0f;
+            }
+            return !out.samples.empty();
+        }
+        if (audioFmt == 3 && bitsPerSample == 32) {
+            const size_t n = dataLen / 4;
+            out.samples.resize(n);
+            std::memcpy(out.samples.data(), dataPtr, n * sizeof(float));
+            return !out.samples.empty();
+        }
+        return false;
+    }
+
+    void loadCategoryLocked(const std::string& cat, const std::string& dirPath) {
+        WIN32_FIND_DATAA fd{};
+        const std::string pattern = dirPath + "/*.wav";
+        HANDLE h = FindFirstFileA(pattern.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        auto& vec = categories_[cat];
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            WavClip clip{};
+            if (loadWavFile(dirPath + "/" + fd.cFileName, clip)) {
+                vec.push_back(std::move(clip));
+                ++totalClips_;
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+
+    void stopAllLocked() {
+        for (uint32_t v : activeVoices_) {
+            pv_audio_stop_voice(v);
+        }
+        activeVoices_.clear();
+    }
+
+    uint32_t nextRand() {
+        rngState_ ^= rngState_ << 13;
+        rngState_ ^= rngState_ >> 17;
+        rngState_ ^= rngState_ << 5;
+        return rngState_;
+    }
+
+    mutable std::mutex                                    mtx_;
+    std::unordered_map<std::string, std::vector<WavClip>> categories_;
+    std::unordered_map<std::string, size_t>               lastPlayedIdx_;
+    std::vector<uint32_t>                                 activeVoices_;
+    size_t                                                totalClips_ = 0;
+    float                                                 volume_     = 0.85f;
+    float                                                 moanVolume_ = 1.0f;
+    float                                                 sfxVolume_  = 1.0f;
+    bool                                                  muted_      = false;
+    bool                                                  ready_      = false;
+    uint32_t                                              rngState_   = 0x6D2B79F5u;
+};
+
+#endif  // OSTIM_PENGVIN
 
 }  // namespace ostim
