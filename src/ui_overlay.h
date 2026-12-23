@@ -167,7 +167,7 @@ struct ActorHudView {
     bool             isUndressed = false;
     FemaleAppearance femaleApp{};
     MaleAppearance   maleApp{};
-    float            bodyMorphs[12] = {};
+    float            bodyMorphs[kBodyMorphChannelCount] = {};
 };
 
 struct NavItemView {
@@ -307,6 +307,7 @@ struct UiViewState {
     bool                          rememberAppearance = false;
     FemaleAppearance              defaultFemale{};
     MaleAppearance                defaultMale{};
+    float                         playerBodyMorphs[kBodyMorphChannelCount] = {};
     std::vector<AppearancePreset> appearancePresets;
 
     // Scene Characters & Saved 1:1 Characters state
@@ -349,7 +350,6 @@ enum class UiCommandType : uint8_t {
     START_2P_SCENE,
     START_3P_SCENE,
     START_1P_SOLO,
-    START_PHOTO_SCENE,
     START_CAST_PRESET,          // intValue = castPresetIdx (starts scene directly from saved cast preset)
     END_SCENE,
     NAVIGATE_SCENE,         // strArg = destination sceneId
@@ -694,11 +694,22 @@ public:
         return allUiHiddenAtomic_.load(std::memory_order_relaxed);
     }
 
+    bool isBlindSceneNavActive() const {
+        std::lock_guard<std::mutex> lk(stateMtx_);
+        return allUiHidden_ && view_.sceneActive;
+    }
+
     bool toggleAllUiHidden() {
         std::lock_guard<std::mutex> lk(stateMtx_);
         allUiHidden_ = !allUiHidden_;
         allUiHiddenAtomic_.store(allUiHidden_, std::memory_order_relaxed);
         return allUiHidden_;
+    }
+
+    void setAllUiHidden(bool hidden) {
+        std::lock_guard<std::mutex> lk(stateMtx_);
+        allUiHidden_ = hidden;
+        allUiHiddenAtomic_.store(hidden, std::memory_order_relaxed);
     }
 
     bool wantsKeyboardBlock() const {
@@ -751,6 +762,44 @@ public:
         } else if (panel_ == UiPanel::NONE && view_.sceneActive && view_.hudVisible) {
             panel_ = UiPanel::HUD_ONLY;
         }
+    }
+
+    // Blind scene-transition navigation while Master Hide-All-UI is active during a scene.
+    // Walks strictly over view_.navItems (Up/Down/Enter/Space/Gamepad) so the user can switch
+    // scenes blindly without ever hitting quick-actions (Settings / End Scene) by mistake.
+    bool handleBlindSceneKey(DWORD vk, bool isUp) {
+        if (isUp) return false;
+        std::lock_guard<std::mutex> lk(stateMtx_);
+        if (!allUiHidden_ || !view_.sceneActive) return false;
+
+        const bool isNavUp   = (vk == VK_UP     || vk == VK_GAMEPAD_DPAD_UP);
+        const bool isNavDown = (vk == VK_DOWN   || vk == VK_GAMEPAD_DPAD_DOWN);
+        const bool isSelect  = (vk == VK_RETURN || vk == VK_SPACE || vk == VK_GAMEPAD_A);
+        if (!isNavUp && !isNavDown && !isSelect) return false;
+
+        const int navCount = static_cast<int>(view_.navItems.size());
+        if (navCount <= 0) return true;
+
+        if (cursor_ < 0 || cursor_ >= navCount) {
+            cursor_ = 0;
+            scroll_ = 0;
+        }
+        stepCursor(cursor_, scroll_, navCount, isNavUp, isNavDown);
+        if (isSelect && cursor_ >= 0 && cursor_ < navCount) {
+            const NavItemView& nav = view_.navItems[static_cast<size_t>(cursor_)];
+            if (isBackNavItem(nav)) {
+                preferBackNavOnNextScene_ = true;
+                lastBackNavIcon_          = nav.iconPath;
+            } else {
+                preferBackNavOnNextScene_ = false;
+                lastBackNavIcon_.clear();
+            }
+            UiCommand cmd;
+            cmd.type   = UiCommandType::NAVIGATE_SCENE;
+            cmd.strArg = nav.destinationId;
+            pushCommand(std::move(cmd));
+        }
+        return true;
     }
 
     // Handles navigation keys when a menu panel is open (Up/Down/Left/Right/Enter/Backspace/Esc).
@@ -1245,12 +1294,72 @@ private:
         return s;
     }
 
-    // Computes aspect-correct width for a square icon of fixed normalized height (prevents row overflow on 16:9 / 21:9 / 32:9).
-    static float iconWidthForHeight(float targetH) {
+    // Returns the game window's actual client aspect ratio (so icons & logo stay 1:1 square
+    // even when the game runs at 16:9 on a 21:9/32:9 monitor).
+    static float getViewportAspect() {
+        static HWND s_cachedHwnd = nullptr;
+        static DWORD s_lastCheckTick = 0;
+        const DWORD now = GetTickCount();
+        if (!s_cachedHwnd || !IsWindow(s_cachedHwnd) || (now - s_lastCheckTick) > 2000) {
+            s_lastCheckTick = now;
+            const DWORD myPid = GetCurrentProcessId();
+            HWND fg = GetForegroundWindow();
+            DWORD fgPid = 0;
+            if (fg && GetWindowThreadProcessId(fg, &fgPid) && fgPid == myPid) {
+                RECT r{};
+                if (GetClientRect(fg, &r) && (r.right - r.left) >= 320 && (r.bottom - r.top) >= 200) {
+                    s_cachedHwnd = fg;
+                }
+            }
+            if (!s_cachedHwnd || !IsWindow(s_cachedHwnd)) {
+                struct FindCtx { DWORD pid; HWND best; long bestArea; };
+                FindCtx ctx{ myPid, nullptr, 0 };
+                EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+                    auto* c = reinterpret_cast<FindCtx*>(lp);
+                    if (!IsWindowVisible(h)) return TRUE;
+                    DWORD p = 0;
+                    GetWindowThreadProcessId(h, &p);
+                    if (p != c->pid) return TRUE;
+                    RECT r{};
+                    if (GetClientRect(h, &r)) {
+                        const long w = r.right - r.left;
+                        const long ht = r.bottom - r.top;
+                        if (w >= 320 && ht >= 200 && (w * ht) > c->bestArea) {
+                            c->best = h;
+                            c->bestArea = w * ht;
+                        }
+                    }
+                    return TRUE;
+                }, reinterpret_cast<LPARAM>(&ctx));
+                if (ctx.best) s_cachedHwnd = ctx.best;
+            }
+        }
+        if (s_cachedHwnd && IsWindow(s_cachedHwnd)) {
+            RECT r{};
+            if (GetClientRect(s_cachedHwnd, &r)) {
+                const int w = r.right - r.left;
+                const int h = r.bottom - r.top;
+                if (w >= 320 && h >= 200) {
+                    return static_cast<float>(w) / static_cast<float>(h);
+                }
+            }
+        }
         const int cx = GetSystemMetrics(SM_CXSCREEN);
         const int cy = GetSystemMetrics(SM_CYSCREEN);
-        const float aspect = (cx > 0 && cy > 0) ? (static_cast<float>(cx) / static_cast<float>(cy)) : (16.0f / 9.0f);
-        return targetH / std::clamp(aspect, 1.0f, 4.0f);
+        return (cx > 0 && cy > 0) ? (static_cast<float>(cx) / static_cast<float>(cy)) : (16.0f / 9.0f);
+    }
+
+    // Computes aspect-correct width for a square icon of fixed normalized height (prevents squishing on 16:9 / 21:9 / 32:9).
+    static float iconWidthForHeight(float targetH) {
+        return targetH / std::clamp(getViewportAspect(), 1.0f, 4.0f);
+    }
+
+    // Estimates how many UTF-8 codepoints fit in `availW` (normalized X) at `fontSize` (normalized Y).
+    static size_t maxCharsForWidth(float availW, float fontSize, size_t minChars = 8) {
+        const float charW = iconWidthForHeight(fontSize) * 0.52f;
+        if (charW <= 1e-5f || availW <= 0.0f) return minChars;
+        const int n = static_cast<int>(availW / charW);
+        return static_cast<size_t>(std::clamp(n, static_cast<int>(minChars), 200));
     }
 
     // Converts a 16:9-reference normalized X width to the current screen's aspect ratio
@@ -1586,7 +1695,7 @@ private:
 
     // ---- Input Handlers (called with stateMtx_ held) ----
     void handleStartMenuInputLocked(bool up, bool down, bool left, bool right, bool select) {
-        constexpr int kCount = 12;
+        constexpr int kCount = 11;
         stepCursor(cursor_, scroll_, kCount, up, down);
 
         if (cursor_ == 0) {  // Cast Preset selector & quick-start (at the very top)
@@ -1618,28 +1727,25 @@ private:
                 pushCommand({UiCommandType::START_1P_SOLO});
                 break;
             case 4:
-                pushCommand({UiCommandType::START_PHOTO_SCENE});
-                break;
-            case 5:
                 setPanelLocked(UiPanel::SEARCH_MENU);
                 break;
-            case 6:
+            case 5:
                 pushCommand({UiCommandType::SCAN_FURNITURE});
                 setPanelLocked(UiPanel::FURNITURE_MENU);
                 break;
-            case 7:
+            case 6:
                 setPanelLocked(UiPanel::APPEARANCE_MENU);
                 break;
-            case 8:
+            case 7:
                 setPanelLocked(UiPanel::ACTORS_MENU);
                 break;
-            case 9:
+            case 8:
                 setPanelLocked(UiPanel::SETTINGS_MENU);
                 break;
-            case 10:
+            case 9:
                 setPanelLocked(UiPanel::KEYBINDS_MENU);
                 break;
-            case 11:
+            case 10:
                 pushCommand({UiCommandType::DUMP_SKELETON});
                 break;
             default:
@@ -2372,33 +2478,92 @@ private:
         }
     }
 
-    // ---- BODY_MORPH_MENU (Advanced Appearance: Basic + Advanced Body Morphs) ----
+    // ---- BODY_MORPH_MENU (Advanced Appearance: Basic + All 36 Native Body Morphs) ----
     struct BodyMorphRowDesc {
-        int         channelIdx;  // 0..11 (kFatChannels index), or -1 for Reset
+        int         channelIdx;  // 0..35 (kBodyMorphChannels index), or -1 for Reset
         const char* labelRu;
         const char* labelEn;
     };
 
-    static constexpr int kBodyMorphBasicCount = 5;
-    static constexpr int kBodyMorphTotalRows  = 13;  // 5 basic + 7 advanced + 1 reset
+    static constexpr int kBodyMorphTotalRows    = 38;  // 36 native controls + 1 direct breast lift + 1 reset
+    static constexpr int kBodyMorphSectionCount = 8;
+    static constexpr int kBodyMorphSections[kBodyMorphSectionCount] = {
+        0,   // Базовые (7)
+        7,   // Грудь — продвин. (6)
+        13,  // Таз и ягодицы (5)
+        18,  // Живот и талия (3)
+        21,  // Ноги (4)
+        25,  // Руки и плечи (8)
+        33,  // Спина и шея (4)
+        37,  // Сброс (1)
+    };
+
+    static const char* bodyMorphSectionName(int rowIdx, bool ru) {
+        if (rowIdx < 7)  return ru ? "Базовые"           : "Basic";
+        if (rowIdx < 13) return ru ? "Грудь (продвин.)"  : "Breasts (Adv.)";
+        if (rowIdx < 18) return ru ? "Таз и ягодицы"     : "Hips & Butt";
+        if (rowIdx < 21) return ru ? "Живот и талия"     : "Belly & Waist";
+        if (rowIdx < 25) return ru ? "Ноги"              : "Legs";
+        if (rowIdx < 33) return ru ? "Руки и плечи"      : "Arms & Shoulders";
+        if (rowIdx < 37) return ru ? "Спина и шея"       : "Back & Neck";
+        return ru ? "Сброс" : "Reset";
+    }
+
+    static bool isBodyMorphSectionStart(int rowIdx) {
+        for (int s = 1; s < kBodyMorphSectionCount; ++s) {
+            if (kBodyMorphSections[s] == rowIdx) return true;
+        }
+        return false;
+    }
 
     static const BodyMorphRowDesc* bodyMorphRows() {
         static constexpr BodyMorphRowDesc kRows[kBodyMorphTotalRows] = {
-            // Top group: Basic settings (Базовые настройки)
-            {0,  "Грудь",           "Chest / Breasts"},
-            {3,  "Таз / Бёдра",     "Hips / Pelvis"},
-            {4,  "Ягодицы",         "Butt / Glutes"},
-            {2,  "Талия (бока)",    "Waist"},
-            {1,  "Живот",           "Belly"},
-            // Bottom group: Advanced settings (Продвинутые настройки)
-            {5,  "Бёдра (ноги)",    "Thighs"},
-            {6,  "Икры",            "Calves"},
-            {7,  "Плечи",           "Shoulders"},
-            {8,  "Верх рук",        "Upper Arms"},
-            {9,  "Предплечья",      "Forearms"},
-            {10, "Спина",           "Back"},
-            {11, "Шея",             "Neck"},
-            {-1, "Сбросить форму",  "Reset Body Morphs"},
+            // 0..6: Базовые настройки (Basic)
+            {0,  "Размер груди",           "Breast Size"},
+            {1,  "Высота посадки груди",   "Breast Height"},
+            {kBreastLiftChannelIdx, "Подтяжка груди (лифт)", "Breast Lift (Perky)"},
+            {13, "Ширина таза / бёдер",    "Hip Width"},
+            {17, "Размер ягодиц",          "Butt Size"},
+            {11, "Талия (бока)",           "Waist / Love Handles"},
+            {8,  "Живот",                  "Belly Fat"},
+            // 6..11: Грудь — продвинутые (Breasts & Chest)
+            {2,  "Расстояние груди",       "Breast Spacing"},
+            {3,  "Округлость груди",       "Breast Roundness"},
+            {4,  "Ложбинка (декольте)",    "Cleavage"},
+            {5,  "Высота грудной клетки",  "Chest Height"},
+            {6,  "Жир грудной клетки",     "Chest Fat"},
+            {7,  "Мышцы груди",            "Chest Muscle"},
+            // 12..16: Таз и ягодицы (Hips & Butt)
+            {14, "Высота бёдер",           "Hip Height"},
+            {15, "Жир таза / бёдер",       "Hip Fat"},
+            {16, "Мышцы таза",             "Hip Muscle"},
+            {18, "Жир ягодиц",             "Butt Fat"},
+            {19, "Мышцы ягодиц",           "Butt Muscle"},
+            // 17..19: Живот и талия (Belly & Waist)
+            {10, "Округлость живота",      "Belly Roundness"},
+            {9,  "Пресс (мышцы живота)",   "Belly Muscle"},
+            {12, "Мышцы боков",            "Love Handles Muscle"},
+            // 20..23: Ноги (Legs)
+            {20, "Жир бёдер (ног)",        "Thigh Fat"},
+            {21, "Мышцы бёдер (ног)",      "Thigh Muscle"},
+            {22, "Жир икр",                "Calf Fat"},
+            {23, "Мышцы икр",              "Calf Muscle"},
+            // 24..31: Руки и плечи (Arms & Shoulders)
+            {24, "Жир плеч",               "Shoulder Fat"},
+            {25, "Мышцы плеч",             "Shoulder Muscle"},
+            {26, "Жир верха рук",          "Upper Arm Fat"},
+            {27, "Мышцы верха рук",        "Upper Arm Muscle"},
+            {28, "Бицепс",                 "Biceps"},
+            {29, "Трицепс",                "Triceps"},
+            {30, "Жир предплечий",         "Forearm Fat"},
+            {31, "Мышцы предплечий",       "Forearm Muscle"},
+            // 32..35: Спина и шея (Back & Neck)
+            {32, "Жир спины",              "Back Fat"},
+            {33, "Мышцы спины",            "Back Muscle"},
+            {34, "Жир шеи",                "Neck Fat"},
+            {35, "Мышцы шеи",              "Neck Muscle"},
+            // 36: Сброс
+            {-1, "Сбросить форму",         "Reset Body Morphs"},
         };
         return kRows;
     }
@@ -2415,8 +2580,8 @@ private:
             return;
         }
 
-        const int secs[2] = {0, kBodyMorphBasicCount};
-        stepCursorSection(cursor_, scroll_, kBodyMorphTotalRows, up, down, shiftDown, secs, 2);
+        stepCursorSection(cursor_, scroll_, kBodyMorphTotalRows, up, down, shiftDown,
+                          kBodyMorphSections, kBodyMorphSectionCount);
 
         const int dir = right ? +1 : (left ? -1 : 0);
         if (dir == 0 && !select) return;
@@ -2424,13 +2589,14 @@ private:
 
         const int targetSlot = inScene ? appTargetIdx_ : -1;  // -1 = player ped outside scene
         const BodyMorphRowDesc& desc = bodyMorphRows()[cursor_];
+        float* targetMorphs = inScene
+            ? view_.actors[static_cast<size_t>(appTargetIdx_)].bodyMorphs
+            : view_.playerBodyMorphs;
 
         if (desc.channelIdx < 0) {
             if (select) {
-                if (inScene) {
-                    for (int i = 0; i < 12; ++i) {
-                        view_.actors[static_cast<size_t>(appTargetIdx_)].bodyMorphs[i] = 0.0f;
-                    }
+                for (int i = 0; i < kBodyMorphChannelCount; ++i) {
+                    targetMorphs[i] = 0.0f;
                 }
                 UiCommand cmd{};
                 cmd.type     = UiCommandType::SET_ACTOR_BODY_MORPH;
@@ -2444,16 +2610,12 @@ private:
 
         if (dir == 0) return;
         const float step = shiftDown ? 0.20f : 0.05f;
-        float curVal = 0.0f;
-        if (inScene) {
-            curVal = view_.actors[static_cast<size_t>(appTargetIdx_)].bodyMorphs[desc.channelIdx];
-        }
-        float nextVal = std::clamp(curVal + step * static_cast<float>(dir), -1.0f, 2.0f);
+        const float curVal = targetMorphs[desc.channelIdx];
+        float nextVal = std::clamp(curVal + step * static_cast<float>(dir), -2.0f, 2.0f);
         nextVal = std::round(nextVal * 20.0f) / 20.0f;
         if (std::fabs(nextVal) < 0.001f) nextVal = 0.0f;
-        if (inScene) {
-            view_.actors[static_cast<size_t>(appTargetIdx_)].bodyMorphs[desc.channelIdx] = nextVal;
-        }
+        targetMorphs[desc.channelIdx] = nextVal;
+
         UiCommand cmd{};
         cmd.type     = UiCommandType::SET_ACTOR_BODY_MORPH;
         cmd.intValue = targetSlot;
@@ -2823,7 +2985,8 @@ private:
         drawRect(x, y, w, 0.0032f, col::kAccentPink);
 
         // Scene title + speed badge
-        const std::string title = truncateUtf8(st.sceneTitle.empty() ? st.sceneId : st.sceneTitle, 22);
+        const size_t titleMaxChars = maxCharsForWidth(w - padX * 2.0f, 0.0142f, 12);
+        const std::string title = truncateUtf8(st.sceneTitle.empty() ? st.sceneId : st.sceneTitle, titleMaxChars);
         drawText(title.c_str(), x + padX, y + 0.007f, 0.0142f, col::kTextPrimary, 0);
 
         char metaBuf[128];
@@ -2889,10 +3052,12 @@ private:
                                         ? (a.isFemale ? col::kAccentPink : col::kAccentBlue)
                                         : actorAccentColor(a.slotIndex);
 
+            const size_t actorMaxChars = maxCharsForWidth(
+                w - padX * 2.0f - iconWidthForHeight(txtSize) * 5.2f - 0.006f, txtSize, 10);
             const std::string actorName = truncateUtf8(
                 a.label.empty()
                     ? (std::string(i18n::tr(i18n::Str::ActorLabel)) + " " + std::to_string(a.slotIndex))
-                    : a.label, 16);
+                    : a.label, actorMaxChars);
             drawText(actorName.c_str(), x + padX, ry + 0.0015f, txtSize, col::kTextPrimary, 0);
 
             char pctBuf[48];
@@ -3054,7 +3219,7 @@ private:
         constexpr float headerH = 0.056f;
         constexpr float rowH    = 0.036f;
         constexpr float footerH = 0.030f;
-        constexpr int   kRows   = 12;
+        constexpr int   kRows   = 11;
         constexpr float h       = headerH + kRows * rowH + footerH + 0.012f;
 
         drawFrameBox(x, y, w, h, col::kPanelBg, col::kBorder);
@@ -3122,7 +3287,6 @@ private:
             {tr(Str::Start2P),           npcHint,     st.hasNearestNpc ? col::kAccentGreen : col::kTextDim, "OStim/symbols/gender_mf"},
             {tr(Str::Start3P),           npc3pHint,   (st.nearbyAdultNpcCount >= 2) ? col::kAccentPurple : col::kTextDim, "OStim/symbols/gender_mff"},
             {tr(Str::Start1P),           "1P",        col::kAccentBlue,  "OStim/symbols/gender_f"},
-            {ru ? "Фото-сцена (4 актора)" : "Photo Shoot Scene (4P)", "4P • F6", col::kAccentPink, "OStim/symbols/gender_mff"},
             {tr(Str::StartCatalog),      catalogHint, col::kAccentPurple, ""},
             {tr(Str::StartFurniture),    furnHint,    col::kAccentAmber, "OStim/positional/squatting_f"},
             {tr(Str::StartAppearance),   "▸",         col::kAccentPink,  ""},
@@ -3184,8 +3348,9 @@ private:
 
         using i18n::Str;
         using i18n::tr;
+        const float titleAvailW = w - (0.010f + iconWidthForHeight(0.036f) + 0.008f) - 0.010f;
         const std::string title = truncateUtf8(st.sceneTitle.empty() ? st.sceneId : st.sceneTitle,
-                                               compactActive ? 24 : 36);
+                                               maxCharsForWidth(titleAvailW, 0.0185f, 12));
         char sub[160];
         std::snprintf(sub, sizeof(sub), "%s  •  S%d/%d (%.2fx)",
                       st.furnitureLabel.empty() ? tr(Str::OnGround) : st.furnitureLabel.c_str(),
@@ -4274,7 +4439,7 @@ private:
         drawText(tr(Str::AppFooter), x + 0.010f, fy + 0.007f, 0.0112f, col::kTextDim, 0);
     }
 
-    // 8b. BODY_MORPH_MENU (Advanced Body Proportions: Basic Group + Advanced Group)
+    // 8b. BODY_MORPH_MENU (Advanced Body Proportions: Basic Group + All Native Groups)
     void drawBodyMorphMenu(const UiViewState& st, int cursor, int scroll, int targetIdx) {
         using i18n::Str;
         using i18n::tr;
@@ -4283,7 +4448,7 @@ private:
         const int  targetCount = inScene ? static_cast<int>(st.actors.size()) : 1;
         const int  safeTarget  = std::clamp(targetIdx, 0, std::max(0, targetCount - 1));
 
-        float morphs[12] = {};
+        float morphs[kBodyMorphChannelCount] = {};
         std::string targetLabel;
         if (inScene) {
             const ActorHudView& a = st.actors[static_cast<size_t>(safeTarget)];
@@ -4295,6 +4460,7 @@ private:
                           a.label.empty() ? fallbackNm.c_str() : a.label.c_str());
             targetLabel = tbuf;
         } else {
+            std::memcpy(morphs, st.playerBodyMorphs, sizeof(morphs));
             targetLabel = ru ? "Игрок" : "Player";
         }
 
@@ -4309,33 +4475,36 @@ private:
         constexpr float sepGap   = 0.009f;
         constexpr float footerH  = 0.030f;
 
-        const int  visible    = std::min(kBodyMorphTotalRows, kMaxVisibleRows);
-        const bool hasDivider = (scroll < kBodyMorphBasicCount && (scroll + visible) > kBodyMorphBasicCount);
-        const float listH     = static_cast<float>(visible) * rowH + (hasDivider ? sepGap : 0.0f) + 0.012f;
-        const float h         = headerH + listH + footerH;
+        const int visible = std::min(kBodyMorphTotalRows - scroll, kMaxVisibleRows);
+        int dividerCount = 0;
+        for (int vi = 1; vi < visible; ++vi) {
+            if (isBodyMorphSectionStart(scroll + vi)) ++dividerCount;
+        }
+        const float listH = static_cast<float>(visible) * rowH + static_cast<float>(dividerCount) * sepGap + 0.012f;
+        const float h     = headerH + listH + footerH;
 
         drawFrameBox(x, y, w, h, col::kPanelBg, col::kBorder);
         char sub[160];
         std::snprintf(sub, sizeof(sub), "%s  •  %s",
                       targetLabel.c_str(),
-                      (cursor < kBodyMorphBasicCount)
-                          ? (ru ? "Базовые" : "Basic")
-                          : (ru ? "Продвинутые" : "Advanced"));
+                      bodyMorphSectionName(cursor, ru));
         drawPanelHeader(x, y, w, headerH,
                         ru ? "Продвинутая внешность" : "Advanced Appearance",
                         sub, col::kAccentPurple);
 
         const float listY = y + headerH + 0.006f;
+        float sepOff = 0.0f;
         for (int vi = 0; vi < visible; ++vi) {
             const int idx = scroll + vi;
             if (idx >= kBodyMorphTotalRows) break;
-            const float sepOff = (hasDivider && idx >= kBodyMorphBasicCount) ? sepGap : 0.0f;
+            if (vi > 0 && isBodyMorphSectionStart(idx)) {
+                sepOff += sepGap;
+                const float sepY = listY + static_cast<float>(vi) * rowH + sepOff - sepGap * 0.5f - 0.0007f;
+                drawRect(x + 0.010f, sepY, w - 0.020f, 0.0014f, col::kSeparator);
+            }
             const float ry = listY + static_cast<float>(vi) * rowH + sepOff;
             const bool sel = (idx == cursor);
 
-            if (hasDivider && idx == kBodyMorphBasicCount) {
-                drawRect(x + 0.010f, ry - sepGap * 0.5f - 0.0007f, w - 0.020f, 0.0014f, col::kSeparator);
-            }
             if (sel) {
                 drawRect(x + 0.006f, ry + 0.0015f, w - 0.016f, rowH - 0.003f, 0xA855F738u);
                 drawRect(x + 0.006f, ry + 0.0015f, 0.0032f, rowH - 0.003f, col::kAccentPurple);

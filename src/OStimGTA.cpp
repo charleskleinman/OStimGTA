@@ -1,4 +1,4 @@
-// src/OStimGTA.cpp — OStimGTA.asi (v2.1.5) for Grand Theft Auto VI (1.0.2.1 / VODKA / ViceHook)
+// src/OStimGTA.cpp — OStimGTA.asi (v5.0.0) for Grand Theft Auto VI (1.0.2.1 / VODKA / ViceHook)
 //
 // Architecture:
 //   - Fiber 1 (scriptMain): Config/Graph/Audio/Alignment loading, OStimThread simulation,
@@ -320,7 +320,8 @@ static void syncKbFilterMode() {
     g_appearanceMenuOpen.store(curPanel == ui::UiPanel::APPEARANCE_MENU, std::memory_order_relaxed);
     g_actorsMenuOpen.store(curPanel == ui::UiPanel::ACTORS_MENU, std::memory_order_relaxed);
     hooks::kb_filter::FilterMode mode = hooks::kb_filter::FilterMode::None;
-    if (menuOpen) {
+    const bool blindNav = g_ui.isBlindSceneNavActive();
+    if (menuOpen || blindNav) {
         mode = mode | hooks::kb_filter::FilterMode::MenuKeys;
     }
     if (textInput) {
@@ -2968,10 +2969,17 @@ static void processUiCommands() {
                 if (targetPed.valid() && nat::doesEntityExist(targetPed)) {
                     if (cmd.subArg < 0) {
                         resetBodyMorphs(targetPed, exprVec);
+                        if (cmd.intValue >= 0) skel::setActorBreastLift(cmd.intValue, 0.0f);
                         setBanner((i18n::getLang() == i18n::Lang::RU) ? "Форма тела сброшена" : "Body morphs reset",
                                   2200ULL, false);
                     } else {
                         setBodyMorphChannel(targetPed, cmd.subArg, cmd.floatArg, exprVec);
+                        if (cmd.intValue >= 0 && cmd.subArg == kBreastLiftChannelIdx) {
+                            skel::setActorBreastLift(cmd.intValue, cmd.floatArg);
+                        }
+                    }
+                    if (cmd.intValue >= 0 && cmd.subArg != kBreastLiftChannelIdx) {
+                        skel::requestSoftMorphRecapture(cmd.intValue);
                     }
                 }
                 publishUiViewState();
@@ -3235,6 +3243,9 @@ static void publishUiViewState() {
 
     const ThreadSnapshot snap = g_thread.getSnapshot();
     v.sceneActive = snap.active;
+    if (!snap.active) {
+        readBodyMorphs(nat::playerPedId(), v.playerBodyMorphs);
+    }
     if (snap.active) {
         v.sceneId         = snap.sceneId;
         v.sceneTitle      = snap.sceneName;
@@ -3268,6 +3279,7 @@ static void publishUiViewState() {
             hv.maleApp     = as.maleApp;
             if (i < g_thread.actors().size()) {
                 readBodyMorphs(g_thread.actors()[i].ped, hv.bodyMorphs);
+                skel::setActorBreastLift(static_cast<int>(i), hv.bodyMorphs[kBreastLiftChannelIdx]);
             }
             v.actors.push_back(std::move(hv));
 
@@ -3475,6 +3487,13 @@ static void onKey(DWORD key, WORD /*repeats*/, BYTE /*scanCode*/, BOOL /*isExten
     }
 
     if (isUpNow) return;
+
+    // ---- 1b. Blind scene-transition navigation while Hide-All-UI is active in a scene ----
+    if (!menuOpen && inScene && g_ui.isAllUiHidden()) {
+        if (g_ui.handleBlindSceneKey(key, false)) {
+            return;
+        }
+    }
 
     // ---- 2. Active Menu Navigation (Arrows / Enter / Backspace / Esc / Gamepad) ----
     if (menuOpen) {
@@ -3712,7 +3731,7 @@ static void scriptMain() {
     applyAllConfigToEngines();
 
     const auto& ls = g_graph.loadStats();
-    logf("OStimGTA v2.1.5 initialized: ver=%u base=0x%llX engineOk=%d kbFilter=%d dataDir='%s' "
+    logf("OStimGTA v5.0.0 initialized: ver=%u base=0x%llX engineOk=%d kbFilter=%d dataDir='%s' "
          "scenes=%zu(playable=%zu) actions=%zu anims=%zu(manifest=%zu disk=%zu missing=%zu) trans=%zu audio=%d(%zu wavs)",
          getGameVersion(),
          static_cast<unsigned long long>(gameBase),
@@ -4004,6 +4023,24 @@ static void scriptMain() {
                 logf("SmhFix: enabled=%d", on ? 1 : 0);
             }
             was = d;
+        }
+
+        // ---- 4d. Hold user-edited CrExpressions body morphs (keeps Lucia/Jason from reverting) ----
+        {
+            static ULONGLONG lastMorphHoldMs = 0;
+            if (nowMs - lastMorphHoldMs >= 100ULL) {
+                lastMorphHoldMs = nowMs;
+                if (g_thread.isActive()) {
+                    const auto& acts = g_thread.actors();
+                    for (size_t i = 0; i < acts.size(); ++i) {
+                        if (holdBodyMorphsForPed(acts[i].ped)) {
+                            skel::requestSoftMorphRecapture(static_cast<int>(i), 300ULL);
+                        }
+                    }
+                } else {
+                    holdBodyMorphsForPed(nat::playerPedId());
+                }
+            }
         }
 
         // ---- 5. Tick FreeCam / Normal-Mode Scene Zoom Camera ----

@@ -3283,19 +3283,66 @@ inline ActorFrameSync        g_frameSync[kMaxActors];
 
 struct SoftScaleDamper {
     std::atomic<uintptr_t> skelObj{0};
+    std::atomic<uint64_t>  morphRecaptureUntilMs{0};
     double                 lastSec = 0.0;
     bool                   init    = false;
+    uint8_t                hasMorphBase[ActorPoseSlot::kMaxSoftBones] = {};
     float                  qFilt[ActorPoseSlot::kMaxSoftBones][4] = {};
     float                  tFilt[ActorPoseSlot::kMaxSoftBones][3] = {};
     float                  sFilt[ActorPoseSlot::kMaxSoftBones][3] = {};
 };
 inline SoftScaleDamper       g_softScaleDamper[kMaxActors];
+inline std::atomic<float>    g_actorBreastLift[kMaxActors] = {};
+
+inline void setActorBreastLift(int actorIdx, float lift) {
+    if (actorIdx < 0 || actorIdx >= kMaxActors) return;
+    g_actorBreastLift[actorIdx].store(std::clamp(lift, -2.0f, 2.0f), std::memory_order_release);
+}
+
+inline void requestSoftMorphRecapture(int actorIdx, uint64_t durationMs = 500ULL) {
+    if (actorIdx < 0 || actorIdx >= kMaxActors) return;
+    g_softScaleDamper[actorIdx].morphRecaptureUntilMs.store(
+        GetTickCount64() + durationMs, std::memory_order_release);
+}
 
 inline void resetSoftDamperAll() {
     for (int i = 0; i < kMaxActors; ++i) {
         g_softScaleDamper[i].skelObj.store(0, std::memory_order_release);
+        g_softScaleDamper[i].morphRecaptureUntilMs.store(0, std::memory_order_release);
         g_softScaleDamper[i].init    = false;
         g_softScaleDamper[i].lastSec = 0.0;
+        std::memset(g_softScaleDamper[i].hasMorphBase, 0, sizeof(g_softScaleDamper[i].hasMorphBase));
+        g_actorBreastLift[i].store(0.0f, std::memory_order_release);
+    }
+}
+
+// Direct bone-level Breast Lift / Perkiness applied to SEC_L/R_Full_Breast (local frame: +X = Up, +Y = Outward,
+// -Z rotation pitches +Y upward toward +X). Runs after lockSoftTissueBones and before guardedSkelUpdate/bodyPhysics.
+inline void applyBreastLift(const ActorPoseSlot& actor, int actorIdx, uintptr_t buf, int n) {
+    if (actor.penis.isMale || actorIdx < 0 || actorIdx >= kMaxActors) return;
+    const float lift = g_actorBreastLift[actorIdx].load(std::memory_order_acquire);
+    if (!std::isfinite(lift) || std::fabs(lift) < 0.001f) return;
+
+    const float dxUp  = 0.025f * lift;                    // up to +5.0 cm at +200%
+    const float dyOut = 0.005f * std::max(0.0f, lift);    // slight outward projection so skin stays full
+    const float rz    = -0.22f * lift;                    // up to ~25 deg upward pitch at +200%
+    const float half  = 0.5f * rz;
+    const float qLift[4] = {0.0f, 0.0f, std::sin(half), std::cos(half)};
+
+    const int breastNodes[2] = {kPhysBreastL, kPhysBreastR};
+    for (int ni : breastNodes) {
+        const BodyPhysNodeRig& rig = actor.bodyPhys.nodes[ni];
+        if (!rig.active || rig.slot < 0 || rig.slot >= n) continue;
+        float* dst = reinterpret_cast<float*>(buf + static_cast<size_t>(rig.slot) * 48);
+        if (!std::isfinite(dst[0] + dst[1] + dst[2] + dst[3] + dst[4] + dst[5] + dst[6])) continue;
+        float qBase[4] = {dst[0], dst[1], dst[2], dst[3]};
+        qmath::normalize(qBase);
+        float qOut[4];
+        math::qmul(qBase, qLift, qOut);
+        qmath::normalize(qOut);
+        dst[0] = qOut[0]; dst[1] = qOut[1]; dst[2] = qOut[2]; dst[3] = qOut[3];
+        dst[4] += dxUp;
+        dst[5] += dyOut;
     }
 }
 
@@ -3420,6 +3467,7 @@ inline void lockSoftTissueBones(const ActorPoseSlot& actor,
     bool  fresh     = true;
     bool  sameFrame = false;
     float alpha     = 0.0f;
+    bool  recaptureMorph = false;
     if (dm) {
         const uintptr_t prevSkel = dm->skelObj.load(std::memory_order_acquire);
         const double dtRaw = (dm->init && dm->lastSec > 0.0) ? (nowSec - dm->lastSec) : 0.0;
@@ -3427,6 +3475,10 @@ inline void lockSoftTissueBones(const ActorPoseSlot& actor,
         sameFrame = (!fresh && dtRaw < 0.002);
         const float dt = sameFrame ? 0.0f : static_cast<float>(std::min(dtRaw, 0.05));
         alpha     = sameFrame ? 0.0f : (1.0f - std::exp(-dt / 0.40f));
+        if (fresh) {
+            std::memset(dm->hasMorphBase, 0, sizeof(dm->hasMorphBase));
+        }
+        recaptureMorph = (GetTickCount64() < dm->morphRecaptureUntilMs.load(std::memory_order_acquire));
     }
 
     // Driver log vectors for the learned helper rules, from the final scene pose in the buffer.
@@ -3500,24 +3552,59 @@ inline void lockSoftTissueBones(const ActorPoseSlot& actor,
                     dst[4] = dm->tFilt[k][0]; dst[5] = dm->tFilt[k][1]; dst[6] = dm->tFilt[k][2];
                 }
             }
-        } else if (rule >= 0 && rule < helper_rules::kHelperRuleCount &&
-                   applyHelperRule(rule, drvLog, drvOk, actor.softBoneDefQ[k], actor.softBoneDefT[k], dst)) {
-            g_helperRuleApplied.fetch_add(1u, std::memory_order_relaxed);
         } else {
-            dst[0] = actor.softBoneDefQ[k][0];
-            dst[1] = actor.softBoneDefQ[k][1];
-            dst[2] = actor.softBoneDefQ[k][2];
-            dst[3] = actor.softBoneDefQ[k][3];
-            dst[4] = actor.softBoneDefT[k][0];
-            dst[5] = actor.softBoneDefT[k][1];
-            dst[6] = actor.softBoneDefT[k][2];
+            // When user edits CrExpressions body morphs mid-scene (e.g. breast_height, breast_spacing,
+            // breast_round, cleavage, hip_height), recapture the game's live morphed local rot+trans
+            // from dst[0..6] so those morphs take effect immediately instead of being overwritten by
+            // the pre-edit snapshot in actor.softBoneDefQ/T.
+            if (recaptureMorph && dm &&
+                std::isfinite(dst[0] + dst[1] + dst[2] + dst[3] + dst[4] + dst[5] + dst[6])) {
+                const float qLenSq = dst[0] * dst[0] + dst[1] * dst[1] + dst[2] * dst[2] + dst[3] * dst[3];
+                if (qLenSq > 0.25f && qLenSq < 4.0f) {
+                    float liveQ[4] = {dst[0], dst[1], dst[2], dst[3]};
+                    qmath::normalize(liveQ);
+                    float liveT[3] = {dst[4], dst[5], dst[6]};
+                    float dQ[4], dT[3];
+                    if (rule >= 0 && rule < helper_rules::kHelperRuleCount &&
+                        evalHelperRuleDelta(rule, drvLog, drvOk, dQ, dT, /*countClamp=*/false)) {
+                        float dQInv[4], candQ[4];
+                        math::qconj(dQ, dQInv);
+                        math::qmul(liveQ, dQInv, candQ);
+                        qmath::normalize(candQ);
+                        dm->qFilt[k][0] = candQ[0]; dm->qFilt[k][1] = candQ[1];
+                        dm->qFilt[k][2] = candQ[2]; dm->qFilt[k][3] = candQ[3];
+                        dm->tFilt[k][0] = liveT[0] - dT[0];
+                        dm->tFilt[k][1] = liveT[1] - dT[1];
+                        dm->tFilt[k][2] = liveT[2] - dT[2];
+                    } else {
+                        dm->qFilt[k][0] = liveQ[0]; dm->qFilt[k][1] = liveQ[1];
+                        dm->qFilt[k][2] = liveQ[2]; dm->qFilt[k][3] = liveQ[3];
+                        dm->tFilt[k][0] = liveT[0]; dm->tFilt[k][1] = liveT[1]; dm->tFilt[k][2] = liveT[2];
+                    }
+                    dm->hasMorphBase[k] = 1;
+                }
+            }
+            const float* baseQ = (dm && dm->hasMorphBase[k]) ? dm->qFilt[k] : actor.softBoneDefQ[k];
+            const float* baseT = (dm && dm->hasMorphBase[k]) ? dm->tFilt[k] : actor.softBoneDefT[k];
+            if (rule >= 0 && rule < helper_rules::kHelperRuleCount &&
+                applyHelperRule(rule, drvLog, drvOk, baseQ, baseT, dst)) {
+                g_helperRuleApplied.fetch_add(1u, std::memory_order_relaxed);
+            } else {
+                dst[0] = baseQ[0];
+                dst[1] = baseQ[1];
+                dst[2] = baseQ[2];
+                dst[3] = baseQ[3];
+                dst[4] = baseT[0];
+                dst[5] = baseT[1];
+                dst[6] = baseT[2];
+            }
         }
 
         if (dm && std::isfinite(dst[8] + dst[9] + dst[10])) {
             const float sx = std::clamp(dst[8],  0.25f, 3.0f);
             const float sy = std::clamp(dst[9],  0.25f, 3.0f);
             const float sz = std::clamp(dst[10], 0.25f, 3.0f);
-            if (fresh) {
+            if (fresh || recaptureMorph) {
                 dm->sFilt[k][0] = sx;
                 dm->sFilt[k][1] = sy;
                 dm->sFilt[k][2] = sz;
@@ -6203,6 +6290,7 @@ inline void applyPoseToActor(const ActivePoseState* state,
     distributeForearmTwist(actor, buf, n);
     // Helpers are not written to the frame: strand hair reads the skeleton itself (palette), not the frame.
     lockSoftTissueBones(actor, actorIdx, skelObj, buf, n, nowSec);
+    applyBreastLift(actor, actorIdx, buf, n);
     applyBoneProbe(skelObj, buf, n);
 
     // 4. Recompute all object-space transforms from the modified local pose buffer

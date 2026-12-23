@@ -311,24 +311,68 @@ using ExprObjFn    = uint64_t(__fastcall*)(uint32_t);
 using SetExprFn    = void(__fastcall*)(uint64_t, uint32_t, float);
 using LockFn       = void(__fastcall*)(void*);
 
-struct FatChannel {
+struct BodyMorphChannel {
     uint32_t posHash;
-    uint32_t negHash;
+    uint32_t negHash;  // 0 for single-input controls (signed value written directly to posHash)
 };
 
-inline constexpr FatChannel kFatChannels[12] = {
-    {0xFBC18785u, 0x47164EB7u}, // chest_fat
-    {0xEFC858C0u, 0x74A5940Eu}, // belly_fat
-    {0xB0C81E7Fu, 0x9FFEC641u}, // love_handles
-    {0x0978BF99u, 0x596B89F1u}, // hip_fat
-    {0xB65F7951u, 0x1D70BFC2u}, // butt_fat
-    {0x525A6395u, 0x7636CA63u}, // thigh_fat
-    {0x4C92B04Au, 0xB3925C52u}, // calf_fat
-    {0x6D8264CAu, 0xFB039566u}, // shoulder_fat
-    {0xC8A41369u, 0x5A7029E5u}, // upper_arm_fat
-    {0x7E5F130Bu, 0x49C5AC98u}, // forearm_fat
-    {0x722B3991u, 0xE79422CFu}, // back_fat
-    {0x334633C1u, 0xEFC4DBFFu}, // neck_fat
+// Synthetic virtual expression hash for direct bone-level Breast Lift (persisted in SavedCharacter::exprs,
+// never sent to RAGE CrExpressions, applied directly to SEC_L/R_Full_Breast in skeleton_engine pose_hook).
+inline constexpr uint32_t kBreastLiftVirtHash = 0x4F53424Cu;  // "OSBL"
+inline std::unordered_map<uint64_t, float> g_pedBreastLift;
+inline std::unordered_map<uint64_t, std::vector<SavedCharacterExpr>> g_heldBodyMorphs;
+
+inline uint64_t pedLiftKey(Ped p) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(p.a)) << 32) |
+            static_cast<uint64_t>(static_cast<uint32_t>(p.b));
+}
+
+// All 36 native GTA VI CrExpressions body shape controls + 1 virtual bone-level Breast Lift control (37 total).
+inline constexpr BodyMorphChannel kBodyMorphChannels[37] = {
+    // 0..7: Chest & Breasts (8)
+    {0x377B0101u, 0x48F90678u}, // 0:  breast_size
+    {0x12B6DD5Fu, 0xF9BC636Eu}, // 1:  breast_height (+ = higher, - = lower)
+    {0xB3E7142Fu, 0x36C800C8u}, // 2:  breast_spacing
+    {0x8A7D0C78u, 0xB2EFCB7Fu}, // 3:  breast_round
+    {0xF9DC7B4Cu, 0xC7717EDFu}, // 4:  cleavage
+    {0x9B89A2B0u, 0xA064C82Bu}, // 5:  chest_height (+ = higher, - = lower)
+    {0xFBC18785u, 0x47164EB7u}, // 6:  chest_fat
+    {0xF8CA1901u, 0x00000000u}, // 7:  chest_muscle
+    // 8..12: Belly & Waist (5)
+    {0xEFC858C0u, 0x74A5940Eu}, // 8:  belly_fat
+    {0x860A629Au, 0x00000000u}, // 9:  belly_muscle
+    {0xA1AEDE2Au, 0x00000000u}, // 10: belly_round
+    {0xB0C81E7Fu, 0x9FFEC641u}, // 11: love_handles
+    {0x3F088CD7u, 0x00000000u}, // 12: love_handles_muscle
+    // 13..19: Hips & Butt (7)
+    {0x6C83D62Bu, 0x00000000u}, // 13: hip_width
+    {0xA64A2B22u, 0xEE16A69Cu}, // 14: hip_height
+    {0x0978BF99u, 0x596B89F1u}, // 15: hip_fat
+    {0xFC1AAED3u, 0x00000000u}, // 16: hip_muscle
+    {0x5A502AE2u, 0x00000000u}, // 17: butt_size
+    {0xB65F7951u, 0x1D70BFC2u}, // 18: butt_fat
+    {0x2267FEEBu, 0x00000000u}, // 19: butt_muscle
+    // 20..23: Legs (4)
+    {0x525A6395u, 0x7636CA63u}, // 20: thigh_fat
+    {0x9E37DC2Eu, 0x00000000u}, // 21: thigh_muscle
+    {0x4C92B04Au, 0xB3925C52u}, // 22: calf_fat
+    {0x798AA11Fu, 0x00000000u}, // 23: calf_muscle
+    // 24..31: Arms & Shoulders (8)
+    {0x6D8264CAu, 0xFB039566u}, // 24: shoulder_fat
+    {0xAB82DA7Bu, 0x00000000u}, // 25: shoulder_muscle
+    {0xC8A41369u, 0x5A7029E5u}, // 26: upper_arm_fat
+    {0x37657A6Bu, 0x00000000u}, // 27: upper_arm_muscle
+    {0xC0FD5915u, 0x00000000u}, // 28: biceps
+    {0xA981E727u, 0x00000000u}, // 29: triceps
+    {0x7E5F130Bu, 0x49C5AC98u}, // 30: forearm_fat
+    {0x33C4E1EAu, 0x00000000u}, // 31: forearm_muscle
+    // 32..35: Back & Neck (4)
+    {0x722B3991u, 0xE79422CFu}, // 32: back_fat
+    {0x083E8443u, 0x00000000u}, // 33: back_muscle
+    {0x334633C1u, 0xEFC4DBFFu}, // 34: neck_fat
+    {0x97D111CFu, 0x00000000u}, // 35: neck_muscle
+    // 36: Virtual direct bone-level Breast Lift (pose_hook)
+    {kBreastLiftVirtHash, 0x00000000u}, // 36: breast_lift (virtual)
 };
 
 // ---- Module-Local Runtime State ----
@@ -1718,6 +1762,26 @@ inline bool isRemovableAccessoryCat(uint32_t c) {
            inList(kBodyGearCats, std::size(kBodyGearCats), c);
 }
 
+// Skin detail/overlay categories (freckles, sunspots, aging/wrinkles, pores, blemishes, mottling, tattoos).
+// Only stripped during spawnSavedCharacter1to1 when intentionally absent from a saved character's pieces list.
+constexpr uint32_t kSkinOverlayCats[] = {
+    0xE740422Fu, 0xE52A2D00u, 0x1F4B44FBu, 0x7BEA1930u, 0xE6DDD8D7u,
+    0xFC5DB08Du, 0x89082BAEu, 0x127BFC6Au, 0x4267DD15u, 0x90DCC65Au,
+    0x1BF7ABF8u, 0x6A110F78u, 0x472D14AFu, 0x767601EEu, 0xB9CB66E9u,
+    0x6DD0C267u, 0x5CD3731Au,
+    0x06ACE83Bu, 0xA0247E2Du, 0xBD8B3095u, 0xC3F0FF7Du, 0xFABD7980u,
+    0xD9FD195Au, 0xE52CCFE4u, 0x9DCAFACAu,
+    0x2B0A99CEu, 0x4123FD21u, 0x42C0027Au, 0x58ED0E60u, 0x6B8CCA4Bu,
+    0xD5BF26C2u, 0xEA89141Bu,
+    0x0FB7213Cu, 0x2F4A4518u, 0xAF401FA6u, 0x0D1E1E17u, 0xC14BD9A6u,
+    0xF3A56B84u, 0x7FEA21F5u, 0x28286D14u, 0xED13B364u, 0xD5CF893Bu,
+    0x1509EAFFu, 0x8EC4F0AAu, 0x75EB5122u, 0x2E3FF261u,
+};
+
+inline bool isRemovableSkinOverlayCat(uint32_t c) {
+    return inList(kSkinOverlayCats, std::size(kSkinOverlayCats), c);
+}
+
 inline bool detectLookFromItems(uint64_t modelKey, const std::vector<SavedCharacterPiece>& pieces,
                                 int* outIdx, uint32_t* outId, uint32_t* outFiled,
                                 int* outMatched = nullptr, int* outTotal = nullptr) {
@@ -1890,7 +1954,7 @@ inline bool applyExprTargets(uint32_t ecs, const std::vector<SavedCharacterExpr>
         };
 
         for (const auto& d : desired) {
-            if (!d.hash || !std::isfinite(d.val)) continue;
+            if (!d.hash || d.hash == kBreastLiftVirtHash || !std::isfinite(d.val)) continue;
             const float cur = findCur(d.hash);
             if (!std::isfinite(cur) || std::fabs(cur - d.val) > 0.002f) {
                 toWrite.push_back(d);
@@ -1899,7 +1963,7 @@ inline bool applyExprTargets(uint32_t ecs, const std::vector<SavedCharacterExpr>
         if (toWrite.empty()) return true;
     } else {
         for (const auto& d : desired) {
-            if (d.hash && std::isfinite(d.val)) toWrite.push_back(d);
+            if (d.hash && d.hash != kBreastLiftVirtHash && std::isfinite(d.val)) toWrite.push_back(d);
         }
         if (toWrite.empty()) return true;
     }
@@ -1929,7 +1993,11 @@ inline bool readAllExprs(Ped ped, std::vector<SavedCharacterExpr>& out) {
     std::sort(out.begin(), out.end(), [](const SavedCharacterExpr& a, const SavedCharacterExpr& b) {
         return a.hash < b.hash;
     });
-    if (out.size() > 128) out.resize(128);
+    if (out.size() > 127) out.resize(127);
+    auto itLift = g_pedBreastLift.find(pedLiftKey(ped));
+    if (itLift != g_pedBreastLift.end() && std::isfinite(itLift->second) && std::fabs(itLift->second) > 0.001f) {
+        out.push_back(SavedCharacterExpr{kBreastLiftVirtHash, std::clamp(itLift->second, -2.0f, 2.0f)});
+    }
     return true;
 }
 
@@ -1943,10 +2011,10 @@ inline bool applySavedExprs(Ped ped, const std::vector<SavedCharacterExpr>& expr
     if (!ecs) return false;
 
     std::vector<SavedCharacterExpr> desired;
-    desired.reserve(exprs.size() + (resetFat ? std::size(kFatChannels) * 2 : 0));
+    desired.reserve(exprs.size() + (resetFat ? std::size(kBodyMorphChannels) * 2 : 0));
 
     auto upsert = [&](uint32_t h, float v) {
-        if (!h || !std::isfinite(v)) return;
+        if (!h || h == kBreastLiftVirtHash || !std::isfinite(v)) return;
         for (auto& d : desired) {
             if (d.hash == h) {
                 d.val = v;
@@ -1957,13 +2025,24 @@ inline bool applySavedExprs(Ped ped, const std::vector<SavedCharacterExpr>& expr
     };
 
     if (resetFat) {
-        for (const auto& ch : kFatChannels) {
+        for (const auto& ch : kBodyMorphChannels) {
             if (ch.posHash) upsert(ch.posHash, 0.0f);
             if (ch.negHash) upsert(ch.negHash, 0.0f);
         }
     }
+    bool foundLift = false;
     for (const auto& e : exprs) {
+        if (e.hash == kBreastLiftVirtHash && std::isfinite(e.val)) {
+            const float lv = std::clamp(e.val, -2.0f, 2.0f);
+            if (std::fabs(lv) > 0.001f) g_pedBreastLift[pedLiftKey(ped)] = lv;
+            else                        g_pedBreastLift.erase(pedLiftKey(ped));
+            foundLift = true;
+            continue;
+        }
         upsert(e.hash, e.val);
+    }
+    if (resetFat && !foundLift) {
+        g_pedBreastLift.erase(pedLiftKey(ped));
     }
     return applyExprTargets(ecs, desired, onlyIfChanged);
 }
@@ -2889,6 +2968,7 @@ inline bool spawnSavedCharacter1to1(const SavedCharacter& sc, Vector3 pos, float
                     (bodyLayers && isRemovableCoveringCat(w.cat)) ||
                     (skinBody && isRemovableSkinBackedCat(w.cat)) ||
                     isRemovableAccessoryCat(w.cat) ||
+                    isRemovableSkinOverlayCat(w.cat) ||
                     isAnatomyCat(w.cat) ||
                     catInSaved(w.cat);
                 if (!removable) continue;
@@ -2923,6 +3003,7 @@ inline bool spawnSavedCharacter1to1(const SavedCharacter& sc, Vector3 pos, float
                     (bodyLayers && isRemovableCoveringCat(w.cat)) ||
                     (skinBody && isRemovableSkinBackedCat(w.cat)) ||
                     isRemovableAccessoryCat(w.cat) ||
+                    isRemovableSkinOverlayCat(w.cat) ||
                     isAnatomyCat(w.cat);
                 if (removable && removeItem(outPed, w.item)) {
                     removedAny2 = true;
@@ -3066,26 +3147,33 @@ inline void reapplySavedExprs(Ped ped, const std::vector<SavedCharacterExpr>& ex
     metaped_detail::applySavedExprs(ped, exprs, true, false);
 }
 
-// Body morph channels (12 CrExpressions fat/proportion channels from metaped_detail::kFatChannels).
-constexpr int kBodyMorphChannelCount = 12;
+// Body morph channels (36 native CrExpressions + 1 virtual direct bone-level Breast Lift = 37).
+constexpr int kBodyMorphChannelCount = 37;
+constexpr int kBreastLiftChannelIdx  = 36;
 
-// Reads the current signed body morph values [-1..+2] for all 12 channels from live CrExpressions.
+// Reads the current signed body morph values [-2..+2] for all 37 channels from live CrExpressions + virtual lift.
 inline bool readBodyMorphs(Ped ped, float out[kBodyMorphChannelCount]) {
     for (int i = 0; i < kBodyMorphChannelCount; ++i) out[i] = 0.0f;
     if (!ped.valid() || !nat::doesEntityExist(ped)) return false;
     std::vector<SavedCharacterExpr> exprs;
-    if (!metaped_detail::readAllExprs(ped, exprs)) return false;
-    for (int i = 0; i < kBodyMorphChannelCount; ++i) {
-        const auto& ch = metaped_detail::kFatChannels[i];
-        float posV = 0.0f;
-        float negV = 0.0f;
-        for (const auto& e : exprs) {
-            if (e.hash == ch.posHash) posV = e.val;
-            else if (e.hash == ch.negHash) negV = e.val;
+    const bool gotExprs = metaped_detail::readAllExprs(ped, exprs);
+    if (gotExprs) {
+        for (int i = 0; i < kBodyMorphChannelCount; ++i) {
+            const auto& ch = metaped_detail::kBodyMorphChannels[i];
+            float posV = 0.0f;
+            float negV = 0.0f;
+            for (const auto& e : exprs) {
+                if (e.hash == ch.posHash) posV = e.val;
+                else if (ch.negHash && e.hash == ch.negHash) negV = e.val;
+            }
+            out[i] = std::clamp(ch.negHash ? (posV - negV) : posV, -2.0f, 2.0f);
         }
-        out[i] = std::clamp(posV - negV, -1.0f, 2.0f);
     }
-    return true;
+    auto itLift = metaped_detail::g_pedBreastLift.find(metaped_detail::pedLiftKey(ped));
+    if (itLift != metaped_detail::g_pedBreastLift.end() && std::isfinite(itLift->second)) {
+        out[kBreastLiftChannelIdx] = std::clamp(itLift->second, -2.0f, 2.0f);
+    }
+    return gotExprs;
 }
 
 // Updates a single body morph channel live on the ped AND keeps saved wardrobes & actor savedExprs in sync.
@@ -3094,12 +3182,9 @@ inline bool setBodyMorphChannel(Ped ped, int chIdx, float val,
     using namespace metaped_detail;
     if (chIdx < 0 || chIdx >= kBodyMorphChannelCount) return false;
     if (!ped.valid() || !nat::doesEntityExist(ped)) return false;
-    if (!initMetaPed() || !g_canExpr) return false;
 
-    const float clamped = std::clamp(val, -1.0f, 2.0f);
-    const float posV    = (clamped > 0.0f) ? clamped : 0.0f;
-    const float negV    = (clamped < 0.0f) ? -clamped : 0.0f;
-    const auto& ch      = kFatChannels[chIdx];
+    const float clamped = std::clamp(val, -2.0f, 2.0f);
+    const auto& ch      = kBodyMorphChannels[chIdx];
 
     auto upsertVec = [&](std::vector<SavedCharacterExpr>& vec, uint32_t h, float v) {
         if (!h) return;
@@ -3114,6 +3199,25 @@ inline bool setBodyMorphChannel(Ped ped, int chIdx, float val,
         }
     };
 
+    // Virtual direct bone-level Breast Lift channel (applied in skeleton_engine pose_hook)
+    if (chIdx == kBreastLiftChannelIdx) {
+        if (std::fabs(clamped) > 0.0005f) g_pedBreastLift[pedLiftKey(ped)] = clamped;
+        else                              g_pedBreastLift.erase(pedLiftKey(ped));
+        auto it = g_savedWardrobes.find(PedMapKey{ped.a, ped.b});
+        if (it != g_savedWardrobes.end() && it->second.hasSavedExprs) {
+            upsertVec(it->second.savedExprs, kBreastLiftVirtHash, clamped);
+        }
+        if (ioSavedExprs) {
+            upsertVec(*ioSavedExprs, kBreastLiftVirtHash, clamped);
+        }
+        return true;
+    }
+
+    if (!initMetaPed() || !g_canExpr) return false;
+
+    const float posV = ch.negHash ? ((clamped > 0.0f) ? clamped : 0.0f) : clamped;
+    const float negV = ch.negHash ? ((clamped < 0.0f) ? -clamped : 0.0f) : 0.0f;
+
     const uint64_t cped = guardedResolve(ped.a, ped.b);
     if (!cped || !readable(cped + kEcsOff, 4)) return false;
     uint32_t ecs = 0;
@@ -3122,26 +3226,87 @@ inline bool setBodyMorphChannel(Ped ped, int chIdx, float val,
 
     std::vector<SavedCharacterExpr> desired;
     desired.push_back(SavedCharacterExpr{ch.posHash, posV});
-    desired.push_back(SavedCharacterExpr{ch.negHash, negV});
+    if (ch.negHash) desired.push_back(SavedCharacterExpr{ch.negHash, negV});
     const bool ok = applyExprTargets(ecs, desired, false);
+
+    // Record in per-ped hold table so story peds (Lucia / Jason), whose CrExpressions are
+    // periodically reset by the game's story/fitness system, keep the user's morph edits.
+    {
+        auto& held = g_heldBodyMorphs[pedLiftKey(ped)];
+        auto upsertHeld = [&](uint32_t h, float v) {
+            if (!h) return;
+            for (auto& e : held) {
+                if (e.hash == h) { e.val = v; return; }
+            }
+            held.push_back(SavedCharacterExpr{h, v});
+        };
+        upsertHeld(ch.posHash, posV);
+        if (ch.negHash) upsertHeld(ch.negHash, negV);
+    }
 
     // Keep saved wardrobe exprs in sync so undress/redress never reverts user morph edits
     auto it = g_savedWardrobes.find(PedMapKey{ped.a, ped.b});
     if (it != g_savedWardrobes.end() && it->second.hasSavedExprs) {
         upsertVec(it->second.savedExprs, ch.posHash, posV);
-        upsertVec(it->second.savedExprs, ch.negHash, negV);
+        if (ch.negHash) upsertVec(it->second.savedExprs, ch.negHash, negV);
     }
     if (ioSavedExprs) {
         upsertVec(*ioSavedExprs, ch.posHash, posV);
-        upsertVec(*ioSavedExprs, ch.negHash, negV);
+        if (ch.negHash) upsertVec(*ioSavedExprs, ch.negHash, negV);
     }
     return ok;
 }
 
-// Resets all 12 body morph channels to 0.0f on the ped AND in saved wardrobes / actor savedExprs.
+// Re-applies any user-edited body morphs that the game (e.g. Lucia/Jason story/fitness tick) reset.
+// Returns true if at least one control had drifted and was re-written.
+inline bool holdBodyMorphsForPed(Ped ped) {
+    using namespace metaped_detail;
+    if (!ped.valid() || !g_canExpr || g_initState <= 0) return false;
+    auto it = g_heldBodyMorphs.find(pedLiftKey(ped));
+    if (it == g_heldBodyMorphs.end() || it->second.empty()) return false;
+    if (!nat::doesEntityExist(ped)) {
+        g_heldBodyMorphs.erase(it);
+        return false;
+    }
+
+    const uint64_t cped = guardedResolve(ped.a, ped.b);
+    if (!cped || !readable(cped + kEcsOff, 4)) return false;
+    uint32_t ecs = 0;
+    std::memcpy(&ecs, reinterpret_cast<const void*>(cped + kEcsOff), 4);
+    if (!ecs) return false;
+
+    std::vector<SavedCharacterExpr> curBuf(512);
+    const int curCount = guardedReadExprs(ecs, curBuf.data(), 512);
+    if (curCount < 0) return false;
+
+    auto findCur = [&](uint32_t h) -> float {
+        for (int i = 0; i < curCount; ++i) {
+            if (curBuf[static_cast<size_t>(i)].hash == h) {
+                return curBuf[static_cast<size_t>(i)].val;
+            }
+        }
+        return 0.0f;
+    };
+
+    std::vector<SavedCharacterExpr> toWrite;
+    toWrite.reserve(it->second.size());
+    for (const auto& d : it->second) {
+        if (!d.hash || d.hash == kBreastLiftVirtHash || !std::isfinite(d.val)) continue;
+        const float cur = findCur(d.hash);
+        if (!std::isfinite(cur) || std::fabs(cur - d.val) > 0.002f) {
+            toWrite.push_back(d);
+        }
+    }
+    if (toWrite.empty()) return false;
+    return guardedSetExprList(ecs, toWrite.data(), static_cast<uint32_t>(toWrite.size()));
+}
+
+// Resets all 37 body morph channels to 0.0f on the ped AND in saved wardrobes / actor savedExprs.
 inline bool resetBodyMorphs(Ped ped, std::vector<SavedCharacterExpr>* ioSavedExprs = nullptr) {
     using namespace metaped_detail;
     if (!ped.valid() || !nat::doesEntityExist(ped)) return false;
+    g_pedBreastLift.erase(pedLiftKey(ped));
+    g_heldBodyMorphs.erase(pedLiftKey(ped));
     if (!initMetaPed() || !g_canExpr) return false;
 
     const uint64_t cped = guardedResolve(ped.a, ped.b);
@@ -3153,15 +3318,20 @@ inline bool resetBodyMorphs(Ped ped, std::vector<SavedCharacterExpr>* ioSavedExp
     std::vector<SavedCharacterExpr> desired;
     desired.reserve(kBodyMorphChannelCount * 2);
     for (int i = 0; i < kBodyMorphChannelCount; ++i) {
-        desired.push_back(SavedCharacterExpr{kFatChannels[i].posHash, 0.0f});
-        desired.push_back(SavedCharacterExpr{kFatChannels[i].negHash, 0.0f});
+        if (kBodyMorphChannels[i].posHash && kBodyMorphChannels[i].posHash != kBreastLiftVirtHash) {
+            desired.push_back(SavedCharacterExpr{kBodyMorphChannels[i].posHash, 0.0f});
+        }
+        if (kBodyMorphChannels[i].negHash) {
+            desired.push_back(SavedCharacterExpr{kBodyMorphChannels[i].negHash, 0.0f});
+        }
     }
     const bool ok = applyExprTargets(ecs, desired, false);
 
-    auto zeroFatIn = [&](std::vector<SavedCharacterExpr>& vec) {
+    auto zeroMorphsIn = [&](std::vector<SavedCharacterExpr>& vec) {
         for (auto& e : vec) {
             for (int i = 0; i < kBodyMorphChannelCount; ++i) {
-                if (e.hash == kFatChannels[i].posHash || e.hash == kFatChannels[i].negHash) {
+                if (e.hash == kBodyMorphChannels[i].posHash ||
+                    (kBodyMorphChannels[i].negHash && e.hash == kBodyMorphChannels[i].negHash)) {
                     e.val = 0.0f;
                     break;
                 }
@@ -3170,10 +3340,10 @@ inline bool resetBodyMorphs(Ped ped, std::vector<SavedCharacterExpr>* ioSavedExp
     };
     auto it = g_savedWardrobes.find(PedMapKey{ped.a, ped.b});
     if (it != g_savedWardrobes.end() && it->second.hasSavedExprs) {
-        zeroFatIn(it->second.savedExprs);
+        zeroMorphsIn(it->second.savedExprs);
     }
     if (ioSavedExprs) {
-        zeroFatIn(*ioSavedExprs);
+        zeroMorphsIn(*ioSavedExprs);
     }
     return ok;
 }
@@ -3182,6 +3352,8 @@ inline bool resetBodyMorphs(Ped ped, std::vector<SavedCharacterExpr>* ioSavedExp
 inline void forgetSavedWardrobe(Ped ped) {
     if (!ped.valid()) return;
     metaped_detail::g_savedWardrobes.erase(metaped_detail::PedMapKey{ped.a, ped.b});
+    metaped_detail::g_pedBreastLift.erase(metaped_detail::pedLiftKey(ped));
+    metaped_detail::g_heldBodyMorphs.erase(metaped_detail::pedLiftKey(ped));
 }
 
 // Lightweight periodic refresh of pinned donor kits when active (keeps anatomy assets resident).

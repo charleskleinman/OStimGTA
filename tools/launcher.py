@@ -66,7 +66,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 APP_TITLE = "OStimGTA Installer"
-APP_VERSION = "2.1.5"
+APP_VERSION = "5.0.0"
 VICEHOOK_RELEASES_URL = "https://github.com/0x000NULL/vicehook/releases"
 OSTIMGTA_RELEASES_API = "https://api.github.com/repos/charleskleinman/OStimGTA/releases/latest"
 ASI_NAME = "OStimGTA.asi"
@@ -151,7 +151,8 @@ class ReferencePack:
     scenes: int
     anims: int
     tier: int                              # 1 open licence, 2 no licence, 3 Skyrim-only, 4 porting forbidden
-    repos: Tuple[str, ...]                 # GitHub owner/name links copied by the row button
+    repos: Tuple[str, ...] = ()            # GitHub owner/name links copied by the row button
+    page_url: str = ""                     # External mod page URL (e.g. Nexus Mods) when not on GitHub
     note_ru: str = ""
     note_en: str = ""
 
@@ -177,6 +178,17 @@ REFERENCE_PACKS: List[ReferencePack] = [
         repos=("acepleiades/OARE-for-OStim-SA",),
         note_ru="Своя лицензия: перенос в другие игры прямо разрешён",
         note_en="Own licence: retargeting to other games explicitly allowed",
+    ),
+    ReferencePack(
+        pack_id="SolePurpose",
+        display_en="Sole Purpose for OStim Standalone",
+        display_ru="Sole Purpose for OStim Standalone",
+        scenes=36,
+        anims=72,
+        tier=1,
+        page_url="https://www.nexusmods.com/skyrimspecialedition/mods/109637",
+        note_ru="CallMeMoon: перенос в другие игры разрешён с указанием автора",
+        note_en="CallMeMoon: porting to other games allowed with author credit",
     ),
     ReferencePack(
         pack_id="Lovemaking",
@@ -221,6 +233,39 @@ REFERENCE_PACKS: List[ReferencePack] = [
         repos=("acepleiades/OStim-Community-Resource",),
         note_ru="Автор за открытую лицензию, но меши/текстуры чужие",
         note_en="Author wants it open, but meshes/textures belong to others",
+    ),
+    ReferencePack(
+        pack_id="FlufyFox",
+        display_en="FlufyFox Animations for OStim Standalone",
+        display_ru="FlufyFox Animations for OStim Standalone",
+        scenes=183,
+        anims=360,
+        tier=2,
+        page_url="https://www.nexusmods.com/skyrimspecialedition/mods/163176",
+        note_ru="Анимации FlufyFox, порт Foamimi",
+        note_en="FlufyFox's animations, Foamimi port",
+    ),
+    ReferencePack(
+        pack_id="Mitos",
+        display_en="Mitos Animations for OStim Standalone",
+        display_ru="Mitos Animations for OStim Standalone",
+        scenes=57,
+        anims=108,
+        tier=2,
+        page_url="https://www.nexusmods.com/skyrimspecialedition/mods/193385",
+        note_ru="Анимации Mitos, порт Foamimi",
+        note_en="Mitos's animations, Foamimi port",
+    ),
+    ReferencePack(
+        pack_id="Mike24",
+        display_en="Mike24 Animations for OStim Standalone",
+        display_ru="Mike24 Animations for OStim Standalone",
+        scenes=16,
+        anims=30,
+        tier=2,
+        page_url="https://www.nexusmods.com/skyrimspecialedition/mods/161612",
+        note_ru="Анимации Mike24, порт Foamimi",
+        note_en="Mike24's animations, Foamimi port",
     ),
     ReferencePack(
         pack_id="Billyy",
@@ -397,7 +442,10 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "tier_imported_sub": "Импортированы универсальным импортёром.",
         "btn_git_install": "⎇ git · для установки",
         "btn_git_read": "⎇ git · для ознакомления",
+        "btn_nexus_install": "↗ Nexus · для установки",
+        "btn_nexus_read": "↗ Nexus · для ознакомления",
         "tip_git_read": "Скопировать ссылку на GitHub",
+        "tip_nexus_read": "Скопировать ссылку на Nexus Mods (импорт через «Из архива .zip/.7z»)",
         "tip_move_up": "Выше: при совпадении сцен или анимаций приоритет у пака выше",
         "tip_move_down": "Ниже",
         "tip_remove_pack": "Удалить пак из списка и из папки игры",
@@ -492,7 +540,10 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "tier_imported_sub": "Imported with the universal importer.",
         "btn_git_install": "⎇ git · to install",
         "btn_git_read": "⎇ git · to read",
+        "btn_nexus_install": "↗ Nexus · to install",
+        "btn_nexus_read": "↗ Nexus · to read",
         "tip_git_read": "Copy the GitHub link",
+        "tip_nexus_read": "Copy the Nexus Mods link (import via 'From a .zip/.7z archive…')",
         "tip_move_up": "Up: when scenes or animations overlap, the pack higher in the list wins",
         "tip_move_down": "Down",
         "tip_remove_pack": "Remove pack from list and game folder",
@@ -1823,13 +1874,20 @@ class OStimLauncherApp:
                                           "btn_zip": None, "btn_git": None}
             return
         def git_button(owner: tk.Widget, link: str, open_lic: bool = install_link) -> tk.Button:
+            is_nexus = "nexusmods.com" in link.lower()
+            if tier == 0:
+                lbl = "⎇ git"
+            elif is_nexus:
+                lbl = self.tr("btn_nexus_install" if open_lic else "btn_nexus_read")
+            else:
+                lbl = self.tr("btn_git_install" if open_lic else "btn_git_read")
             b = self._make_btn(
-                owner, "⎇ git" if tier == 0 else self.tr("btn_git_install" if open_lic else "btn_git_read"),
+                owner, lbl,
                 lambda u=link: self._copy_link(u), small=True, fg=COLOR_GREEN if open_lic else COLOR_CYAN,
             )
             b.configure(width=20)
             b.pack(side="left")
-            ToolTip(b, lambda: self.tr("tip_git_read"))
+            ToolTip(b, lambda n=is_nexus: self.tr("tip_nexus_read" if n else "tip_git_read"))
             return b
 
         if len(repos) > 1:

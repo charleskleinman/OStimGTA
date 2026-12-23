@@ -1,4 +1,4 @@
-# OStimGTA v2.1.5 — OStim Standalone for Grand Theft Auto VI (1.0.2.1)
+# OStimGTA v5.0.0 — OStim Standalone for Grand Theft Auto VI (1.0.2.1)
 
 **OStimGTA** is a plugin for **Grand Theft Auto VI (Xbox Series build `1.0.2.1` under VODKA / Larp / VIctory / Darner)** that brings the **OStim Standalone** animation framework into GTA VI — complete with smooth real-time character animations, realistic body contact, expressive faces, 3D audio, undressing & anatomy customization, saved actors, FreeCam, and a full in-game interface.
 
@@ -36,9 +36,9 @@
 
 ## Installation
 
-> **Upgrading from v1.5.x:** Older installers are no longer supported — download the new `OStimGTA_v2.1.5.zip` and run the new `OStimGTA_Installer.exe`. Click **Install / Update** to update `OStimGTA.asi` and automatically generate contact data for your already-installed packs **without losing or re-downloading them**. (Only check *"Re-convert from scratch"* or import new packs if you want to rebuild your pack library.)
+> **Upgrading from v1.5.x:** Older installers are no longer supported — download the new `OStimGTA_v5.0.0.zip` and run the new `OStimGTA_Installer.exe`. Click **Install / Update** to update `OStimGTA.asi` and automatically generate contact data for your already-installed packs **without losing or re-downloading them**. (Only check *"Re-convert from scratch"* or import new packs if you want to rebuild your pack library.)
 
-1. Extract `OStimGTA_v2.1.5.zip` to any folder.
+1. Extract `OStimGTA_v5.0.0.zip` to any folder.
 2. Run **`OStimGTA_Installer.exe`**.
 3. Confirm the auto-detected `mods\` folder (usually `%LOCALAPPDATA%\VODKA\mods`) and keep **"Install / update OStimGTA.asi"** checked.
 4. Click **Install / Update** to install the plugin and base OStimNG pack. To add more animation packs, paste any GitHub pack link or pick a local `.zip` / `.7z` archive in the importer at the top of the window.
@@ -84,7 +84,7 @@ See [NOTICE.md](NOTICE.md) for full third-party licenses and credits:
 
 ## Краткое описание на русском
 
-**OStimGTA v2.1.5** — плагин для **GTA VI (Xbox Series `1.0.2.1` под VODKA / Larp / VIctory / Darner)**, добавляющий систему сцен **OStim Standalone** с плавными анимациями, естественными касаниями, живой мимикой, 3D-звуком, раздеванием, настройкой внешности, сохранением актёров, свободной камерой и полным внутриигровым меню.
+**OStimGTA v5.0.0** — плагин для **GTA VI (Xbox Series `1.0.2.1` под VODKA / Larp / VIctory / Darner)**, добавляющий систему сцен **OStim Standalone** с плавными анимациями, естественными касаниями, живой мимикой, 3D-звуком, раздеванием, настройкой внешности, сохранением актёров, свободной камерой и полным внутриигровым меню.
 
 ### Основные возможности
 - **Сцены 1P, 2P и 3P+ и универсальный импорт паков:** встроенная база OStimNG и возможность подключить любой пак анимаций OStim Standalone по ссылке на GitHub или из локального `.zip`/`.7z` архива. Поддержка переходов, скоростей, авто-режима и мебели.
@@ -98,9 +98,9 @@ See [NOTICE.md](NOTICE.md) for full third-party licenses and credits:
 - **Строго 18+:** несовершеннолетние, животные и мёртвые NPC автоматически исключаются.
 
 ### Установка и обновление
-> **Обновление с v1.5.x:** старые лаунчеры больше не поддерживаются — скачайте новый `OStimGTA_v2.1.5.zip` и запустите новый `OStimGTA_Installer.exe`. Нажмите **«Установить / Обновить»**: установщик обновит `OStimGTA.asi` и автоматически рассчитает карту касаний для ваших уже установленных паков **без их удаления и повторного скачивания**.
+> **Обновление с v1.5.x:** старые лаунчеры больше не поддерживаются — скачайте новый `OStimGTA_v5.0.0.zip` и запустите новый `OStimGTA_Installer.exe`. Нажмите **«Установить / Обновить»**: установщик обновит `OStimGTA.asi` и автоматически рассчитает карту касаний для ваших уже установленных паков **без их удаления и повторного скачивания**.
 
-1. Распакуйте `OStimGTA_v2.1.5.zip` в любую папку и запустите **`OStimGTA_Installer.exe`**.
+1. Распакуйте `OStimGTA_v5.0.0.zip` в любую папку и запустите **`OStimGTA_Installer.exe`**.
 2. Проверьте папку модов (обычно `%LOCALAPPDATA%\VODKA\mods`) и оставьте галочку **«Установить / обновить OStimGTA.asi»**.
 3. Нажмите **«Установить / Обновить»** — установщик поставит плагин и базу OStimNG. Дополнительные паки можно добавить в любое время через импортёр в верхней части окна (по ссылке на GitHub или из `.zip`/`.7z`).
 4. Запустите GTA VI.
@@ -109,19 +109,25 @@ See [NOTICE.md](NOTICE.md) for full third-party licenses and credits:
 
 ## Changelog
 
-### v2.2.0
+### v5.0.0
 - **Facial & Orgasm Overhaul + Auto-Eye Contact:** Reworked climax expressions into a 3-phase physiological arc (Onset Surge → Multi-harmonic Spasm Peak with optional upward eye-roll/ahegao flutter → Release & Melt), added pre-climax edge tension ramp (`78–100%`), post-orgasm `Afterglow` mood (`7.5s`), organic L/R brow/eye/mouth asymmetry, stamina-driven breathing, and automatic partner eye-contact tracking whenever a scene does not specify a fixed gaze target.
 - **PPA (Procedural Penis Animations):** Added a real-time 3D spring-damper and relative-gravity shaft solver across all 6 penis segments (`MH_C_PenisBase..Tip`) with smooth arousal-driven erection and afterglow softening, live penetration depth and axial thrust velocity tracking, traveling base-to-tip climax arterial throbs, scrotum cremaster lift, and deep-thrust impact impulses coupled directly into the partner's soft-tissue `body_physics`.
 - **Procedural Breathing & Orgasm Body Tremors:** Extended `body_physics` with arousal/stamina-driven chest & belly breathing and full-body climax tremor micro-spasms.
 - **Edging Mode, Climax Slow-Motion & Stamina Pacing:** Added optional Edging hold at 96% excitement (with HUD `EDGE` badge), phase-preserving climax slow-motion (`0.56×` at peak without animation jumps), post-orgasm `AFTERGLOW` state, and actor stamina/fatigue pacing.
 - **Cinematic Camera Director & First-Person POV (`C`):** Added an OStim-style automatic camera director featuring 6 context-aware shot archetypes, automatic Orgasm Hero Close-Up cuts, front-3/4 face framing, world-only LOS wall collision pullback, and subtle handheld sway — plus First-Person POV attached to any actor's eyes with forward near-plane clearance, horizon-stabilized roll, and bounded mouse-look glance. All new options and the `C` keybind are configurable in-game across all 12 UI languages.
+- **UI Overhaul, Cast Presets & Blind Hide-UI Navigation:** Added aspect-correct panel scaling, Compact UI mode, Hide All UI (`H`) with blind scene-transition navigation (`↑/↓` + `Enter`), quick-start Cast Presets at the top of the Start Menu, `Tab` weapon-wheel lock & reticle suppression during scenes, and 1:1 skin-overlay stripping for saved characters.
+- **Advanced Body Morphs (37 Channels) & Direct Breast Lift:** Expanded `BODY_MORPH_MENU` to all 36 native body morph controls across 8 groups plus direct bone-level Breast Lift (`±200%`), live mid-scene soft-bone recapture, and persistent morph hold for story characters (Lucia / Jason).
+- **VicePeds Compatibility & Installer Pack Directory:** Full compatibility with VicePeds (`F3`) custom characters (carrier-mesh protection, gender toggle persisted in `vicepeds_genders.ini`, 1:1 saving/spawning) and updated Installer reference directory with Nexus Mods link support.
 
-### v2.2.0 (RU)
+### v5.0.0 (RU)
 - **Переработка мимики оргазма и авто-контакт глазами:** кульминация теперь проходит 3 физиологические фазы (нарастание → волнообразные спазмы с опциональным закатыванием глаз → расслабление и 7.5-секундное послевкусие `Afterglow`); добавлены нарастающее предкульминационное напряжение (`78–100%`), естественная асимметрия левой/правой половины лица, дыхание от усталости и автоматический зрительный контакт с партнёром, если в сцене не задан фиксированный взгляд.
 - **PPA (Procedural Penis Animations):** добавлен процедурный 3D пружинно-демпферный солвер для всех 6 сегментов (`MH_C_PenisBase..Tip`) с относительной гравитацией, плавной эрекцией от возбуждения и мягким спадом в `Afterglow`, отслеживанием глубины и скорости толчков, бегущей пульсацией во время оргазма, сокращением мошонки и передачей импульсов глубоких толчков в физику мягких тканей партнёра.
 - **Процедурное дыхание и судороги тела при оргазме:** физика тела дополнена дыханием груди и живота (зависит от возбуждения и выносливости) и дрожью тела во время кульминации.
 - **Эджинг, замедление оргазма и выносливость:** добавлены режим удержания возбуждения на 96% (`EDGE`), плавное замедление анимации на пике оргазма без рывков фазы, состояние `AFTERGLOW` и система выносливости актёров.
 - **Кинокамера-режиссёр и вид от 1-го лица (`C`):** добавлена автоматическая кинокамера с 6 типами планов, авто-переключением на крупный план лица при оргазме, обходом стен по LOS-лучам и лёгким дыханием камеры, а также режим вида из глаз любого актёра со стабилизацией горизонта и обзором мышью. Все настройки и клавиша `C` доступны в меню на всех 12 языках.
+- **Обновление UI, пресеты состава и слепое переключение в режиме `H`:** добавлено корректное масштабирование панелей и логотипа под соотношение сторон, компактный режим, скрытие всего UI (`H`) с возможностью слепого переключения сцен (`↑/↓` + `Enter`), быстрый выбор пресета состава вверху главного меню, блокировка `Tab` и прицела во время сцен, а также точный 1-в-1 спавн кожных оверлеев сохранённых персонажей.
+- **Продвинутые морфы тела (37 каналов) и подъём груди:** расширено меню внешности до всех 36 нативных контролов тела в 8 группах + прямой костный подъём груди (`±200%`), мгновенный перезахват мягких костей в сцене и удержание морфов для Люсии и Джейсона.
+- **Совместимость с VicePeds и обновлённый справочник установщика:** полная поддержка кастомных моделей VicePeds (`F3`, защита меша при раздевании, переключение и сохранение пола, спавн 1-в-1) и поддержка ссылок Nexus Mods в справочнике паков установщика.
 
 ### v2.1.5
 - **Strand-Hair Head-Tilt Baldness Fix (enabled by default):** Fixes the bald-spot bug on loose/unpinned strand hair (`smh`) during bent-over, tilted, and inverted head poses — **while keeping full GPU hair physics (`smh_sim`) active**. Injects Frame-N `SKEL_Head`-locked anatomical cranium & occiput shield colliders, positively inflates head capsules with high crown friction and swept-motion damping (while strictly preserving floor collision spheres), and expands the FP16 quantization bounding box (`UpdateBBox`) so loose hanging strands never clamp against box walls. Toggleable in-game under **Settings → General → Hair baldness fix** (`enableHairBaldFix`).
