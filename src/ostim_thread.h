@@ -214,6 +214,8 @@ struct ThreadSnapshot {
     bool                       isTransition   = false;
     bool                       autoMode       = false;
     AutoModeStage              autoStage      = AutoModeStage::None;
+    Vector3                    sceneShiftWorld{};   // anchorPos_ - baseAnchorPos_ (meters)
+    float                      sceneShiftRotDeg = 0.0f;
     std::vector<ActorSnapshot> actors;
     std::vector<NavSnapshot>   navigations;
 };
@@ -476,6 +478,9 @@ public:
             anchorPos_            = furniture_.pos;
             anchorHeadingRad_     = furniture_.headingRad;
         }
+        baseAnchorPos_        = anchorPos_;
+        baseAnchorHeadingRad_ = anchorHeadingRad_;
+        sceneShiftRotDeg_     = 0.0f;
 
         // Resolve initial scene node
         const SceneNode* initial = startNode;
@@ -839,7 +844,7 @@ public:
             }
         }
 
-        // 2. Search current navigations for pullout / masturbate / cum / return
+        // 2. Search current navigations for pullout / masturbate / cum
         for (size_t i = 0; i < currentNode_->navigations.size(); ++i) {
             const NavOption& nav = currentNode_->navigations[i];
             const std::string dLow = strutil::toLower(nav.destination + " " + nav.description);
@@ -1001,9 +1006,12 @@ public:
 
     void setFurniture(const FurnitureSpot& spot) {
         if (!active_ || !spot.valid) return;
-        furniture_        = spot;
-        anchorPos_        = {spot.pos.x, spot.pos.y, spot.surfaceZ};
-        anchorHeadingRad_ = spot.headingRad;
+        furniture_            = spot;
+        anchorPos_            = {spot.pos.x, spot.pos.y, spot.surfaceZ};
+        anchorHeadingRad_     = spot.headingRad;
+        baseAnchorPos_        = anchorPos_;
+        baseAnchorHeadingRad_ = anchorHeadingRad_;
+        sceneShiftRotDeg_     = 0.0f;
 
         if (graph_ && currentNode_ &&
             !strutil::furnitureMatches(currentNode_->furnitureType, furniture_.type)) {
@@ -1041,6 +1049,53 @@ public:
         applyActorTransform(actorIdx);
         holdAllActorBodySizes();
         publishHairFloors();
+        publishSnapshot();
+    }
+
+    // Moves the entire scene (all actors together) in world space without disrupting animations or IK.
+    // Persists across pose transitions until the scene ends or furniture is changed.
+    void shiftSceneWorld(float worldDx, float worldDy, float worldDz, float dRotDeg) {
+        if (!active_ || !currentNode_) return;
+        if (!std::isfinite(worldDx + worldDy + worldDz + dRotDeg)) return;
+
+        const float newDx = std::clamp((anchorPos_.x - baseAnchorPos_.x) + worldDx, -50.0f, 50.0f);
+        const float newDy = std::clamp((anchorPos_.y - baseAnchorPos_.y) + worldDy, -50.0f, 50.0f);
+        const float newDz = std::clamp((anchorPos_.z - baseAnchorPos_.z) + worldDz, -20.0f, 20.0f);
+        anchorPos_.x = baseAnchorPos_.x + newDx;
+        anchorPos_.y = baseAnchorPos_.y + newDy;
+        anchorPos_.z = baseAnchorPos_.z + newDz;
+
+        if (std::fabs(dRotDeg) > 1e-4f) {
+            sceneShiftRotDeg_ += dRotDeg;
+            while (sceneShiftRotDeg_ >  180.0f) sceneShiftRotDeg_ -= 360.0f;
+            while (sceneShiftRotDeg_ < -180.0f) sceneShiftRotDeg_ += 360.0f;
+            anchorHeadingRad_ = baseAnchorHeadingRad_ + sceneShiftRotDeg_ * kDegToRad;
+        }
+
+        // Keep auto floor-lift from fighting an explicit manual vertical placement.
+        if (std::fabs(worldDz) > 1e-4f) {
+            autoFloorLocked_ = true;
+            autoFloorEasing_ = false;
+        }
+
+        hairFloorDirty_ = true;
+        applyAllActorTransforms();
+        holdAllActorBodySizes();
+        publishHairFloors();
+        publishSnapshot();
+    }
+
+    void resetScenePosition() {
+        if (!active_) return;
+        anchorPos_        = baseAnchorPos_;
+        anchorHeadingRad_ = baseAnchorHeadingRad_;
+        sceneShiftRotDeg_ = 0.0f;
+        hairFloorDirty_   = true;
+        if (currentNode_) {
+            applyAllActorTransforms();
+            holdAllActorBodySizes();
+            publishHairFloors();
+        }
         publishSnapshot();
     }
 
@@ -1460,7 +1515,10 @@ private:
     std::string                   comboKey_;
     FurnitureSpot                 furniture_{};
     Vector3                       anchorPos_{};
-    float                         anchorHeadingRad_ = 0.0f;
+    float                         anchorHeadingRad_     = 0.0f;
+    Vector3                       baseAnchorPos_{};
+    float                         baseAnchorHeadingRad_ = 0.0f;
+    float                         sceneShiftRotDeg_     = 0.0f;
 
     const SceneNode*              currentNode_      = nullptr;
     std::deque<const SceneNode*>  nodeQueue_;
@@ -3030,8 +3088,14 @@ private:
         snap.playbackSpeed  = currentPlaybackSpeed();
         snap.phaseSec       = phaseSec_;
         snap.durationSec    = sceneDurationSec_;
-        snap.autoMode       = autoMode_;
-        snap.autoStage      = autoStage_;
+        snap.autoMode         = autoMode_;
+        snap.autoStage        = autoStage_;
+        snap.sceneShiftWorld  = {
+            anchorPos_.x - baseAnchorPos_.x,
+            anchorPos_.y - baseAnchorPos_.y,
+            anchorPos_.z - baseAnchorPos_.z
+        };
+        snap.sceneShiftRotDeg = sceneShiftRotDeg_;
 
         const std::vector<std::string> names = actorNamesList();
 

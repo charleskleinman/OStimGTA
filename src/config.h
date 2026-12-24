@@ -7,7 +7,7 @@
 //   '  (VK_OEM_7)      : Toggle FreeCam
 //   ,  (VK_OEM_COMMA)  : Speed down
 //   .  (VK_OEM_PERIOD) : Speed up
-//   /  (VK_OEM_2)      : Open 6-DOF Alignment Editor
+//   /  (VK_OEM_2)      : Open Move & Position Editor (whole scene + per-actor 6-DOF)
 //   K                  : Open Scene Search Browser (in-scene)
 //   L                  : Toggle Auto-Mode (in-scene)
 //   P                  : Pullout / Climax action (in-scene)

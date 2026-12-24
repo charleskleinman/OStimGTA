@@ -349,6 +349,7 @@ enum class Str : uint16_t {
     AlignTitle,
     AlignSubtitle,
     AlignActor,
+    AlignAllScene,
     AlignStep,
     AlignOffsetX,
     AlignOffsetY,
@@ -358,6 +359,7 @@ enum class Str : uint16_t {
     AlignSosBend,
     AlignSosFlaccid,
     AlignReset,
+    AlignResetScene,
     AlignSave,
     AlignFooter,
 
@@ -500,6 +502,7 @@ enum class Str : uint16_t {
     MsgSurfaceGround,
     MsgFurnitureSelected,
     MsgAlignReset,
+    MsgScenePosReset,
     MsgAlignSaved,
     MsgAlignSaveErr,
     MsgConfigSaved,
@@ -787,7 +790,7 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     /* HudSpeed */
     {"Speed", "Vitesse", "Tempo", "Veloc.", "Veloc.", "Veloc.", "Prędk.", "Скорость", "속도", "速度", "速度", "速度"},
     /* HudAlign */
-    {"Align", "Align.", "Pos.", "Allin.", "Alinear", "Alinhar", "Pozycja", "Позиция", "정렬", "位置", "对齐", "對齊"},
+    {"Move/Pos", "Pos.", "Pos.", "Sposta", "Mover", "Mover", "Pozycja", "Позиция", "이동/위치", "移動/位置", "移动/位置", "移動/位置"},
     /* HudSearch */
     {"Search", "Cherch.", "Suche", "Cerca", "Buscar", "Buscar", "Szukaj", "Поиск", "검색", "検索", "搜索", "搜尋"},
     /* HudAuto */
@@ -959,7 +962,7 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     /* SceneFreeCam */
     {"FreeCam", "Caméra libre", "Freie Kamera", "FreeCam", "Cámara libre", "Câmera livre", "Wolna kamera", "Свободная камера", "자유 카메라", "フリーカメラ", "自由镜头", "自由鏡頭"},
     /* SceneAlign */
-    {"Alignment", "Alignement", "Ausrichtung", "Allineamento", "Alineación", "Alinhamento", "Wyrównanie", "Выравнивание", "위치 정렬", "位置調整", "位置对齐", "位置對齊"},
+    {"Move & Position", "Déplacer / Position", "Bewegen / Position", "Sposta / Posizione", "Mover / Posición", "Mover / Posição", "Przesuń / Pozycja", "Переместить / Позиция", "이동 및 위치", "移動 / 位置調整", "移动与位置", "移動與位置"},
     /* SceneSearch */
     {"Browse All Scenes", "Parcourir les scènes", "Alle Szenen suchen", "Sfoglia scene", "Explorar escenas", "Explorar cenas", "Przeglądaj sceny", "Поиск всех сцен", "모든 장면 검색", "全シーン検索", "浏览所有场景", "瀏覽所有場景"},
     /* SceneFurniture */
@@ -984,30 +987,32 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
 
     // ---- ALIGN_MENU ----
     /* AlignTitle */
-    {"6-DOF Alignment", "Alignement 6-DOF", "6-DOF-Ausrichtung", "Allineamento 6-DOF", "Alineación 6-DOF", "Alinhamento 6-DOF", "Wyrównanie 6-DOF", "Выравнивание 6-DOF", "6-DOF 위치 정렬", "6-DOF 位置調整", "6-DOF 位置对齐", "6-DOF 位置對齊"},
+    {"Move & Position", "Déplacer et Position", "Bewegen & Position", "Sposta e Posizione", "Mover y Posición", "Mover e Posição", "Przesuń i Pozycja", "Перемещение и позиция", "이동 및 위치 조정", "移動・位置調整", "移动与位置调整", "移動與位置調整"},
     /* AlignSubtitle */
-    {"Real-time fine position adjustment",
-     "Ajustement précis en temps réel",
-     "Feinjustierung in Echtzeit",
-     "Regolazione fine in tempo reale",
-     "Ajuste fino en tiempo real",
-     "Ajuste fino em tempo real",
-     "Precyzyjna regulacja w czasie rzecz.",
-     "Точная подстройка позиции в реальном времени",
-     "실시간 정밀 위치 조정",
-     "リアルタイム位置微調整",
-     "实时精细位置调整",
-     "即時精細位置調整"},
+    {"Move all characters or fine-tune one",
+     "Déplacer tous les persos ou ajuster un",
+     "Alle bewegen oder einzelnen anpassen",
+     "Sposta tutti o regola un personaggio",
+     "Mover todos o ajustar un personaje",
+     "Mover todos ou ajustar um personagem",
+     "Przesuń wszystkich lub jedną postać",
+     "Сдвиг всех персонажей или подгонка одного",
+     "전체 이동 또는 개별 캐릭터 조정",
+     "全員移動または個別キャラ調整",
+     "整体移动角色或微调单个角色",
+     "整體移動角色或微調單一角色"},
     /* AlignActor */
-    {"Actor", "Acteur", "Akteur", "Attore", "Actor", "Ator", "Aktor", "Актёр", "배우", "アクター", "角色", "角色"},
+    {"Target", "Cible", "Ziel", "Target", "Objetivo", "Alvo", "Cel", "Кого двигать", "대상", "対象", "目标", "目標"},
+    /* AlignAllScene */
+    {"All Actors (Scene)", "Tous (Scène)", "Alle (Szene)", "Tutti (Scena)", "Todos (Escena)", "Todos (Cena)", "Wszyscy (Scena)", "Все актёры (Сцена)", "전체 배우 (장면)", "全員 (シーン)", "全部角色 (场景)", "全部角色 (場景)"},
     /* AlignStep */
     {"Step Size", "Pas", "Schrittweite", "Passo", "Paso", "Passo", "Krok", "Шаг смещения", "조정 단위", "調整幅", "步进", "步進"},
     /* AlignOffsetX */
-    {"Offset X", "Décalage X", "Versatz X", "Offset X", "Desplaz. X", "Desloc. X", "Przesunięcie X", "Смещение X", "X 오프셋", "X オフセット", "X 偏移", "X 偏移"},
+    {"Left / Right (X)", "Gauche / Droite (X)", "Links / Rechts (X)", "Sinistra / Destra (X)", "Izq. / Der. (X)", "Esq. / Dir. (X)", "Lewo / Prawo (X)", "Влево / Вправо (X)", "좌 / 우 (X)", "左 / 右 (X)", "左 / 右 (X)", "左 / 右 (X)"},
     /* AlignOffsetY */
-    {"Offset Y", "Décalage Y", "Versatz Y", "Offset Y", "Desplaz. Y", "Desloc. Y", "Przesunięcie Y", "Смещение Y", "Y 오프셋", "Y オフセット", "Y 偏移", "Y 偏移"},
+    {"Forward / Back (Y)", "Avant / Arrière (Y)", "Vor / Zurück (Y)", "Avanti / Indietro (Y)", "Adelante / Atrás (Y)", "Frente / Trás (Y)", "Przód / Tył (Y)", "Вперёд / Назад (Y)", "앞 / 뒤 (Y)", "前 / 後 (Y)", "前 / 后 (Y)", "前 / 後 (Y)"},
     /* AlignOffsetZ */
-    {"Height Z", "Hauteur Z", "Höhe Z", "Altezza Z", "Altura Z", "Altura Z", "Wysokość Z", "Высота Z", "Z 높이", "Z 高さ", "Z 高度", "Z 高度"},
+    {"Up / Down (Z)", "Haut / Bas (Z)", "Hoch / Runter (Z)", "Su / Giù (Z)", "Arriba / Abajo (Z)", "Cima / Baixo (Z)", "Góra / Dół (Z)", "Вверх / Вниз (Z)", "위 / 아래 (Z)", "上 / 下 (Z)", "上 / 下 (Z)", "上 / 下 (Z)"},
     /* AlignRotation */
     {"Rotation (°)", "Rotation (°)", "Drehung (°)", "Rotazione (°)", "Rotación (°)", "Rotação (°)", "Obrót (°)", "Поворот (°)", "회전 (°)", "回転 (°)", "旋转 (°)", "旋轉 (°)"},
     /* AlignScale */
@@ -1018,21 +1023,23 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     {"Flaccid (-10)", "Flasque (-10)", "Schlaff (-10)", "Flaccido (-10)", "Flácido (-10)", "Flácido (-10)", "Wiotki (-10)", "Вялый (-10)", "이완 (-10)", "弛緩 (-10)", "松弛 (-10)", "鬆弛 (-10)"},
     /* AlignReset */
     {"Reset Pose", "Réinitialiser pose", "Pose zurücksetzen", "Ripristina posa", "Restablecer pose", "Redefinir pose", "Resetuj pozę", "Сбросить позу", "포즈 초기화", "ポーズ初期化", "重置姿势", "重置姿勢"},
+    /* AlignResetScene */
+    {"Reset Scene Position", "Réinit. position scène", "Szenenposition zurücks.", "Ripristina pos. scena", "Restablecer posición", "Redefinir pos. cena", "Resetuj pozycję sceny", "Сбросить позицию сцены", "장면 위치 초기화", "シーン位置をリセット", "重置场景位置", "重設場景位置"},
     /* AlignSave */
     {"Save to alignment.json", "Enreg. alignment.json", "In alignment.json sp.", "Salva alignment.json", "Guardar alignment.json", "Salvar alignment.json", "Zapisz alignment.json", "Сохранить в alignment.json", "alignment.json 저장", "alignment.json に保存", "保存到 alignment.json", "儲存到 alignment.json"},
     /* AlignFooter */
-    {"↑/↓ Param   ←/→ Adjust   Enter Action   Esc Back",
-     "↑/↓ Param.   ←/→ Ajuster   Entrée Action   Échap Retour",
-     "↑/↓ Param.   ←/→ Ändern   Enter Aktion   Esc Zurück",
-     "↑/↓ Param.   ←/→ Regola   Invio Azione   Esc Indietro",
-     "↑/↓ Parám.   ←/→ Ajustar   Enter Acción   Esc Atrás",
-     "↑/↓ Parâm.   ←/→ Ajustar   Enter Ação   Esc Voltar",
-     "↑/↓ Param.   ←/→ Zmień   Enter Akcja   Esc Wstecz",
-     "↑/↓ Параметр   ←/→ Изменить   Enter Действие   Esc Назад",
-     "↑/↓ 항목   ←/→ 조정   Enter 실행   Esc 뒤로",
-     "↑/↓ 項目   ←/→ 調整   Enter 実行   Esc 戻る",
-     "↑/↓ 参数   ←/→ 调整   Enter 执行   Esc 返回",
-     "↑/↓ 參數   ←/→ 調整   Enter 執行   Esc 返回"},
+    {"↑/↓ Row  ←/→ Move  Shift+←/→ 5×  Esc Back",
+     "↑/↓ Ligne  ←/→ Bouger  Shift+←/→ 5×  Échap Retour",
+     "↑/↓ Zeile  ←/→ Bewegen  Shift+←/→ 5×  Esc Zurück",
+     "↑/↓ Riga  ←/→ Sposta  Shift+←/→ 5×  Esc Indietro",
+     "↑/↓ Fila  ←/→ Mover  Shift+←/→ 5×  Esc Atrás",
+     "↑/↓ Linha  ←/→ Mover  Shift+←/→ 5×  Esc Voltar",
+     "↑/↓ Wiersz  ←/→ Przesuń  Shift+←/→ 5×  Esc Wstecz",
+     "↑/↓ Строка  ←/→ Сдвиг  Shift+←/→ 5×  Esc Назад",
+     "↑/↓ 항목  ←/→ 이동  Shift+←/→ 5×  Esc 뒤로",
+     "↑/↓ 項目  ←/→ 移動  Shift+←/→ 5×  Esc 戻る",
+     "↑/↓ 行  ←/→ 移动  Shift+←/→ 5×  Esc 返回",
+     "↑/↓ 列  ←/→ 移動  Shift+←/→ 5×  Esc 返回"},
 
     // ---- SEARCH_MENU ----
     /* SearchTitle */
@@ -1419,7 +1426,7 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     /* KbSpeedUp */
     {"Speed +", "Vitesse +", "Tempo +", "Velocità +", "Velocidad +", "Velocidade +", "Prędkość +", "Скорость +", "속도 +", "速度 +", "速度 +", "速度 +"},
     /* KbAlignMenu */
-    {"Alignment Menu", "Menu alignement", "Ausrichtungsmenü", "Menu allineamento", "Menú alineación", "Menu alinhamento", "Menu wyrównania", "Меню выравнивания", "위치 정렬 메뉴", "位置調整メニュー", "对齐菜单", "對齊選單"},
+    {"Move & Position", "Déplacer / Position", "Bewegen / Position", "Sposta / Posizione", "Mover / Posición", "Mover / Posição", "Przesuń / Pozycja", "Перемещение / Позиция", "이동 및 위치", "移動・位置調整", "移动与位置", "移動與位置"},
     /* KbSearchMenu */
     {"Scene Search", "Recherche scènes", "Szenensuche", "Ricerca scene", "Buscar escenas", "Buscar cenas", "Szukaj scen", "Поиск сцен", "장면 검색", "シーン検索", "场景搜索", "場景搜尋"},
     /* KbAutoMode */
@@ -1676,6 +1683,8 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     {"Selected furniture: ", "Meuble sélectionné : ", "Gewähltes Möbel: ", "Mobile selezionato: ", "Mueble seleccionado: ", "Móvel selecionado: ", "Wybrany mebel: ", "Выбрана мебель: ", "선택한 가구: ", "選択した家具: ", "已选家具: ", "已選家具: "},
     /* MsgAlignReset */
     {"Alignment reset", "Alignement réinitialisé", "Ausrichtung zurückgesetzt", "Allineamento ripristinato", "Alineación restablecida", "Alinhamento redefinido", "Wyrównanie zresetowane", "Выравнивание сброшено", "위치 정렬 초기화됨", "位置調整をリセット", "对齐已重置", "對齊已重設"},
+    /* MsgScenePosReset */
+    {"Scene position reset", "Position de la scène réinit.", "Szenenposition zurückgesetzt", "Posizione scena ripristinata", "Posición de escena restablecida", "Posição da cena redefinida", "Pozycja sceny zresetowana", "Позиция сцены сброшена", "장면 위치 초기화됨", "シーン位置をリセットしました", "场景位置已重置", "場景位置已重設"},
     /* MsgAlignSaved */
     {"Alignment saved to alignment.json", "Alignement sauvé dans alignment.json", "Ausrichtung in alignment.json gespeichert", "Allineamento salvato in alignment.json", "Alineación guardada en alignment.json", "Alinhamento salvo em alignment.json", "Wyrównanie zapisane w alignment.json", "Выравнивание сохранено в alignment.json", "alignment.json에 정렬 저장됨", "alignment.json に保存しました", "对齐已保存到 alignment.json", "對齊已儲存至 alignment.json"},
     /* MsgAlignSaveErr */

@@ -15,7 +15,7 @@
 //   End              : End active scene cleanly (in-scene)
 //   '                : Toggle FreeCam FreeFly <-> Off (in-scene; Tab/O = Orbit, Z/X or [/] = FOV, Shift/Ctrl = Speed)
 //   , / .            : Speed down / up (in-scene)
-//   /                : Toggle 6-DOF Alignment Editor (in-scene)
+//   /                : Toggle Move & Position Editor (whole scene + per-actor 6-DOF, in-scene)
 //   K                : Toggle Scene Search Browser (in-scene)
 //   L                : Toggle AutoMode AI Director (in-scene)
 //   P                : Pullout / Climax action (in-scene)
@@ -2439,6 +2439,54 @@ static const SavedCharacter* resolveSelectableChar(int idx, SavedCharacter& /*sc
     return g_savedChars.get(static_cast<size_t>(idx));
 }
 
+// Computes horizontal camera-relative right/forward unit vectors so whole-scene movement
+// ("Left/Right", "Forward/Back") always matches what the user sees on screen in every camera mode.
+static void getActiveCamHorizontalBasis(float& outRightX, float& outRightY,
+                                        float& outFwdX,   float& outFwdY) {
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    float yaw = 0.0f;
+    bool  haveYaw = false;
+
+    if (g_freeCam.isActive()) {
+        yaw = g_freeCam.getCamYawRad();
+        haveYaw = std::isfinite(yaw);
+    } else if (g_cineCam.isActive()) {
+        const auto& cp = g_cineCam.currentPose();
+        if (cp.hasBasis) {
+            const float hx  = cp.camFwd.x;
+            const float hy  = cp.camFwd.y;
+            const float len = std::sqrt(hx * hx + hy * hy);
+            if (std::isfinite(len) && len > 1e-3f) {
+                outFwdX   = hx / len;
+                outFwdY   = hy / len;
+                outRightX =  outFwdY;
+                outRightY = -outFwdX;
+                return;
+            }
+        }
+        yaw = cp.yawRad;
+        haveYaw = std::isfinite(yaw);
+    } else {
+        g_freeCam.ensureRotationUnits();
+        const Vector3 gpRot = nat::getGameplayCamRot(2);
+        if (std::isfinite(gpRot.z)) {
+            yaw = g_freeCam.rotIsDegrees() ? (gpRot.z * kDegToRad) : gpRot.z;
+            haveYaw = true;
+        }
+    }
+
+    if (!haveYaw) {
+        yaw = g_thread.isActive() ? g_thread.anchorHeadingRad() : 0.0f;
+        if (!std::isfinite(yaw)) yaw = 0.0f;
+    }
+    const float sy = std::sin(yaw);
+    const float cy = std::cos(yaw);
+    outFwdX   = -sy;
+    outFwdY   =  cy;
+    outRightX =  cy;
+    outRightY =  sy;
+}
+
 // ============================================================================
 //  UiCommand Dispatcher (runs exclusively on scriptMain fiber)
 // ============================================================================
@@ -2830,6 +2878,30 @@ static void processUiCommands() {
                 } else {
                     setBanner(i18n::tr(i18n::Str::MsgAlignSaveErr), 3000ULL, true);
                 }
+                break;
+            }
+
+            case ui::UiCommandType::SCENE_SHIFT: {
+                if (!g_thread.isActive() || !g_thread.currentNode()) break;
+                float rx = 1.0f, ry = 0.0f, fx = 0.0f, fy = 1.0f;
+                getActiveCamHorizontalBasis(rx, ry, fx, fy);
+                const float d = cmd.floatArg;
+                switch (cmd.subArg) {
+                    case 0: g_thread.shiftSceneWorld(rx * d, ry * d, 0.0f, 0.0f); break;  // Left / Right
+                    case 1: g_thread.shiftSceneWorld(fx * d, fy * d, 0.0f, 0.0f); break;  // Forward / Back
+                    case 2: g_thread.shiftSceneWorld(0.0f, 0.0f, d, 0.0f); break;         // Up / Down
+                    case 3: g_thread.shiftSceneWorld(0.0f, 0.0f, 0.0f, d); break;         // Rotation (deg)
+                    default: break;
+                }
+                g_viewDirty = true;
+                break;
+            }
+
+            case ui::UiCommandType::SCENE_SHIFT_RESET: {
+                if (!g_thread.isActive()) break;
+                g_thread.resetScenePosition();
+                setBanner(i18n::tr(i18n::Str::MsgScenePosReset), 2000ULL, false);
+                g_viewDirty = true;
                 break;
             }
 
@@ -4211,6 +4283,14 @@ static void publishUiViewState() {
         v.rolePermTotal   = snap.rolePermTotal;
         v.speedMultiplier = snap.playbackSpeed;
         v.autoModeActive  = snap.autoMode;
+        {
+            float rx = 1.0f, ry = 0.0f, fx = 0.0f, fy = 1.0f;
+            getActiveCamHorizontalBasis(rx, ry, fx, fy);
+            v.sceneShiftX   = snap.sceneShiftWorld.x * rx + snap.sceneShiftWorld.y * ry;
+            v.sceneShiftY   = snap.sceneShiftWorld.x * fx + snap.sceneShiftWorld.y * fy;
+            v.sceneShiftZ   = snap.sceneShiftWorld.z;
+            v.sceneShiftRot = snap.sceneShiftRotDeg;
+        }
 
         bool anyUndressed = false;
         v.actors.reserve(snap.actors.size());

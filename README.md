@@ -63,7 +63,7 @@
 | `C` *(RU `С`)* | Cycle **Cinematic Director → First-Person POV (per actor) → Off** (`Tab` / `O` — next cut / switch POV; `[`/`]` or wheel — FOV) |
 | **Mouse Wheel** | Zoom camera in / out |
 | `,` / `.` | Decrease / increase speed |
-| `/` | Open / close **Position Alignment & Angle Editor** |
+| `/` | Open / close **Move & Position Editor** (shift all characters together or fine-tune one actor) |
 | `K` | Open / close **Scene Search** (`R` — stage filter, `X` — expand sequence) |
 | `L` | Toggle **Auto-Mode** |
 | `P` | **Pullout / Climax** |

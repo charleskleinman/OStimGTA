@@ -874,6 +874,7 @@ public:
     float    distMult() const         { return distMult_; }
     float    handheldStrength() const { return handheldStrength_; }
     float    lastWallMaxDist() const  { return lastWallMaxDist_; }
+    const cine_math::CameraPose& currentPose() const { return curPose_; }
 
     void tick(float dtSec,
               const cine_math::ShotContext& ctx,

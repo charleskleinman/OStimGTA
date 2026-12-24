@@ -324,6 +324,10 @@ struct UiViewState {
     // Actors (excitement bars & alignment)
     std::vector<ActorHudView>      actors;
     std::vector<AlignSlotView>     alignSlots;
+    float                          sceneShiftX   = 0.0f;  // whole-scene shift (Left/Right, meters)
+    float                          sceneShiftY   = 0.0f;  // whole-scene shift (Forward/Back, meters)
+    float                          sceneShiftZ   = 0.0f;  // whole-scene shift (Up/Down, meters)
+    float                          sceneShiftRot = 0.0f;  // whole-scene yaw offset (degrees)
 
     // Outbound navigation items for current scene
     std::vector<NavItemView>       navItems;
@@ -454,6 +458,8 @@ enum class UiCommandType : uint8_t {
     ALIGN_ADJUST,           // intArg = actorSlot, subArg = axis(0=X,1=Y,2=Z,3=Rot,4=Scale,5=SoS), floatArg = delta
     ALIGN_RESET,            // intArg = actorSlot (-1 = all)
     ALIGN_SAVE,
+    SCENE_SHIFT,            // subArg = axis(0=Left/Right,1=Fwd/Back,2=Up/Down,3=Rot), floatArg = delta
+    SCENE_SHIFT_RESET,      // resets whole-scene anchor position/rotation back to start
     APPLY_SETTINGS,         // configPayload = updated OStimConfig
     SAVE_CONFIG,            // configPayload = updated OStimConfig
     DUMP_SKELETON,
@@ -763,7 +769,8 @@ public:
             alignActorIdx_       = 0;
         } else {
             actorsMenuTargetIdx_ = std::clamp(actorsMenuTargetIdx_, 0, actorCnt - 1);
-            alignActorIdx_       = std::clamp(alignActorIdx_, 0, actorCnt - 1);
+            // alignActorIdx_: 0 = All Actors (Whole Scene), 1..actorCnt = individual actor slot 0..actorCnt-1
+            alignActorIdx_       = std::clamp(alignActorIdx_, 0, actorCnt);
         }
         updateHighlightedActorLocked();
     }
@@ -1265,9 +1272,10 @@ public:
     }
 
 private:
-    static constexpr float kAlignPosSteps[4] = {0.005f, 0.01f, 0.05f, 0.10f};
-    static constexpr float kAlignRotSteps[4] = {1.0f,   5.0f,  15.0f, 30.0f};
-    static constexpr float kAlignSclSteps[4] = {0.005f, 0.01f, 0.02f, 0.05f};
+    static constexpr int   kAlignStepCount = 6;
+    static constexpr float kAlignPosSteps[kAlignStepCount] = {0.005f, 0.01f, 0.05f, 0.10f, 0.25f, 0.50f};
+    static constexpr float kAlignRotSteps[kAlignStepCount] = {1.0f,   5.0f,  15.0f, 30.0f, 45.0f, 90.0f};
+    static constexpr float kAlignSclSteps[kAlignStepCount] = {0.005f, 0.01f, 0.02f, 0.05f, 0.05f, 0.10f};
     static constexpr int   kSceneQuickActionCount = 17;
     static constexpr int   kSearchQueryCap        = 64;
     static constexpr int   kSearchQueryMaxLen     = kSearchQueryCap - 1;
@@ -1878,7 +1886,7 @@ private:
             } else if (panel_ == UiPanel::ACTORS_MENU) {
                 hi = std::clamp(actorsMenuTargetIdx_, 0, n - 1);
             } else if (panel_ == UiPanel::ALIGN_MENU) {
-                hi = std::clamp(alignActorIdx_, 0, n - 1);
+                hi = (alignActorIdx_ > 0) ? std::clamp(alignActorIdx_ - 1, 0, n - 1) : -1;
             } else if (panel_ == UiPanel::PHOTO_STUDIO_MENU && photoStudioTab_ == 0) {
                 hi = std::clamp(photoActorIdx_, 0, n - 1);
             }
@@ -1919,7 +1927,8 @@ private:
             scroll_ = 0;
         }
         if (p == UiPanel::ALIGN_MENU) {
-            if (alignActorIdx_ >= static_cast<int>(view_.alignSlots.size())) {
+            const int maxTarget = static_cast<int>(view_.alignSlots.size());
+            if (alignActorIdx_ < 0 || alignActorIdx_ > maxTarget) {
                 alignActorIdx_ = 0;
             }
         }
@@ -2349,44 +2358,68 @@ private:
     }
 
     void handleAlignMenuInputLocked(bool up, bool down, bool left, bool right, bool select, bool shiftDown) {
-        // Rows: 0=Actor, 1=Step, 2=X, 3=Y, 4=Z, 5=Rot, 6=Scale, 7=SoS Bend, 8=Reset, 9=Save
-        constexpr int kCount = 10;
-        const int secs[2] = {0, 8};
+        // Target 0 = All Actors (Whole Scene): 0=Target, 1=Step, 2=X, 3=Y, 4=Z, 5=Rot, 6=Reset Scene
+        // Target 1..N = Actor 0..N-1:          0=Target, 1=Step, 2=X, 3=Y, 4=Z, 5=Rot, 6=Scale, 7=SoS Bend, 8=Reset, 9=Save
+        const int actorCount  = std::max(1, static_cast<int>(view_.alignSlots.size()));
+        const int targetCount = actorCount + 1;  // 0 = Whole Scene, 1..actorCount = per-actor
+        alignActorIdx_ = std::clamp(alignActorIdx_, 0, targetCount - 1);
+        alignStepIdx_  = std::clamp(alignStepIdx_, 0, kAlignStepCount - 1);
+
+        const bool wholeScene = (alignActorIdx_ == 0);
+        const int kCount      = wholeScene ? 7 : 10;
+        const int secs[2]     = {0, wholeScene ? 6 : 8};
         stepCursorSection(cursor_, scroll_, kCount, up, down, shiftDown, secs, 2);
 
-        const int actorCount = std::max(1, static_cast<int>(view_.alignSlots.size()));
-        alignActorIdx_ = std::clamp(alignActorIdx_, 0, actorCount - 1);
         const int dir = right ? +1 : (left ? -1 : 0);
 
         if (cursor_ == 0 && (dir != 0 || select)) {
             const int d = (dir != 0) ? dir : +1;
-            alignActorIdx_ = (alignActorIdx_ + d + actorCount) % actorCount;
+            alignActorIdx_ = (alignActorIdx_ + d + targetCount) % targetCount;
+            const int newCount = (alignActorIdx_ == 0) ? 7 : 10;
+            if (cursor_ >= newCount) cursor_ = newCount - 1;
             updateHighlightedActorLocked();
         } else if (cursor_ == 1 && (dir != 0 || select)) {
             const int d = (dir != 0) ? dir : +1;
-            alignStepIdx_ = (alignStepIdx_ + d + 4) % 4;
-        } else if (cursor_ >= 2 && cursor_ <= 6 && dir != 0) {
-            const int axis = cursor_ - 2;  // 0=X,1=Y,2=Z,3=Rot,4=Scale
-            float step = kAlignPosSteps[alignStepIdx_];
-            if (axis == 3) step = kAlignRotSteps[alignStepIdx_];
-            if (axis == 4) step = kAlignSclSteps[alignStepIdx_];
-            UiCommand cmd;
-            cmd.type     = UiCommandType::ALIGN_ADJUST;
-            cmd.intArg   = alignActorIdx_;
-            cmd.subArg   = axis;
-            cmd.floatArg = step * static_cast<float>(dir);
-            pushCommand(std::move(cmd));
-        } else if (cursor_ == 7 && dir != 0) {
-            UiCommand cmd;
-            cmd.type     = UiCommandType::ALIGN_ADJUST;
-            cmd.intArg   = alignActorIdx_;
-            cmd.subArg   = 5;  // 5=SoS Bend (step 1, range -10..+9)
-            cmd.floatArg = static_cast<float>(dir);
-            pushCommand(std::move(cmd));
-        } else if (cursor_ == 8 && select) {
-            pushCommand({UiCommandType::ALIGN_RESET, alignActorIdx_});
-        } else if (cursor_ == 9 && select) {
-            pushCommand({UiCommandType::ALIGN_SAVE});
+            alignStepIdx_ = (alignStepIdx_ + d + kAlignStepCount) % kAlignStepCount;
+        } else if (wholeScene) {
+            if (cursor_ >= 2 && cursor_ <= 5 && dir != 0) {
+                const int axis = cursor_ - 2;  // 0=Left/Right, 1=Fwd/Back, 2=Up/Down, 3=Rot
+                float step = (axis == 3) ? kAlignRotSteps[alignStepIdx_] : kAlignPosSteps[alignStepIdx_];
+                if (shiftDown) step *= (axis == 3) ? 2.0f : 5.0f;
+                UiCommand cmd;
+                cmd.type     = UiCommandType::SCENE_SHIFT;
+                cmd.subArg   = axis;
+                cmd.floatArg = step * static_cast<float>(dir);
+                pushCommand(std::move(cmd));
+            } else if (cursor_ == 6 && select) {
+                pushCommand({UiCommandType::SCENE_SHIFT_RESET});
+            }
+        } else {
+            const int slot = alignActorIdx_ - 1;
+            if (cursor_ >= 2 && cursor_ <= 6 && dir != 0) {
+                const int axis = cursor_ - 2;  // 0=X,1=Y,2=Z,3=Rot,4=Scale
+                float step = kAlignPosSteps[alignStepIdx_];
+                if (axis == 3) step = kAlignRotSteps[alignStepIdx_];
+                if (axis == 4) step = kAlignSclSteps[alignStepIdx_];
+                if (shiftDown) step *= (axis == 3 || axis == 4) ? 2.0f : 5.0f;
+                UiCommand cmd;
+                cmd.type     = UiCommandType::ALIGN_ADJUST;
+                cmd.intArg   = slot;
+                cmd.subArg   = axis;
+                cmd.floatArg = step * static_cast<float>(dir);
+                pushCommand(std::move(cmd));
+            } else if (cursor_ == 7 && dir != 0) {
+                UiCommand cmd;
+                cmd.type     = UiCommandType::ALIGN_ADJUST;
+                cmd.intArg   = slot;
+                cmd.subArg   = 5;  // 5=SoS Bend (step 1, range -10..+9)
+                cmd.floatArg = static_cast<float>(dir);
+                pushCommand(std::move(cmd));
+            } else if (cursor_ == 8 && select) {
+                pushCommand({UiCommandType::ALIGN_RESET, slot});
+            } else if (cursor_ == 9 && select) {
+                pushCommand({UiCommandType::ALIGN_SAVE});
+            }
         }
     }
 
@@ -4232,82 +4265,114 @@ private:
         drawText(foot, x + 0.008f, fy + 0.0065f, 0.0105f, col::kTextDim, 0);
     }
 
-    // 4. ALIGN_MENU (6-DOF Real-Time Alignment Editor)
-    void drawAlignMenu(const UiViewState& st, int cursor, int actorIdx, int stepIdx) {
+    // 4. ALIGN_MENU (Whole-Scene Move & Per-Actor 6-DOF Position Editor)
+    void drawAlignMenu(const UiViewState& st, int cursor, int targetIdx, int stepIdx) {
+        const bool wholeScene = (targetIdx <= 0);
+        const int  safeStep   = std::clamp(stepIdx, 0, kAlignStepCount - 1);
+        const int  rowCount   = wholeScene ? 7 : 10;
+
         const float x = panelWidth(0.018f);
         constexpr float y = 0.045f;
-        const float w = panelWidth(0.265f);
+        const float w = panelWidth(0.295f);
         constexpr float headerH = 0.056f;
         constexpr float rowH    = 0.036f;
         constexpr float footerH = 0.030f;
-        constexpr int   kRows   = 11;
-        constexpr float h       = headerH + kRows * rowH + footerH + 0.012f;
+        const float h           = headerH + static_cast<float>(rowCount) * rowH + footerH + 0.012f;
 
         using i18n::Str;
         using i18n::tr;
         drawFrameBox(x, y, w, h, col::kPanelBg, col::kBorder);
         drawPanelHeader(x, y, w, headerH, tr(Str::AlignTitle),
-                        tr(Str::AlignSubtitle), col::kAccentBlue);
-
-        AlignSlotView slot{};
-        if (!st.alignSlots.empty()) {
-            const size_t safeIdx = static_cast<size_t>(
-                std::clamp(actorIdx, 0, static_cast<int>(st.alignSlots.size()) - 1));
-            slot = st.alignSlots[safeIdx];
-        } else {
-            slot.label = std::string(tr(Str::ActorLabel)) + " 0";
-        }
+                        tr(Str::AlignSubtitle), wholeScene ? col::kAccentTeal : col::kAccentBlue);
 
         const char* uM = tr(Str::UnitMeters);
         char stepBuf[48];
         std::snprintf(stepBuf, sizeof(stepBuf), "◄ %.3f%s / %.0f° ►",
-                      kAlignPosSteps[stepIdx], uM, kAlignRotSteps[stepIdx]);
+                      kAlignPosSteps[safeStep], uM, kAlignRotSteps[safeStep]);
 
-        const std::string fallbackActor = std::string(tr(Str::ActorLabel)) + " " + std::to_string(actorIdx);
-        char valBuf[kRows][64];
-        std::snprintf(valBuf[0], sizeof(valBuf[0]), "◄ %s ►",
-                      slot.label.empty() ? fallbackActor.c_str() : slot.label.c_str());
-        std::snprintf(valBuf[1], sizeof(valBuf[1]), "%s", stepBuf);
-        std::snprintf(valBuf[2], sizeof(valBuf[2]), "◄ %+.3f %s ►", slot.offsetX, uM);
-        std::snprintf(valBuf[3], sizeof(valBuf[3]), "◄ %+.3f %s ►", slot.offsetY, uM);
-        std::snprintf(valBuf[4], sizeof(valBuf[4]), "◄ %+.3f %s ►", slot.offsetZ, uM);
-        std::snprintf(valBuf[5], sizeof(valBuf[5]), "◄ %+.1f° ►",  slot.rotation);
-        std::snprintf(valBuf[6], sizeof(valBuf[6]), "◄ %.2fx ►",   slot.scale);
-        if (slot.sosBend <= -10) {
-            std::snprintf(valBuf[7], sizeof(valBuf[7]), "◄ %s ►", tr(Str::AlignSosFlaccid));
+        constexpr int kMaxRows = 10;
+        char        valBuf[kMaxRows][64]{};
+        const char* labels[kMaxRows]{};
+
+        if (wholeScene) {
+            std::snprintf(valBuf[0], sizeof(valBuf[0]), "◄ %s ►", tr(Str::AlignAllScene));
+            std::snprintf(valBuf[1], sizeof(valBuf[1]), "%s", stepBuf);
+            std::snprintf(valBuf[2], sizeof(valBuf[2]), "◄ %+.3f %s ►", st.sceneShiftX, uM);
+            std::snprintf(valBuf[3], sizeof(valBuf[3]), "◄ %+.3f %s ►", st.sceneShiftY, uM);
+            std::snprintf(valBuf[4], sizeof(valBuf[4]), "◄ %+.3f %s ►", st.sceneShiftZ, uM);
+            std::snprintf(valBuf[5], sizeof(valBuf[5]), "◄ %+.1f° ►",  st.sceneShiftRot);
+            std::snprintf(valBuf[6], sizeof(valBuf[6]), "[Enter]");
+
+            labels[0] = tr(Str::AlignActor);
+            labels[1] = tr(Str::AlignStep);
+            labels[2] = tr(Str::AlignOffsetX);
+            labels[3] = tr(Str::AlignOffsetY);
+            labels[4] = tr(Str::AlignOffsetZ);
+            labels[5] = tr(Str::AlignRotation);
+            labels[6] = tr(Str::AlignResetScene);
         } else {
-            std::snprintf(valBuf[7], sizeof(valBuf[7]), "◄ %+d ►", slot.sosBend);
-        }
-        std::snprintf(valBuf[8], sizeof(valBuf[8]), "[Enter]");
-        std::snprintf(valBuf[9], sizeof(valBuf[9]), "[Enter]");
+            const int actorSlot = targetIdx - 1;
+            AlignSlotView slot{};
+            if (!st.alignSlots.empty()) {
+                const size_t safeIdx = static_cast<size_t>(
+                    std::clamp(actorSlot, 0, static_cast<int>(st.alignSlots.size()) - 1));
+                slot = st.alignSlots[safeIdx];
+            } else {
+                slot.label = std::string(tr(Str::ActorLabel)) + " 0";
+            }
 
-        const char* labels[kRows] = {
-            tr(Str::AlignActor),
-            tr(Str::AlignStep),
-            tr(Str::AlignOffsetX),
-            tr(Str::AlignOffsetY),
-            tr(Str::AlignOffsetZ),
-            tr(Str::AlignRotation),
-            tr(Str::AlignScale),
-            tr(Str::AlignSosBend),
-            tr(Str::AlignReset),
-            tr(Str::AlignSave),
-        };
+            const std::string fallbackActor = std::string(tr(Str::ActorLabel)) + " " + std::to_string(actorSlot);
+            std::snprintf(valBuf[0], sizeof(valBuf[0]), "◄ %s ►",
+                          slot.label.empty() ? fallbackActor.c_str() : slot.label.c_str());
+            std::snprintf(valBuf[1], sizeof(valBuf[1]), "%s", stepBuf);
+            std::snprintf(valBuf[2], sizeof(valBuf[2]), "◄ %+.3f %s ►", slot.offsetX, uM);
+            std::snprintf(valBuf[3], sizeof(valBuf[3]), "◄ %+.3f %s ►", slot.offsetY, uM);
+            std::snprintf(valBuf[4], sizeof(valBuf[4]), "◄ %+.3f %s ►", slot.offsetZ, uM);
+            std::snprintf(valBuf[5], sizeof(valBuf[5]), "◄ %+.1f° ►",  slot.rotation);
+            std::snprintf(valBuf[6], sizeof(valBuf[6]), "◄ %.2fx ►",   slot.scale);
+            if (slot.sosBend <= -10) {
+                std::snprintf(valBuf[7], sizeof(valBuf[7]), "◄ %s ►", tr(Str::AlignSosFlaccid));
+            } else {
+                std::snprintf(valBuf[7], sizeof(valBuf[7]), "◄ %+d ►", slot.sosBend);
+            }
+            std::snprintf(valBuf[8], sizeof(valBuf[8]), "[Enter]");
+            std::snprintf(valBuf[9], sizeof(valBuf[9]), "[Enter]");
+
+            labels[0] = tr(Str::AlignActor);
+            labels[1] = tr(Str::AlignStep);
+            labels[2] = tr(Str::AlignOffsetX);
+            labels[3] = tr(Str::AlignOffsetY);
+            labels[4] = tr(Str::AlignOffsetZ);
+            labels[5] = tr(Str::AlignRotation);
+            labels[6] = tr(Str::AlignScale);
+            labels[7] = tr(Str::AlignSosBend);
+            labels[8] = tr(Str::AlignReset);
+            labels[9] = tr(Str::AlignSave);
+        }
+
+        const int sepRow = wholeScene ? 6 : 8;
+        const uint32_t accent = wholeScene ? col::kAccentTeal : col::kAccentBlue;
+        const uint32_t selBg  = wholeScene ? 0x14B8A638u : 0x3B82F638u;
 
         const float listY = y + headerH + 0.006f;
-        for (int i = 0; i < kRows; ++i) {
+        for (int i = 0; i < rowCount; ++i) {
             const float ry = listY + static_cast<float>(i) * rowH;
             const bool sel = (i == cursor);
-            if (i == 8) {
+            if (i == sepRow) {
                 drawRect(x + 0.010f, ry - 0.001f, w - 0.020f, 0.0014f, col::kSeparator);
             }
             if (sel) {
-                drawRect(x + 0.006f, ry + 0.002f, w - 0.012f, rowH - 0.004f, 0x3B82F638u);
-                drawRect(x + 0.006f, ry + 0.002f, 0.0032f, rowH - 0.004f, col::kAccentBlue);
+                drawRect(x + 0.006f, ry + 0.002f, w - 0.012f, rowH - 0.004f, selBg);
+                drawRect(x + 0.006f, ry + 0.002f, 0.0032f, rowH - 0.004f, accent);
             }
-            const uint32_t vc = (i == 9) ? col::kAccentGreen
-                              : (i == 8) ? col::kAccentAmber
-                              : (sel ? col::kAccentBlue : col::kTextPrimary);
+            uint32_t vc = sel ? accent : col::kTextPrimary;
+            if (wholeScene) {
+                if (i == 0) vc = col::kAccentTeal;
+                else if (i == 6) vc = col::kAccentAmber;
+            } else {
+                if (i == 9) vc = col::kAccentGreen;
+                else if (i == 8) vc = col::kAccentAmber;
+            }
             drawText(labels[i], x + 0.014f, ry + 0.009f, 0.0140f,
                      sel ? col::kTextPrimary : col::kTextSecondary, 0);
             drawText(valBuf[i], x + w - 0.014f, ry + 0.009f, 0.0135f, vc, 2);
@@ -6124,8 +6189,8 @@ private:
     UiPanel               panel_          = UiPanel::NONE;
     int                   cursor_         = 0;
     int                   scroll_         = 0;
-    int                   alignActorIdx_  = 0;
-    int                   alignStepIdx_   = 1;  // Default 0.01m / 5°
+    int                   alignActorIdx_  = 0;  // 0 = All Actors (Whole Scene), 1..N = Actor 0..N-1
+    int                   alignStepIdx_   = 2;  // Default 0.05m / 15°
     SceneCategory         searchCategory_ = SceneCategory::ALL;
     int                   searchPackIdx_  = 0;  // 0 = "Все"
     SceneStage            searchStage_    = SceneStage::ALL;  // R: stage filter
