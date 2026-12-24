@@ -55,6 +55,7 @@ constexpr int      kMaxSpawnFrames    = 300;
 std::atomic<const pengvin_host_api_t*> g_host{nullptr};
 std::atomic<bool> g_shutting_down{false};
 std::atomic<bool> g_fibers_spawned{false};
+std::atomic<bool> g_gameplay_ready{false};
 
 std::string g_mod_dir;
 std::string g_data_dir;
@@ -218,21 +219,24 @@ struct ScriptEntry {
 std::mutex               g_scripts_mtx;
 std::vector<ScriptEntry> g_scripts;
 
-// Track which fiber owns the 2D UI draw buffer so Fiber 1's WAIT(0) never wipes Fiber 2's HUD.
-thread_local void (*g_cur_fiber_fn)() = nullptr;
-std::atomic<void*>  g_ui_fiber_fn{nullptr};
+// Script stacks can resume on a different worker. Never cache a TLS address
+// across a yield or use thread-local identity to decide whether to yield.
+__attribute__((noipa)) PvSehGuard* swapSehScope(PvSehGuard* next) {
+    auto* previous = g_sehScope;
+    g_sehScope = next;
+    return previous;
+}
 
-// PengVIn switches stacks, not threads. Don't expose the suspended script's
-// overlay ownership or fault recovery point to the scheduler or another script.
 bool yieldFiber(const pengvin_host_api_t* h, double ms) {
-    if (!g_cur_fiber_fn || !hasAbiV12(h) || !h->fibers.wait) return false;
-    const auto script = g_cur_fiber_fn;
-    auto* guard = g_sehScope;
-    g_sehScope = nullptr;
-    g_cur_fiber_fn = nullptr;
-    const bool resumed = h->fibers.wait(h->fibers.ctx, ms);
-    g_cur_fiber_fn = script;
-    g_sehScope = guard;
+    auto* guard = swapSehScope(nullptr);
+    // PengVIn resumes existing fibers even when tick reports no player. Keep
+    // their stacks suspended here during a reload, including nested WAITs.
+    bool resumed;
+    do {
+        resumed = h->fibers.wait(h->fibers.ctx, ms);
+        ms = 0;
+    } while (resumed && !g_gameplay_ready.load(std::memory_order_acquire));
+    swapSehScope(guard);
     return resumed;
 }
 
@@ -308,18 +312,8 @@ void probeImageSize(const std::string& path, int& outW, int& outH) {
     }
 }
 
-void commitUiDrawFrame() {
-    std::lock_guard<std::mutex> lk(g_draw_mtx);
-    g_front_cmds.swap(g_back_cmds);
-    g_back_cmds.clear();
-}
-
 void fiberTrampoline(uintptr_t rawFn) {
-    auto fn = reinterpret_cast<void (*)()>(rawFn);
-    if (!fn) return;
-    g_cur_fiber_fn = fn;
-    fn();
-    g_cur_fiber_fn = nullptr;
+    reinterpret_cast<void (*)()>(rawFn)();
 }
 
 // ============================================================================
@@ -499,30 +493,50 @@ BOOL finishSpawnTask(uint64_t base, uint64_t task, Entity* out) {
 // ============================================================================
 //  PengVIn Host Callbacks
 // ============================================================================
-void onTick(uintptr_t, uint32_t, double, bool) {
+// player_ready only means the player pointer is non-null. Match PengVIn's
+// world-load checks without looking up any entity while the world is changing.
+bool gameplayReady(const pengvin_host_api_t* h) {
+    constexpr uint64_t loadingScreen = 0x6F9A64F38E2B40A7ull;
+    constexpr uint64_t loadingScene  = 0x3888A0D530BA20AFull;
+    constexpr uint64_t playerSwitch  = 0xAD6886E212DF34E0ull;
+    constexpr uint64_t cutscene      = 0x5729033625EDA6F2ull;
+    constexpr uint64_t fadedIn       = 0x0430B50DC8065BD9ull;
+    auto matches = [h](uint64_t hash, bool expected) {
+        uint64_t result = 0;
+        return h->natives.invoke(hash, nullptr, 0, &result, 1) && ((result & 0xff) != 0) == expected;
+    };
+    return matches(loadingScreen, false) && matches(loadingScene, false) &&
+           matches(playerSwitch, false) && matches(cutscene, false) && matches(fadedIn, true);
+}
+
+void onTick(uintptr_t, uint32_t frame, double, bool playerReady) {
     if (g_shutting_down.load(std::memory_order_acquire)) return;
     const auto* h = g_host.load(std::memory_order_acquire);
     if (!h) return;
 
-    // Refresh combined input block mask each frame (PengVIn block_title auto-lapses each frame).
+    const bool ready = playerReady && gameplayReady(h);
+    if (ready != g_gameplay_ready.load(std::memory_order_relaxed)) {
+        g_gameplay_ready.store(ready, std::memory_order_release);
+        char line[96];
+        std::snprintf(line, sizeof(line), "[OStimGTA] %s at frame %u",
+                      ready ? "Gameplay ready" : "Suspending scripts for transition", frame);
+        logLine(line);
+    }
+    if (!ready) return;
     applyCombinedBlockMask();
 
-    // Spawn all scripts registered during ostim_pengvin_attach on the first script tick.
     if (!g_fibers_spawned.exchange(true, std::memory_order_acq_rel)) {
-        if (hasAbiV12(h) && h->fibers.spawn) {
-            std::lock_guard<std::mutex> lk(g_scripts_mtx);
-            for (auto& s : g_scripts) {
-                if (s.fn && s.handle == 0) {
-                    s.handle = h->fibers.spawn(h->fibers.ctx, fiberTrampoline,
-                                               reinterpret_cast<uintptr_t>(s.fn));
-                }
-            }
+        installSehGuard(h);
+        std::lock_guard<std::mutex> lk(g_scripts_mtx);
+        for (auto& s : g_scripts) {
+            s.handle = h->fibers.spawn(h->fibers.ctx, fiberTrampoline, reinterpret_cast<uintptr_t>(s.fn));
         }
     }
 }
 
 void onOverlay(uintptr_t, const pengvin_overlay_t* surface) {
-    if (g_shutting_down.load(std::memory_order_acquire) || !surface) return;
+    if (g_shutting_down.load(std::memory_order_acquire) || !surface ||
+        !g_gameplay_ready.load(std::memory_order_acquire)) return;
     const float W = surface->width  > 1.0f ? surface->width  : 1920.0f;
     const float H = surface->height > 1.0f ? surface->height : 1080.0f;
     g_overlay_w.store(W, std::memory_order_relaxed);
@@ -588,6 +602,9 @@ void onOverlay(uintptr_t, const pengvin_overlay_t* surface) {
 bool onKeyEvent(uintptr_t, uint8_t vk, bool down, uint16_t repeats, uint8_t modifiers) {
     if (g_shutting_down.load(std::memory_order_acquire)) return false;
 
+    // Still release keys pressed before a transition.
+    if (!g_gameplay_ready.load(std::memory_order_acquire) &&
+        (down || !g_key_down[vk].load(std::memory_order_relaxed))) return false;
     const bool wasDown = g_key_down[vk].exchange(down, std::memory_order_relaxed);
     if (vk == VK_CAPITAL && down && !wasDown) {
         g_caps_on.store(!g_caps_on.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -622,6 +639,7 @@ bool onKeyEvent(uintptr_t, uint8_t vk, bool down, uint16_t repeats, uint8_t modi
 
 bool onMouseEvent(uintptr_t, uint8_t buttons, int32_t dx, int32_t dy, int32_t wheel) {
     if (g_shutting_down.load(std::memory_order_acquire)) return false;
+    if (!g_gameplay_ready.load(std::memory_order_acquire)) return false;
     g_mouse_buttons.store(buttons, std::memory_order_relaxed);
     if (dx != 0 || dy != 0) {
         g_raw_mouse_dx.fetch_add(dx, std::memory_order_relaxed);
@@ -636,7 +654,8 @@ bool onMouseEvent(uintptr_t, uint8_t buttons, int32_t dx, int32_t dy, int32_t wh
 }
 
 uint32_t onGamepadEvent(uintptr_t, uint32_t slot, bool connected, pengvin_pad_t* pad) {
-    if (g_shutting_down.load(std::memory_order_acquire) || !pad) return 0;
+    if (g_shutting_down.load(std::memory_order_acquire) || !pad ||
+        !g_gameplay_ready.load(std::memory_order_acquire)) return 0;
     if (slot < 4) {
         std::lock_guard<std::mutex> lk(g_pad_mtx);
         g_pad_connected[slot] = connected;
@@ -683,6 +702,12 @@ PvSehGuard::~PvSehGuard() noexcept {
 //  Internal PengVIn Bridge Functions (pengvin_bridge.h)
 // ============================================================================
 extern "C" {
+
+void pv_commit_ui_frame() {
+    std::lock_guard<std::mutex> lk(g_draw_mtx);
+    g_front_cmds.swap(g_back_cmds);
+    g_back_cmds.clear();
+}
 
 const char* pv_get_mod_dir()   { return g_mod_dir.c_str(); }
 const char* pv_get_data_dir()  { return g_data_dir.c_str(); }
@@ -1100,16 +1125,7 @@ VH_API void scriptUnregister(HMODULE) {
 }
 
 VH_API void scriptWait(DWORD ms) {
-    // Only commit the double-buffered 2D overlay list when the UI fiber yields.
-    void* uiFn = g_ui_fiber_fn.load(std::memory_order_relaxed);
-    if (uiFn != nullptr && reinterpret_cast<void*>(g_cur_fiber_fn) == uiFn) {
-        commitUiDrawFrame();
-    }
-    const auto* h = g_host.load(std::memory_order_acquire);
-    if (!yieldFiber(h, static_cast<double>(ms))) {
-        if (ms > 0) usleep(static_cast<useconds_t>(ms) * 1000u);
-        else sched_yield();
-    }
+    yieldFiber(g_host.load(std::memory_order_acquire), static_cast<double>(ms));
 }
 
 VH_API void nativeInit(uint64_t hash) {
@@ -1232,9 +1248,6 @@ VH_API BOOL setHookKey(int, int) { return FALSE; }
 VH_API void requestPluginReload() {}
 
 VH_API void drawRect(float x, float y, float w, float h, uint32_t rgba) {
-    if (g_cur_fiber_fn) {
-        g_ui_fiber_fn.store(reinterpret_cast<void*>(g_cur_fiber_fn), std::memory_order_relaxed);
-    }
     const uint8_t a = static_cast<uint8_t>(rgba & 0xFFu);
     if (a == 0) return;
     std::lock_guard<std::mutex> lk(g_draw_mtx);
@@ -1250,9 +1263,6 @@ VH_API void drawRect(float x, float y, float w, float h, uint32_t rgba) {
 
 VH_API void drawText(const char* text, float x, float y, float size, uint32_t rgba, int align) {
     if (!text || !*text) return;
-    if (g_cur_fiber_fn) {
-        g_ui_fiber_fn.store(reinterpret_cast<void*>(g_cur_fiber_fn), std::memory_order_relaxed);
-    }
     const uint8_t a = static_cast<uint8_t>(rgba & 0xFFu);
     if (a == 0) return;
     std::lock_guard<std::mutex> lk(g_draw_mtx);
@@ -1294,9 +1304,6 @@ VH_API int createTexture(const char* utf8Path) {
 
 VH_API void drawImage(int id, float x, float y, float w, float h, float opacity) {
     if (id < 0) return;
-    if (g_cur_fiber_fn) {
-        g_ui_fiber_fn.store(reinterpret_cast<void*>(g_cur_fiber_fn), std::memory_order_relaxed);
-    }
     std::lock_guard<std::mutex> lk(g_draw_mtx);
     DrawCmd c{};
     c.kind  = DrawCmd::Image;
@@ -1398,8 +1405,9 @@ extern "C" __attribute__((visibility("default"))) bool pengvin_mod_entry(
     pengvin_mod_callbacks_t* callbacks) {
     if (!host || !callbacks) return false;
     if (host->abi_version != PENGVIN_MOD_ABI_VERSION) return false;
-    if (!hasAbiV12(host)) return false;
+    if (!hasAbiV12(host) || !host->natives.invoke || !host->fibers.spawn || !host->fibers.wait) return false;
 
+    g_gameplay_ready.store(false, std::memory_order_release);
     g_shutting_down.store(false, std::memory_order_release);
     g_fibers_spawned.store(false, std::memory_order_release);
     g_host.store(host, std::memory_order_release);
@@ -1408,8 +1416,6 @@ extern "C" __attribute__((visibility("default"))) bool pengvin_mod_entry(
     g_data_dir  = utf8ToStr(host->data_dir);
     g_title_dir = hasAbiV16TitleDir(host) ? utf8ToStr(host->title_dir) : std::string();
     if (g_mod_dir.empty()) g_mod_dir = g_data_dir;
-
-    installSehGuard(host);
 
     // Enable PengVIn's gamepad-to-VK_GAMEPAD_* edge delivery (matches ViceHook's KeyboardHandler).
     if (host->input_ext.set_pad_keys) {
@@ -1428,6 +1434,6 @@ extern "C" __attribute__((visibility("default"))) bool pengvin_mod_entry(
     callbacks->on_gamepad = onGamepadEvent;
     callbacks->shutdown   = onShutdown;
 
-    logLine("[OStimGTA] PengVIn native Linux module loaded (ABI v1)");
+    logLine("[OStimGTA] PengVIn native Linux module loaded (ABI v1); waiting for gameplay");
     return true;
 }

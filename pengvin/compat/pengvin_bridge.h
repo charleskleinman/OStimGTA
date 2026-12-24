@@ -17,6 +17,9 @@ const char* pv_get_mod_dir();
 const char* pv_get_data_dir();
 const char* pv_get_title_dir();
 
+// Publish only complete UI frames, including an empty frame when the menu closes.
+void pv_commit_ui_frame();
+
 // ---- Input / keyboard filter bridge ----
 using PvShouldBlockKeyFn = bool (*)(uint8_t vk);
 void pv_kb_set_blocker(PvShouldBlockKeyFn fn);
