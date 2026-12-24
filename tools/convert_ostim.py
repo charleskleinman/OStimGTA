@@ -1358,7 +1358,12 @@ def discover_all_pack_sources(
         base_scenes_dir = os.path.join(ref_data, "SKSE", "Plugins", "OStim", "scenes")
         scene_sources.extend(collect_scenes_from_dir("OStim", base_scenes_dir))
     # Core OStim icons, sounds, metadata & translations are always included
-    icon_roots.append(("OStim", os.path.join(ref_data, "Interface", "OStim")))
+    # OStimNG splits the logo and menu symbols from the rest on case-sensitive filesystems.
+    interface = os.path.join(ref_data, "Interface")
+    if os.path.isdir(interface):
+        for name in sorted(os.listdir(interface)):
+            if name.lower() == "ostim":
+                icon_roots.append(("OStim", os.path.join(interface, name)))
     sound_roots.append(("OStim", os.path.join(ref_data, "Sound", "fx", "OStim")))
     ostim_data_roots.append(("OStim", os.path.join(ref_data, "SKSE", "Plugins", "OStim")))
     tr_roots.append(("OStim", os.path.join(ref_data, "Interface", "translations")))

@@ -2,7 +2,7 @@
 // Bridges PengVIn's ABI v1.2–v1.6 (fibers, natives, overlay, input, spatial audio,
 // detour chains, memory/regions, Win64 engine calls) to OStimGTA's ViceHook SDK & Win32 shim.
 
-#include "include/pengvin_mod.h"
+#include <pengvin_mod.h>
 #include "compat/windows.h"
 #include "compat/pengvin_bridge.h"
 #include "../sdk/main.h"
@@ -219,9 +219,22 @@ std::mutex               g_scripts_mtx;
 std::vector<ScriptEntry> g_scripts;
 
 // Track which fiber owns the 2D UI draw buffer so Fiber 1's WAIT(0) never wipes Fiber 2's HUD.
-thread_local bool   g_in_fiber      = false;
 thread_local void (*g_cur_fiber_fn)() = nullptr;
 std::atomic<void*>  g_ui_fiber_fn{nullptr};
+
+// PengVIn switches stacks, not threads. Don't expose the suspended script's
+// overlay ownership or fault recovery point to the scheduler or another script.
+bool yieldFiber(const pengvin_host_api_t* h, double ms) {
+    if (!g_cur_fiber_fn || !hasAbiV12(h) || !h->fibers.wait) return false;
+    const auto script = g_cur_fiber_fn;
+    auto* guard = g_sehScope;
+    g_sehScope = nullptr;
+    g_cur_fiber_fn = nullptr;
+    const bool resumed = h->fibers.wait(h->fibers.ctx, ms);
+    g_cur_fiber_fn = script;
+    g_sehScope = guard;
+    return resumed;
+}
 
 // ============================================================================
 //  2D Overlay Command Queue (double-buffered across uiScriptMain -> on_overlay)
@@ -304,11 +317,9 @@ void commitUiDrawFrame() {
 void fiberTrampoline(uintptr_t rawFn) {
     auto fn = reinterpret_cast<void (*)()>(rawFn);
     if (!fn) return;
-    g_in_fiber      = true;
-    g_cur_fiber_fn  = fn;
+    g_cur_fiber_fn = fn;
     fn();
-    g_in_fiber      = false;
-    g_cur_fiber_fn  = nullptr;
+    g_cur_fiber_fn = nullptr;
 }
 
 // ============================================================================
@@ -476,7 +487,7 @@ BOOL finishSpawnTask(uint64_t base, uint64_t task, Entity* out) {
             out->b = q[6];
             return out->valid() ? TRUE : FALSE;
         }
-        if (!g_in_fiber || !h || !hasAbiV12(h) || !h->fibers.wait || !h->fibers.wait(h->fibers.ctx, 0.0)) {
+        if (!yieldFiber(h, 0.0)) {
             engineCall2(base, kUnpinRva, holder, nullptr);
             return FALSE;
         }
@@ -1095,9 +1106,7 @@ VH_API void scriptWait(DWORD ms) {
         commitUiDrawFrame();
     }
     const auto* h = g_host.load(std::memory_order_acquire);
-    if (g_in_fiber && h && hasAbiV12(h) && h->fibers.wait) {
-        h->fibers.wait(h->fibers.ctx, static_cast<double>(ms));
-    } else {
+    if (!yieldFiber(h, static_cast<double>(ms))) {
         if (ms > 0) usleep(static_cast<useconds_t>(ms) * 1000u);
         else sched_yield();
     }
