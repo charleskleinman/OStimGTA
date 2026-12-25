@@ -1290,6 +1290,14 @@ using PeekMsgWFn = BOOL(WINAPI*)(LPMSG, HWND, UINT, UINT, UINT);
 inline std::atomic<bool>      g_captureWheel{false};
 inline std::atomic<int>       g_wheelDelta{0};
 inline std::atomic<ULONGLONG> g_lastRawWheelMs{0};
+inline std::atomic<ULONGLONG> g_lastPeekWheelMs{0};
+inline std::atomic<ULONGLONG> g_lastLlWheelMs{0};
+inline std::atomic<uint32_t>  g_llWheelCount{0};
+
+// Diagnostic / test switch: when true, primary IAT raw-mouse and wheel hooks are
+// bypassed so the independent fallback path (WH_MOUSE_LL wheel + gameplay-cam look)
+// is exercised exclusively (simulating another mod like vi-emotes-pose overwriting IAT).
+inline std::atomic<bool>      g_forceInputFallback{false};
 
 inline void setWheelCapture(bool enable) {
     g_captureWheel.store(enable, std::memory_order_relaxed);
@@ -1305,6 +1313,112 @@ inline std::atomic<ULONGLONG> g_lastRawMoveMs{0};
 inline void consumeRawMouse(int& dx, int& dy) {
     dx = g_rawMouseDx.exchange(0, std::memory_order_relaxed);
     dy = g_rawMouseDy.exchange(0, std::memory_order_relaxed);
+}
+
+// Independent low-level mouse hook (WH_MOUSE_LL) on a dedicated message thread.
+// Captures WM_MOUSEWHEEL cleanly even if another mod (e.g. vi-emotes-pose universal input gate)
+// overwrites/bypasses game.exe & SDL3.dll IAT entries for GetRawInputData / PeekMessageW.
+// Always forwards via CallNextHookEx so it never blocks other mods or desktop apps.
+inline std::atomic<bool>  g_llMouseRunning{false};
+inline std::atomic<bool>  g_llMouseInstalled{false};
+inline HANDLE             g_llMouseThread = nullptr;
+inline DWORD              g_llMouseTid    = 0;
+
+struct LlMouseInitCtx {
+    HANDLE readyEvt = nullptr;
+};
+
+inline LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && g_llMouseRunning.load(std::memory_order_relaxed) &&
+        wParam == WM_MOUSEWHEEL && lParam != 0 &&
+        g_captureWheel.load(std::memory_order_relaxed)) {
+        const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        const SHORT delta = static_cast<SHORT>(HIWORD(ms->mouseData));
+        if (delta != 0) {
+            const bool forceFb = g_forceInputFallback.load(std::memory_order_relaxed);
+            const ULONGLONG nowMs  = GetTickCount64();
+            const ULONGLONG rawMs  = g_lastRawWheelMs.load(std::memory_order_relaxed);
+            const ULONGLONG peekMs = g_lastPeekWheelMs.load(std::memory_order_relaxed);
+            const bool primaryRecent = !forceFb &&
+                                       ((rawMs != 0 && nowMs >= rawMs && (nowMs - rawMs) <= 60ULL) ||
+                                        (peekMs != 0 && nowMs >= peekMs && (nowMs - peekMs) <= 60ULL));
+            if (!primaryRecent) {
+                g_wheelDelta.fetch_add(static_cast<int>(delta), std::memory_order_relaxed);
+                g_lastLlWheelMs.store(nowMs, std::memory_order_relaxed);
+                g_llWheelCount.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
+inline DWORD WINAPI llMouseThreadProc(LPVOID param) {
+    auto* ctx = reinterpret_cast<LlMouseInitCtx*>(param);
+    MSG msg{};
+    // Force message queue creation before signaling ready
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+    HHOOK hhk = SetWindowsHookExW(WH_MOUSE_LL, &lowLevelMouseProc, GetModuleHandleW(nullptr), 0);
+    g_llMouseInstalled.store(hhk != nullptr, std::memory_order_release);
+    if (ctx && ctx->readyEvt) {
+        SetEvent(ctx->readyEvt);
+    }
+    if (!hhk) {
+        g_llMouseRunning.store(false, std::memory_order_release);
+        return 0;
+    }
+
+    while (g_llMouseRunning.load(std::memory_order_acquire)) {
+        const BOOL r = GetMessageW(&msg, nullptr, 0, 0);
+        if (r <= 0) break;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    UnhookWindowsHookEx(hhk);
+    g_llMouseInstalled.store(false, std::memory_order_release);
+    return 0;
+}
+
+inline bool startLlMouseHook() {
+    if (g_llMouseThread) return g_llMouseInstalled.load(std::memory_order_acquire);
+    HANDLE evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    LlMouseInitCtx ctx{evt};
+    g_llMouseRunning.store(true, std::memory_order_release);
+    DWORD tid = 0;
+    HANDLE th = CreateThread(nullptr, 0, &llMouseThreadProc, &ctx, 0, &tid);
+    if (!th) {
+        g_llMouseRunning.store(false, std::memory_order_release);
+        if (evt) CloseHandle(evt);
+        return false;
+    }
+    g_llMouseThread = th;
+    g_llMouseTid    = tid;
+    if (evt) {
+        WaitForSingleObject(evt, 400);
+        CloseHandle(evt);
+    }
+    return g_llMouseInstalled.load(std::memory_order_acquire);
+}
+
+inline void stopLlMouseHook(bool waitForDrain) {
+    g_llMouseRunning.store(false, std::memory_order_release);
+    HANDLE th  = g_llMouseThread;
+    DWORD  tid = g_llMouseTid;
+    g_llMouseThread = nullptr;
+    g_llMouseTid    = 0;
+    if (!th) return;
+    if (tid != 0) {
+        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+    }
+    if (waitForDrain) {
+        WaitForSingleObject(th, 500);
+    }
+    CloseHandle(th);
+}
+
+inline bool isLlMouseInstalled() {
+    return g_llMouseInstalled.load(std::memory_order_acquire);
 }
 
 struct alignas(16) StubSlot {
@@ -1386,6 +1500,7 @@ inline UINT WINAPI hkGetRawInputData(HRAWINPUT hRaw, UINT cmd, LPVOID pData, PUI
                 ri->data.keyboard.Flags   |= RI_KEY_BREAK;
             }
         } else if (ri->header.dwType == RIM_TYPEMOUSE &&
+                   !g_forceInputFallback.load(std::memory_order_relaxed) &&
                    g_captureWheel.load(std::memory_order_relaxed) &&
                    r >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE)) {
             if ((ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 &&
@@ -1415,6 +1530,7 @@ inline BOOL WINAPI hkPeekMessageW(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UI
     const BOOL ok = fn ? fn(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg) : FALSE;
     if (ok && lpMsg && lpMsg->message == WM_MOUSEWHEEL &&
         (wRemoveMsg & PM_REMOVE) != 0 &&
+        !g_forceInputFallback.load(std::memory_order_relaxed) &&
         g_captureWheel.load(std::memory_order_relaxed)) {
         const SHORT delta = static_cast<SHORT>(HIWORD(lpMsg->wParam));
         const ULONGLONG nowMs = GetTickCount64();
@@ -1422,6 +1538,7 @@ inline BOOL WINAPI hkPeekMessageW(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UI
         // Only accumulate from WM_MOUSEWHEEL if Raw Input did not already report this wheel event
         if (delta != 0 && (nowMs < rawMs || (nowMs - rawMs) > 50ULL)) {
             g_wheelDelta.fetch_add(static_cast<int>(delta), std::memory_order_relaxed);
+            g_lastPeekWheelMs.store(nowMs, std::memory_order_relaxed);
         }
         // Neutralize WM_MOUSEWHEEL so the game does not switch weapons while zooming
         lpMsg->message = WM_NULL;
@@ -1676,6 +1793,7 @@ inline void guardedUninstallImpl(bool waitForDrain) {
 
 inline int install(DWORD toggleVk = 0) {
     setToggleVk(toggleVk);
+    startLlMouseHook();
     if (g_hookedCount > 0) return g_hookedCount;
     g_hookedCount = guardedInstallImpl();
     return g_hookedCount;
@@ -1686,6 +1804,7 @@ inline void uninstall(bool waitForDrain = true) {
     setWheelCapture(false);
     consumeWheelDelta();
     setCustomPredicate(nullptr);
+    stopLlMouseHook(waitForDrain);
     guardedUninstallImpl(waitForDrain);
     g_hookedCount = 0;
 }
@@ -2132,6 +2251,9 @@ inline std::atomic<CustomKeyPredicate> g_customPred{nullptr};
 inline std::atomic<bool>               g_captureWheel{false};
 inline std::atomic<ULONGLONG>          g_lastRawMoveMs{0};
 inline std::atomic<bool>               g_installed{false};
+inline std::atomic<bool>               g_forceInputFallback{false};
+inline std::atomic<uint32_t>           g_llWheelCount{0};
+inline bool isLlMouseInstalled() { return false; }
 
 inline void setMode(FilterMode m) {
     g_mode.store(static_cast<uint32_t>(m), std::memory_order_relaxed);

@@ -4907,12 +4907,14 @@ static void scriptMain() {
     applyAllConfigToEngines();
 
     const auto& ls = g_graph.loadStats();
-    logf("OStimGTA v5.0.0 initialized: ver=%u base=0x%llX engineOk=%d kbFilter=%d dataDir='%s' "
+    logf("OStimGTA v5.0.0 initialized: ver=%u base=0x%llX engineOk=%d kbFilter=%d llMouse=%d forceFallback=%d dataDir='%s' "
          "scenes=%zu(playable=%zu) actions=%zu anims=%zu(manifest=%zu disk=%zu missing=%zu) trans=%zu audio=%d(%zu wavs)",
          getGameVersion(),
          static_cast<unsigned long long>(gameBase),
          g_engineReady ? 1 : 0,
          kbHooked,
+         hooks::kb_filter::isLlMouseInstalled() ? 1 : 0,
+         hooks::kb_filter::g_forceInputFallback.load(std::memory_order_relaxed) ? 1 : 0,
          g_cfg.dataDir.c_str(),
          g_graph.sceneCount(),
          g_graph.playableSceneCount(),
@@ -5218,7 +5220,7 @@ static void scriptMain() {
                 faceHits += sep + std::to_string(face_driver::g_slots[i].hits.load(std::memory_order_relaxed));
                 faceDofs += sep + std::to_string(face_driver::g_slots[i].lastDofs.load(std::memory_order_relaxed));
             }
-            logf("FaceEngine: hook=%d hits=(%s) dofs=(%s) faults=%u | CamHook: inst=%d calls=%u writes=%u faults=%u",
+            logf("FaceEngine: hook=%d hits=(%s) dofs=(%s) faults=%u | CamHook: inst=%d calls=%u writes=%u faults=%u fbLook=%u llWheel=%u",
                  g_exprHookOk ? 1 : 0,
                  faceHits.c_str(),
                  faceDofs.c_str(),
@@ -5226,7 +5228,9 @@ static void scriptMain() {
                  cam_hook::isInstalled() ? 1 : 0,
                  cam_hook::g_camHook.calls.load(std::memory_order_relaxed),
                  cam_hook::g_camHook.writes.load(std::memory_order_relaxed),
-                 cam_hook::g_camHook.faults.load(std::memory_order_relaxed));
+                 cam_hook::g_camHook.faults.load(std::memory_order_relaxed),
+                 cam_hook::g_camHook.fbLookUses.load(std::memory_order_relaxed),
+                 hooks::kb_filter::g_llWheelCount.load(std::memory_order_relaxed));
             int expReady = 2;
             if (skel::g_authDiag.ready.compare_exchange_strong(expReady, 3, std::memory_order_acq_rel)) {
                 std::string unauthStr;
@@ -5350,6 +5354,50 @@ static void scriptMain() {
         const bool typingOrRebind  = g_ui.isTextInputActive() || (g_ui.rebindCaptureIndex() >= 0);
         const int  wheelDelta      = hooks::kb_filter::consumeWheelDelta();
         const bool camHookActive = cam_hook::isInstalled();
+
+        // Feed gameplay-camera rotation deltas as a resilient look fallback for CamPerFrameHook
+        // (active automatically if Raw Input IAT hooks are bypassed by another mod or when using gamepad).
+        {
+            const bool wantGpFallback = camHookActive &&
+                (g_freeCam.isActive() ||
+                 (g_cineCam.isActive() && g_cineCam.mode() == CineMode::FirstPersonPOV));
+            static bool    s_haveGpFb = false;
+            static int     s_gpFbKey  = -1;
+            static Vector3 s_lastGpFb{};
+            if (wantGpFallback) {
+                const int curKey = g_freeCam.isActive()
+                                       ? (1000 + static_cast<int>(g_freeCam.initSerial() & 0xFFFFu))
+                                       : (2000 + g_cineCam.povActorIdx());
+                g_freeCam.ensureRotationUnits();
+                const Vector3 gpRot = nat::getGameplayCamRot(2);
+                if (std::isfinite(gpRot.x + gpRot.z)) {
+                    if (s_haveGpFb && s_gpFbKey == curKey) {
+                        const float toDeg     = g_freeCam.rotIsDegrees() ? 1.0f : FreeCam::kRad2Deg;
+                        const float dYawDeg   = cine_math::wrap180(gpRot.z * toDeg - s_lastGpFb.z * toDeg);
+                        const float dPitchDeg = gpRot.x * toDeg - s_lastGpFb.x * toDeg;
+                        const float dYawRad   = dYawDeg * cine_math::kDeg2Rad;
+                        const float dPitchRad = dPitchDeg * cine_math::kDeg2Rad;
+                        if (std::isfinite(dYawRad + dPitchRad) &&
+                            std::fabs(dYawRad) < 1.8f && std::fabs(dPitchRad) < 1.8f) {
+                            const int32_t yMicro = (std::fabs(dYawDeg) > 1e-4f)
+                                                       ? static_cast<int32_t>(std::lround(dYawRad * 1000000.0f))
+                                                       : 0;
+                            const int32_t pMicro = (std::fabs(dPitchDeg) > 1e-4f)
+                                                       ? static_cast<int32_t>(std::lround(dPitchRad * 1000000.0f))
+                                                       : 0;
+                            if (yMicro != 0) cam_hook::g_camHook.fbLookYawMicro.fetch_add(yMicro, std::memory_order_relaxed);
+                            if (pMicro != 0) cam_hook::g_camHook.fbLookPitchMicro.fetch_add(pMicro, std::memory_order_relaxed);
+                        }
+                    }
+                    s_lastGpFb = gpRot;
+                    s_gpFbKey  = curKey;
+                    s_haveGpFb = true;
+                }
+            } else {
+                s_haveGpFb = false;
+                s_gpFbKey  = -1;
+            }
+        }
         if (g_freeCam.isActive()) {
             if (g_cineCam.isActive()) {
                 g_cineCam.stop();

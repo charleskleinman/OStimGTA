@@ -113,6 +113,13 @@ struct CamHookState {
     std::atomic<int>        fcRollDeltaCenti{0};  // degrees * 100
     std::atomic<bool>       fcRollReset{false};
 
+    // Fallback look deltas from scriptMain (nat::getGameplayCamRot(2)) in micro-radians.
+    // Automatically takes over when Raw Input IAT hooks do not deliver mouse deltas
+    // (e.g. another mod's IAT bypasses like vi-emotes-pose, or gamepad right stick).
+    std::atomic<int32_t>    fbLookYawMicro{0};
+    std::atomic<int32_t>    fbLookPitchMicro{0};
+    std::atomic<uint32_t>   fbLookUses{0};
+
     // Latest FreeCam pose written back to scriptMain for setFocusPosAndVel / UI
     std::atomic<float>      fcOutPosX{0.0f};
     std::atomic<float>      fcOutPosY{0.0f};
@@ -133,8 +140,12 @@ struct CamHookState {
     int                     lastPovActorIdx  = -1;
     cine_math::CameraPose   cineCurPose{};
     bool                    cinePoseInit     = false;
+    cine_math::ActorPoseBrief povSmoothActor{};
+    bool                    povHeadInit      = false;
     float                   povGlanceYaw     = 0.0f;
     float                   povGlancePitch   = 0.0f;
+    float                   povGlanceYawCur  = 0.0f;
+    float                   povGlancePitCur  = 0.0f;
     float                   wallDistSmooth   = 100.0f;
 
     uint32_t                lastFcSerial     = 0;
@@ -426,8 +437,11 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
     if (s.mode == HookCamMode::Off || s.camHandle < 0) {
         g_camHook.lastMode     = HookCamMode::Off;
         g_camHook.cinePoseInit = false;
+        g_camHook.povHeadInit  = false;
         g_camHook.fcStateInit  = false;
         g_camHook.fcOutValid.store(false, std::memory_order_relaxed);
+        g_camHook.fbLookYawMicro.store(0, std::memory_order_relaxed);
+        g_camHook.fbLookPitchMicro.store(0, std::memory_order_relaxed);
         return;
     }
 
@@ -464,10 +478,15 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
         g_camHook.lastPovActorIdx = (s.mode == HookCamMode::CinematicPOV) ? s.povActorIdx : -1;
 
         if ((modeChanged || povChanged) && s.mode == HookCamMode::CinematicPOV) {
-            g_camHook.povGlanceYaw   = 0.0f;
-            g_camHook.povGlancePitch = 0.0f;
+            g_camHook.povHeadInit     = false;
+            g_camHook.povGlanceYaw    = 0.0f;
+            g_camHook.povGlancePitch  = 0.0f;
+            g_camHook.povGlanceYawCur = 0.0f;
+            g_camHook.povGlancePitCur = 0.0f;
             int dummyX = 0, dummyY = 0;
             hooks::kb_filter::consumeRawMouse(dummyX, dummyY);
+            g_camHook.fbLookYawMicro.exchange(0, std::memory_order_relaxed);
+            g_camHook.fbLookPitchMicro.exchange(0, std::memory_order_relaxed);
         }
 
         cine_math::CameraPose tgt{};
@@ -494,56 +513,112 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
         } else {
             if (ctx.actorCount <= 0) return;
             const int pIdx = std::clamp(s.povActorIdx, 0, ctx.actorCount - 1);
+            const cine_math::ActorPoseBrief& rawAct = ctx.actors[pIdx];
+
+            // Smooth ONLY the actor's animated head/body frame (eliminates high-frequency neck jitter)
+            // while keeping user mouse-look glance 100% decoupled and lag-free!
+            if (!g_camHook.povHeadInit || modeChanged || povChanged || !g_camHook.povSmoothActor.valid) {
+                g_camHook.povSmoothActor = rawAct;
+                g_camHook.povHeadInit    = rawAct.valid;
+            } else if (rawAct.valid) {
+                const float headPosA = cine_math::expAlpha(dt, 18.0f);
+                const float headRotA = cine_math::expAlpha(dt, 14.0f);
+                auto& sa = g_camHook.povSmoothActor;
+                sa.isFemale    = rawAct.isFemale;
+                sa.isClimaxing = rawAct.isClimaxing;
+                sa.isAfterglow = rawAct.isAfterglow;
+                sa.eyePos      = cine_math::lerp(sa.eyePos, rawAct.eyePos, headPosA);
+                sa.hipPos      = cine_math::lerp(sa.hipPos, rawAct.hipPos, headPosA);
+                sa.faceFwd     = cine_math::normalize(cine_math::lerp(sa.faceFwd, rawAct.faceFwd, headRotA), rawAct.faceFwd);
+                sa.faceUp      = cine_math::normalize(cine_math::lerp(sa.faceUp,  rawAct.faceUp,  headRotA), rawAct.faceUp);
+                if (rawAct.hasNeck) {
+                    sa.neckPos = sa.hasNeck ? cine_math::lerp(sa.neckPos, rawAct.neckPos, headPosA) : rawAct.neckPos;
+                    sa.hasNeck = true;
+                } else {
+                    sa.hasNeck = false;
+                }
+                if (rawAct.hasTorso) {
+                    sa.torsoFwd = sa.hasTorso
+                                      ? cine_math::normalize(cine_math::lerp(sa.torsoFwd, rawAct.torsoFwd, headRotA), rawAct.torsoFwd)
+                                      : rawAct.torsoFwd;
+                    sa.torsoUp  = sa.hasTorso
+                                      ? cine_math::normalize(cine_math::lerp(sa.torsoUp,  rawAct.torsoUp,  headRotA), rawAct.torsoUp)
+                                      : rawAct.torsoUp;
+                    sa.hasTorso = true;
+                } else {
+                    sa.hasTorso = false;
+                }
+            }
+
             int rawDx = 0, rawDy = 0;
             hooks::kb_filter::consumeRawMouse(rawDx, rawDy);
+            const int32_t fbYawMicro   = g_camHook.fbLookYawMicro.exchange(0, std::memory_order_relaxed);
+            const int32_t fbPitchMicro = g_camHook.fbLookPitchMicro.exchange(0, std::memory_order_relaxed);
+            bool usedRawThisFrame = false;
             if (s.cineAllowLook) {
-                constexpr float kScale = 0.0028f;
-                if (std::abs(rawDx) < 2000) g_camHook.povGlanceYaw   -= static_cast<float>(rawDx) * kScale;
-                if (std::abs(rawDy) < 2000) g_camHook.povGlancePitch -= static_cast<float>(rawDy) * kScale;
+                const bool forceFb = hooks::kb_filter::g_forceInputFallback.load(std::memory_order_relaxed);
+                const ULONGLONG rawAt = hooks::kb_filter::g_lastRawMoveMs.load(std::memory_order_relaxed);
+                const bool rawLive = !forceFb && rawAt != 0 && (GetTickCount64() - rawAt < 250ULL);
+                if (rawLive) {
+                    usedRawThisFrame = true;
+                    constexpr float kScale = 0.0028f;
+                    if (std::abs(rawDx) < 2000) g_camHook.povGlanceYaw   -= static_cast<float>(rawDx) * kScale;
+                    if (std::abs(rawDy) < 2000) g_camHook.povGlancePitch -= static_cast<float>(rawDy) * kScale;
+                } else if (fbYawMicro != 0 || fbPitchMicro != 0) {
+                    g_camHook.povGlanceYaw   += static_cast<float>(fbYawMicro) * 1e-6f;
+                    g_camHook.povGlancePitch += static_cast<float>(fbPitchMicro) * 1e-6f;
+                    g_camHook.fbLookUses.fetch_add(1u, std::memory_order_relaxed);
+                }
                 g_camHook.povGlanceYaw   = cine_math::wrapPi(g_camHook.povGlanceYaw);
                 g_camHook.povGlancePitch = std::clamp(g_camHook.povGlancePitch, -2.10f, 1.80f);
             }
+
+            // Primary 80+ FPS Raw Input: apply glance 1:1 with ZERO smoothing lag!
+            // 15 Hz gameplay-cam fallback: lightly bridge ticks at 35 Hz so motion stays smooth without sluggishness.
+            if (usedRawThisFrame) {
+                g_camHook.povGlanceYawCur = g_camHook.povGlanceYaw;
+                g_camHook.povGlancePitCur = g_camHook.povGlancePitch;
+            } else {
+                const float fbA = cine_math::expAlpha(dt, 35.0f);
+                g_camHook.povGlanceYawCur = cine_math::lerpAngle(g_camHook.povGlanceYawCur, g_camHook.povGlanceYaw, fbA);
+                g_camHook.povGlancePitCur += (g_camHook.povGlancePitch - g_camHook.povGlancePitCur) * fbA;
+            }
+
             tgt = cine_math::evaluateFirstPersonPOV(
-                ctx.actors[pIdx], g_camHook.povGlanceYaw, g_camHook.povGlancePitch,
+                g_camHook.povSmoothActor, g_camHook.povGlanceYawCur, g_camHook.povGlancePitCur,
                 s.povFovDeg, s.handheldStrength, static_cast<float>(g_camHook.totalTimeSec),
                 &ctx, pIdx);
             // Snap accumulated glance back to torso/neck boundary in head-relative frame (zero zenith gimbal error)
             if (tgt.glanceClamped) {
-                g_camHook.povGlanceYaw   = tgt.clampedGlanceYaw;
-                g_camHook.povGlancePitch = tgt.clampedGlancePit;
+                g_camHook.povGlanceYaw    = tgt.clampedGlanceYaw;
+                g_camHook.povGlancePitch  = tgt.clampedGlancePit;
+                g_camHook.povGlanceYawCur = tgt.clampedGlanceYaw;
+                g_camHook.povGlancePitCur = tgt.clampedGlancePit;
             }
         }
 
         if (!g_camHook.cinePoseInit || modeChanged || povChanged || (shotChanged && s.shotHardCut)) {
             g_camHook.cineCurPose  = tgt;
             g_camHook.cinePoseInit = true;
+        } else if (s.mode == HookCamMode::CinematicPOV) {
+            // Head frame is already damped in povSmoothActor; apply POV orientation 1:1 for zero mouse-look lag!
+            const float posA = cine_math::expAlpha(dt, 24.0f);
+            g_camHook.cineCurPose.pos      = cine_math::lerp(g_camHook.cineCurPose.pos, tgt.pos, posA);
+            g_camHook.cineCurPose.focusPos = tgt.focusPos;
+            g_camHook.cineCurPose.hasBasis = tgt.hasBasis;
+            g_camHook.cineCurPose.camRight = tgt.camRight;
+            g_camHook.cineCurPose.camFwd   = tgt.camFwd;
+            g_camHook.cineCurPose.camUp    = tgt.camUp;
+            g_camHook.cineCurPose.pitchRad = tgt.pitchRad;
+            g_camHook.cineCurPose.yawRad   = tgt.yawRad;
+            g_camHook.cineCurPose.rollRad  = tgt.rollRad;
+            g_camHook.cineCurPose.fovDeg  += (tgt.fovDeg - g_camHook.cineCurPose.fovDeg) * cine_math::expAlpha(dt, 20.0f);
         } else {
-            const float posRate = (s.mode == HookCamMode::CinematicPOV) ? 18.0f : 7.5f;
-            const float rotRate = (s.mode == HookCamMode::CinematicPOV) ? 14.0f : 8.5f;
-            const float posA = cine_math::expAlpha(dt, posRate);
-            const float rotA = cine_math::expAlpha(dt, rotRate);
+            const float posA = cine_math::expAlpha(dt, 7.5f);
+            const float rotA = cine_math::expAlpha(dt, 8.5f);
             g_camHook.cineCurPose.pos      = cine_math::lerp(g_camHook.cineCurPose.pos, tgt.pos, posA);
             g_camHook.cineCurPose.focusPos = cine_math::lerp(g_camHook.cineCurPose.focusPos, tgt.focusPos, posA);
-            if (tgt.hasBasis) {
-                if (!g_camHook.cineCurPose.hasBasis) {
-                    g_camHook.cineCurPose.camRight = tgt.camRight;
-                    g_camHook.cineCurPose.camFwd   = tgt.camFwd;
-                    g_camHook.cineCurPose.camUp    = tgt.camUp;
-                    g_camHook.cineCurPose.hasBasis = true;
-                } else {
-                    const cine_math::Vec3 f = cine_math::normalize(
-                        cine_math::lerp(g_camHook.cineCurPose.camFwd, tgt.camFwd, rotA), tgt.camFwd);
-                    const cine_math::Vec3 u0 = cine_math::normalize(
-                        cine_math::lerp(g_camHook.cineCurPose.camUp, tgt.camUp, rotA), tgt.camUp);
-                    const cine_math::Vec3 r = cine_math::normalize(cine_math::cross(f, u0), tgt.camRight);
-                    const cine_math::Vec3 u = cine_math::normalize(cine_math::cross(r, f), tgt.camUp);
-                    g_camHook.cineCurPose.camRight = r;
-                    g_camHook.cineCurPose.camFwd   = f;
-                    g_camHook.cineCurPose.camUp    = u;
-                }
-            } else {
-                g_camHook.cineCurPose.hasBasis = false;
-            }
+            g_camHook.cineCurPose.hasBasis = false;
             g_camHook.cineCurPose.pitchRad += (tgt.pitchRad - g_camHook.cineCurPose.pitchRad) * rotA;
             g_camHook.cineCurPose.yawRad    = cine_math::lerpAngle(g_camHook.cineCurPose.yawRad, tgt.yawRad, rotA);
             g_camHook.cineCurPose.rollRad  += (tgt.rollRad - g_camHook.cineCurPose.rollRad) * rotA;
@@ -591,6 +666,8 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
             g_camHook.fcOrbRadTgt  = s.fcInitOrbRad;
             int dummyX = 0, dummyY = 0;
             hooks::kb_filter::consumeRawMouse(dummyX, dummyY);
+            g_camHook.fbLookYawMicro.exchange(0, std::memory_order_relaxed);
+            g_camHook.fbLookPitchMicro.exchange(0, std::memory_order_relaxed);
         }
 
         // Consume pending wheel, FOV & Roll impulses from scriptMain
@@ -620,14 +697,25 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
                 -kMaxRollRad, kMaxRollRad);
         }
 
-        // Per-frame 80-FPS raw mouse look
+        // Per-frame 80-FPS raw mouse look (with automatic gameplay-cam delta fallback)
         float dYaw = 0.0f, dPitch = 0.0f;
         int rawDx = 0, rawDy = 0;
         hooks::kb_filter::consumeRawMouse(rawDx, rawDy);
+        const int32_t fbYawMicro   = g_camHook.fbLookYawMicro.exchange(0, std::memory_order_relaxed);
+        const int32_t fbPitchMicro = g_camHook.fbLookPitchMicro.exchange(0, std::memory_order_relaxed);
         if (s.fcAllowLook) {
-            constexpr float kRawRadPerCount = 0.0032f;
-            if (std::abs(rawDx) < 2000) dYaw   -= static_cast<float>(rawDx) * kRawRadPerCount;
-            if (std::abs(rawDy) < 2000) dPitch -= static_cast<float>(rawDy) * kRawRadPerCount;
+            const bool forceFb = hooks::kb_filter::g_forceInputFallback.load(std::memory_order_relaxed);
+            const ULONGLONG rawAt = hooks::kb_filter::g_lastRawMoveMs.load(std::memory_order_relaxed);
+            const bool rawLive = !forceFb && rawAt != 0 && (GetTickCount64() - rawAt < 250ULL);
+            if (rawLive) {
+                constexpr float kRawRadPerCount = 0.0032f;
+                if (std::abs(rawDx) < 2000) dYaw   -= static_cast<float>(rawDx) * kRawRadPerCount;
+                if (std::abs(rawDy) < 2000) dPitch -= static_cast<float>(rawDy) * kRawRadPerCount;
+            } else if (fbYawMicro != 0 || fbPitchMicro != 0) {
+                dYaw   += static_cast<float>(fbYawMicro) * 1e-6f;
+                dPitch += static_cast<float>(fbPitchMicro) * 1e-6f;
+                g_camHook.fbLookUses.fetch_add(1u, std::memory_order_relaxed);
+            }
         }
 
         // Per-frame 80-FPS keyboard movement
