@@ -38,7 +38,17 @@
 
 Close the game, then run `bash install_pengvin.sh` with Git, GCC 11+, Python 3.11+, NumPy and Pillow installed. This builds a native `.so` using the installed PengVIn SDK and installs it under `title.mods` from PengVIn's `config.toml`. No Windows installer or ViceHook is needed.
 
-The first install downloads and converts the OStimNG base pack. Later runs update the plugin without replacing existing packs or `OStimGTA.ini`. For a nonstandard installation set `PENGVIN_MODS` to the mods directory and `PENGVIN_SDK_INCLUDE` to the directory containing `pengvin_mod.h`. Enable OStimGTA in the launcher if previously disabled. Tap `;` in game to open the menu.
+The first install downloads and converts the OStimNG base pack. Later runs update the plugin without replacing existing packs or `OStimGTA.ini`. For a nonstandard installation set `PENGVIN_MODS` to the mods directory and `PENGVIN_SDK_INCLUDE` to the directory containing `pengvin_mod.h` (otherwise the bundled `pengvin/include/pengvin_mod.h` is used as a fallback). Enable OStimGTA in the launcher if previously disabled. Tap `;` in game to open the menu.
+
+If installing a prebuilt PengVIn archive manually instead of running `install_pengvin.sh`, place the folder directly inside PengVIn's `mods/` directory (do not import only the `.so` file without its assets):
+
+```text
+<pengvin_mods>/
+  ostimgta/
+    mod.toml
+    libostimgta.so
+    OStimGTA/          # animations/, data/, icons/, sounds/, translations/
+```
 
 ## Windows installation
 

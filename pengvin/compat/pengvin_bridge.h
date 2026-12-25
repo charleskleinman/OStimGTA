@@ -16,6 +16,7 @@ void ostim_pengvin_detach(void* modHandle, bool processTerminating);
 const char* pv_get_mod_dir();
 const char* pv_get_data_dir();
 const char* pv_get_title_dir();
+const char* pv_get_so_dir();
 
 // Publish only complete UI frames, including an empty frame when the menu closes.
 void pv_commit_ui_frame();

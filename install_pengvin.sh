@@ -12,7 +12,9 @@ with open(sys.argv[1], 'rb') as f:
 PY
 )}
 [[ -d "$mods" && -n "$mods" ]] || { echo 'Set PENGVIN_MODS to the installed mods directory.' >&2; exit 1; }
-export PENGVIN_SDK_INCLUDE=${PENGVIN_SDK_INCLUDE:-$pengvin/current/source/crates/pengvin-mod/include}
+if [[ -z "${PENGVIN_SDK_INCLUDE:-}" && -f "$pengvin/current/source/crates/pengvin-mod/include/pengvin_mod.h" ]]; then
+    export PENGVIN_SDK_INCLUDE="$pengvin/current/source/crates/pengvin-mod/include"
+fi
 bash build_pengvin.sh
 
 package=dist/pengvin/ostimgta

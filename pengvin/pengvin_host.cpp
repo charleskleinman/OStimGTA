@@ -60,6 +60,7 @@ std::atomic<bool> g_gameplay_ready{false};
 std::string g_mod_dir;
 std::string g_data_dir;
 std::string g_title_dir;
+std::string g_so_dir;
 
 bool hasAbiV12(const pengvin_host_api_t* h) {
     return h && h->size >= offsetof(pengvin_host_api_t, natives_ext) + sizeof(h->natives_ext);
@@ -228,6 +229,7 @@ __attribute__((noipa)) PvSehGuard* swapSehScope(PvSehGuard* next) {
 }
 
 bool yieldFiber(const pengvin_host_api_t* h, double ms) {
+    if (!h || !h->fibers.wait) return false;
     auto* guard = swapSehScope(nullptr);
     // PengVIn resumes existing fibers even when tick reports no player. Keep
     // their stacks suspended here during a reload, including nested WAITs.
@@ -235,7 +237,8 @@ bool yieldFiber(const pengvin_host_api_t* h, double ms) {
     do {
         resumed = h->fibers.wait(h->fibers.ctx, ms);
         ms = 0;
-    } while (resumed && !g_gameplay_ready.load(std::memory_order_acquire));
+    } while (resumed && !g_gameplay_ready.load(std::memory_order_acquire) &&
+             !g_shutting_down.load(std::memory_order_acquire));
     swapSehScope(guard);
     return resumed;
 }
@@ -712,6 +715,7 @@ void pv_commit_ui_frame() {
 const char* pv_get_mod_dir()   { return g_mod_dir.c_str(); }
 const char* pv_get_data_dir()  { return g_data_dir.c_str(); }
 const char* pv_get_title_dir() { return g_title_dir.c_str(); }
+const char* pv_get_so_dir()    { return g_so_dir.c_str(); }
 
 void pv_kb_set_blocker(PvShouldBlockKeyFn fn) {
     g_kb_blocker.store(fn, std::memory_order_release);
@@ -1415,7 +1419,16 @@ extern "C" __attribute__((visibility("default"))) bool pengvin_mod_entry(
     g_mod_dir   = utf8ToStr(host->mod_dir);
     g_data_dir  = utf8ToStr(host->data_dir);
     g_title_dir = hasAbiV16TitleDir(host) ? utf8ToStr(host->title_dir) : std::string();
-    if (g_mod_dir.empty()) g_mod_dir = g_data_dir;
+    g_so_dir.clear();
+    Dl_info selfInfo{};
+    if (dladdr(reinterpret_cast<void*>(&pengvin_mod_entry), &selfInfo) &&
+        selfInfo.dli_fname && *selfInfo.dli_fname) {
+        std::error_code ec;
+        fs::path soPath = fs::weakly_canonical(fs::path(selfInfo.dli_fname), ec);
+        if (ec) soPath = fs::path(selfInfo.dli_fname);
+        g_so_dir = soPath.parent_path().string();
+    }
+    if (g_mod_dir.empty()) g_mod_dir = !g_so_dir.empty() ? g_so_dir : g_data_dir;
 
     // Enable PengVIn's gamepad-to-VK_GAMEPAD_* edge delivery (matches ViceHook's KeyboardHandler).
     if (host->input_ext.set_pad_keys) {
