@@ -1,0 +1,51 @@
+name: Feature Request
+description: Suggest a new feature, improvement, or mod compatibility enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea to improve **OStimGTA**? Please describe it clearly below.
+        Keep all descriptions **Safe For Work (SFW)**.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of OStimGTA does this suggestion relate to?
+      options:
+        - In-game UI / Controls / Search
+        - Camera (Cinematic Director / POV / FreeCam)
+        - Animations / Alignment / Physics / Expressions
+        - Appearance / Undressing / Saved Characters
+        - Installer / Pack Importer
+        - Translation / Localization
+        - Mod Compatibility (ViceHook / VISE / PengVIn / other mods)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What problem does this solve, or why would this improvement be useful?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: How should this feature work?
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Any extra details, references, or alternatives you considered.
+    validations:
+      required: false

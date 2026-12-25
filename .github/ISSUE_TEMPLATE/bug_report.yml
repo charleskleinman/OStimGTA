@@ -1,0 +1,99 @@
+name: Bug Report
+description: Report a crash, bug, animation glitch, or installer issue in OStimGTA
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please fill in the fields below so we can reproduce and fix it quickly.
+        **Note:** Keep all text and attachments **Safe For Work (SFW)** in accordance with GitHub rules (do not upload explicit 18+ screenshots/videos).
+
+  - type: input
+    id: version
+    attributes:
+      label: OStimGTA Version
+      description: Which version of OStimGTA are you using?
+      placeholder: "e.g. v5.0.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: loader
+    attributes:
+      label: Mod Loader
+      description: Which mod loader are you running OStimGTA with?
+      options:
+        - ViceHook (0.9.x official)
+        - ViceHook (0.3.4 Kerosene fork)
+        - VISE (VI Script Extender)
+        - PengVIn (Linux)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: runner
+    attributes:
+      label: GTA VI Runner / Environment
+      description: Which runner are you using for GTA VI (1.0.2.1)?
+      options:
+        - VODKA
+        - Larp
+        - VIctory
+        - Darner
+        - Linux (PengVIn)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: other_mods
+    attributes:
+      label: Other Installed Mods
+      description: List any other active plugins/mods (e.g. Kerosene.asi, BodyDetails.asi, VISF, BBC Mods).
+      placeholder: "e.g. Kerosene.asi, BodyDetails.asi (or None)"
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: A clear and concise description of what went wrong.
+      placeholder: "What happened vs. what you expected to happen?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps to trigger the issue (mention the animation pack / scene name if relevant).
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (ViceHook.log / vise.log / Installer output)
+      description: Paste relevant lines from ViceHook.log, vise.log, or OStimGTA_Installer output (lines containing [OStimGTA]).
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I am using the latest release of OStimGTA.
+          required: true
+        - label: I checked existing issues and README.md to make sure this is not a duplicate or known setup issue.
+          required: true
+        - label: This report contains no explicit 18+ images or videos.
+          required: true

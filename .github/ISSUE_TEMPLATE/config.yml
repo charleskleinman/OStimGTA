@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Support & Official Community Platforms
+    url: https://github.com/charleskleinman/OStimGTA/blob/main/SUPPORT.md
+    about: Installation help, troubleshooting, and list of official mod pages (GitHub, LoversLab, LibertyCity, PlayGround).
+  - name: Documentation & Controls (README)
+    url: https://github.com/charleskleinman/OStimGTA/blob/main/README.md
+    about: Full feature overview, installation steps, and default keybinds (EN / RU).
