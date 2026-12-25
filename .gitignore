@@ -17,7 +17,11 @@ local/
 _backup_*/
 _diag_build/
 _pose_rec/
+_research/
 tools/*.bak_*
+tools/pair4d_studio/
+tools/metaped_head/
+tools/vodka_mcp/
 install_mod.ps1
 set_redress.ps1
 RESEARCH_NOTES.md
