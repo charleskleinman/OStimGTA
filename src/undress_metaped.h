@@ -373,6 +373,11 @@ struct BodyMorphChannel {
 // never sent to RAGE CrExpressions, applied directly to SEC_L/R_Full_Breast in skeleton_engine pose_hook).
 inline constexpr uint32_t kBreastLiftVirtHash = 0x4F53424Cu;  // "OSBL"
 inline std::unordered_map<uint64_t, float> g_pedBreastLift;
+struct LowerUndressCacheEntry {
+    bool      lowerUndressed = false;
+    ULONGLONG expireMs       = 0;
+};
+inline std::unordered_map<uint64_t, LowerUndressCacheEntry> g_lowerUndressCache;
 inline std::unordered_map<uint64_t, std::vector<SavedCharacterExpr>> g_heldBodyMorphs;
 // Transient runtime morph offsets (e.g. OInflation belly round/fat) that compose additively
 // over the ped's baseline without modifying saved wardrobes or user-edited morph profiles.
@@ -2512,6 +2517,7 @@ inline int undressPed(Ped ped, uint32_t skyrimSlotMask, bool fullStrip, bool app
     // Wait for any in-flight RAGE GPU MetaPed composite build to finish before mutating
     const bool readyBefore = waitPedReadyToRender(ped, 800);
     if (!nat::doesEntityExist(ped)) return 0;
+    metaped_detail::g_lowerUndressCache.erase(metaped_detail::pedLiftKey(ped));
 
     const PedMapKey mapKey{ped.a, ped.b};
     SavedWardrobe& saved = g_savedWardrobes[mapKey];
@@ -2928,6 +2934,7 @@ inline int redressPed(Ped ped) {
     for (const auto& sp : saved.removedItems) {
         if (!nat::doesEntityExist(ped)) break;
         if (!sp.item) continue;
+    metaped_detail::g_lowerUndressCache.erase(metaped_detail::pedLiftKey(ped));
 
         bool ok = false;
         if (sp.hasKey && sp.keyLo && sp.keyHi) {
@@ -3801,3 +3808,57 @@ inline void shutdownUndresser(bool processTerminating = false) {
 }
 
 }  // namespace ostim
+    metaped_detail::g_lowerUndressCache.erase(lKey);
+}
+
+// Live MetaPed check (cached ~400 ms per ped) for whether the ped's lower body is currently
+// uncovered — catches actors undressed externally by other mods (e.g. BodyDetails / Kerosene /
+// wardrobe mods) even when OStimGTA's own Auto-Undress is off or hasn't run yet.
+inline bool isPedLowerUndressedCached(Ped ped) {
+    using namespace metaped_detail;
+    if (!ped.valid() || !nat::doesEntityExist(ped)) return false;
+
+    const uint64_t key = pedLiftKey(ped);
+    const ULONGLONG now = GetTickCount64();
+    if (auto it = g_lowerUndressCache.find(key); it != g_lowerUndressCache.end() && now < it->second.expireMs) {
+        return it->second.lowerUndressed;
+    }
+
+    if (g_initState <= 0) {
+        initMetaPed();
+        if (g_initState <= 0) {
+            g_lowerUndressCache[key] = LowerUndressCacheEntry{false, now + 500ULL};
+            return false;
+        }
+    }
+
+    std::vector<WornItem> cur;
+    if (!readWorn(ped, cur) || cur.empty()) {
+        g_lowerUndressCache[key] = LowerUndressCacheEntry{false, now + 400ULL};
+        return false;
+    }
+
+    const bool skinBody = hasSkinBody(cur);
+    const bool hasBodyOrPlayer = (ped == nat::playerPedId()) || hasBodyLayers(cur) || skinBody;
+    bool lowerCovered = false;
+    for (const auto& w : cur) {
+        if (inList(kLowerCats, std::size(kLowerCats), w.cat)) {
+            lowerCovered = true;
+            break;
+        }
+        if (skinBody && (inList(kSkinBackedFullCats, std::size(kSkinBackedFullCats), w.cat) ||
+                         inList(kSkinBackedLowerCats, std::size(kSkinBackedLowerCats), w.cat))) {
+            lowerCovered = true;
+            break;
+        }
+    }
+
+    const bool undressedNow = hasBodyOrPlayer && !lowerCovered;
+    g_lowerUndressCache[key] = LowerUndressCacheEntry{undressedNow, now + 400ULL};
+    return undressedNow;
+}
+
+inline void invalidateLowerUndressedCache(Ped ped) {
+    if (!ped.valid()) return;
+    metaped_detail::g_lowerUndressCache.erase(metaped_detail::pedLiftKey(ped));
+        metaped_detail::g_lowerUndressCache.clear();

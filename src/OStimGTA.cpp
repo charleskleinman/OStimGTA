@@ -1309,7 +1309,8 @@ static ThreadCallbacks makeThreadCallbacks(uint8_t threadGroupId = 0) {
         constexpr uint32_t kLowerSlotMask = (1u << (32 - 30)) | (1u << (52 - 30)) |
                                             (1u << (53 - 30)) | (1u << (54 - 30));
         const bool lowerUndressed = vicepeds::isCustomPed(ped) ||
-                                    (actEarly && (actEarly->undressed || ((actEarly->strippedMask & kLowerSlotMask) != 0u)));
+                                    (actEarly && (actEarly->undressed || ((actEarly->strippedMask & kLowerSlotMask) != 0u))) ||
+                                    ostim::isPedLowerUndressedCached(ped);
         if (!g_cfg.enableFacial) {
             face_driver::setEnabled(false);
             g_facial.clearActor(ped);
