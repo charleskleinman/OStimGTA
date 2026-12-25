@@ -4295,12 +4295,14 @@ private:
         const char* labels[kMaxRows]{};
 
         if (wholeScene) {
+            auto nz = [](float v) { return (std::fabs(v) < 5e-4f) ? 0.0f : v; };
+            auto nr = [](float v) { return (std::fabs(v) < 5e-2f) ? 0.0f : v; };
             std::snprintf(valBuf[0], sizeof(valBuf[0]), "◄ %s ►", tr(Str::AlignAllScene));
             std::snprintf(valBuf[1], sizeof(valBuf[1]), "%s", stepBuf);
-            std::snprintf(valBuf[2], sizeof(valBuf[2]), "◄ %+.3f %s ►", st.sceneShiftX, uM);
-            std::snprintf(valBuf[3], sizeof(valBuf[3]), "◄ %+.3f %s ►", st.sceneShiftY, uM);
-            std::snprintf(valBuf[4], sizeof(valBuf[4]), "◄ %+.3f %s ►", st.sceneShiftZ, uM);
-            std::snprintf(valBuf[5], sizeof(valBuf[5]), "◄ %+.1f° ►",  st.sceneShiftRot);
+            std::snprintf(valBuf[2], sizeof(valBuf[2]), "◄ %+.3f %s ►", nz(st.sceneShiftX), uM);
+            std::snprintf(valBuf[3], sizeof(valBuf[3]), "◄ %+.3f %s ►", nz(st.sceneShiftY), uM);
+            std::snprintf(valBuf[4], sizeof(valBuf[4]), "◄ %+.3f %s ►", nz(st.sceneShiftZ), uM);
+            std::snprintf(valBuf[5], sizeof(valBuf[5]), "◄ %+.1f° ►",  nr(st.sceneShiftRot));
             std::snprintf(valBuf[6], sizeof(valBuf[6]), "[Enter]");
 
             labels[0] = tr(Str::AlignActor);
