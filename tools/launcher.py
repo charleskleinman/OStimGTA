@@ -397,11 +397,12 @@ STRINGS: Dict[str, Dict[str, str]] = {
     "ru": {
         "subtitle": "Установщик и менеджер паков анимаций для GTA (VODKA / Larp / VIctory)",
         "lang_btn": "EN",
-        "sec_mods": "1. Папка модов (VODKA / Larp / VIctory)",
+        "sec_mods": "1. Папка модов (ViceHook mods\\ или VISE plugins\\)",
         "browse": "Обзор…",
         "open_folder": "Открыть папку",
         "vh_found": "ViceHook.dll найден",
-        "vh_missing": "ViceHook.dll не найден",
+        "vise_found": "VISE + ViceHook.dll найден",
+        "vh_missing": "ViceHook.dll / VISE не найден",
         "vh_download": "Скачать ViceHook ↗",
         "asi_install_cb": "Установить / обновить OStimGTA.asi",
         "asi_checking": "Проверка обновлений OStimGTA.asi…",
@@ -495,11 +496,12 @@ STRINGS: Dict[str, Dict[str, str]] = {
     "en": {
         "subtitle": "Animation Pack Installer & Manager for GTA (VODKA / Larp / VIctory)",
         "lang_btn": "RU",
-        "sec_mods": "1. Mods Folder (VODKA / Larp / VIctory)",
+        "sec_mods": "1. Mods Folder (ViceHook mods\\ or VISE plugins\\)",
         "browse": "Browse…",
         "open_folder": "Open Folder",
         "vh_found": "ViceHook.dll found",
-        "vh_missing": "ViceHook.dll not found",
+        "vise_found": "VISE + ViceHook.dll found",
+        "vh_missing": "ViceHook.dll / VISE not found",
         "vh_download": "Download ViceHook ↗",
         "asi_install_cb": "Install / update OStimGTA.asi",
         "asi_checking": "Checking for OStimGTA.asi updates…",
@@ -2135,13 +2137,22 @@ class OStimLauncherApp:
 
     def _refresh_env_indicators(self) -> None:
         mods_dir = self.mods_dir_var.get().strip()
+        parent_dir = os.path.dirname(mods_dir) if mods_dir else ""
+        vise_exists = bool(parent_dir) and (
+            os.path.isfile(os.path.join(parent_dir, "vise_core.dll"))
+            or os.path.isfile(os.path.join(mods_dir, "vise_core.dll"))
+        )
         vh_exists = bool(mods_dir) and (
             os.path.isfile(os.path.join(mods_dir, "ViceHook.dll"))
-            or os.path.isfile(os.path.join(os.path.dirname(mods_dir), "ViceHook.dll"))
+            or os.path.isfile(os.path.join(parent_dir, "ViceHook.dll"))
+            or os.path.isfile(os.path.join(parent_dir, "compat", "ViceHook.dll"))
         )
         if vh_exists:
             self.lbl_vh_dot.configure(fg=COLOR_GREEN)
-            self.lbl_vh_text.configure(text=self.tr("vh_found"), fg=COLOR_GREEN)
+            self.lbl_vh_text.configure(
+                text=self.tr("vise_found" if vise_exists else "vh_found"),
+                fg=COLOR_GREEN,
+            )
             self.lbl_vh_link.pack_forget()
         else:
             self.lbl_vh_dot.configure(fg=COLOR_AMBER)

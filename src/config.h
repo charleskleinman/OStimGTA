@@ -577,6 +577,11 @@ struct OStimConfig {
                 dataDir = modsCand;
                 return;
             }
+            const std::string pluginsCand = stripSlash(gameDir + sep + "plugins" + sep + "OStimGTA");
+            if (isValidDataDir(pluginsCand)) {
+                dataDir = pluginsCand;
+                return;
+            }
             const std::string gameCand = stripSlash(gameDir + sep + "OStimGTA");
             if (isValidDataDir(gameCand)) {
                 dataDir = gameCand;
@@ -820,7 +825,7 @@ struct OStimConfig {
         auto bstr = [](bool v) { return v ? "true" : "false"; };
         char fbuf[32];
 
-        f << "; OStimGTA.ini — Configuration for OStimGTA.asi (Grand Theft Auto VI 1.0.2.1 / ViceHook)\n";
+        f << "; OStimGTA.ini — Configuration for OStimGTA.asi (Grand Theft Auto VI 1.0.2.1 / ViceHook / VISE)\n";
         f << "; Ergonomic 65% keyboard defaults (NO Numpad; zero conflicts with VODKA / Kerosene / BodyDetails / ViceHook)\n";
         f << "; Key values accept VK_* names (VK_OEM_1, VK_END, ...), single letters (K, L, P), or hex codes (0xBA).\n\n";
 

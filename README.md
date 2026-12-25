@@ -22,14 +22,16 @@
 - **Cinematic Camera Director, First-Person POV & FreeCam:** Automatic OStim-style Cinematic Director (`C`) with 6 scene-aware shot archetypes, automatic Orgasm Hero Close-Up cuts, wall-collision avoidance, handheld sway, and First-Person POV attached to any actor's eyes — alongside FreeFly/Orbit FreeCam (`'`), mouse-wheel zoom, and AFK idle camera suppression.
 - **12 UI Languages:** English, Russian, French, German, Italian, Spanish, Portuguese, Polish, Korean, Japanese, Simplified Chinese, and Traditional Chinese — auto-detected from GTA VI or selectable in-game.
 - **In-Game Settings & Keybind Remapping:** 6 settings tabs with live keybind remapping saved to `OStimGTA.ini`.
-- **Full Mod Compatibility:** Works alongside `Kerosene.asi`, `BodyDetails.asi`, `VISF`, `BBC Mods`, and other ViceHook plugins, and survives `Insert` hot-reload.
+- **Full Mod Compatibility:** Works on both **ViceHook** (`mods\`) and **VISE** (`plugins\`, including `.vise-hot` shadow-copy hot-reload), alongside `Kerosene.asi`, `BodyDetails.asi`, `VISF`, `BBC Mods`, and other plugins.
 
 ---
 
 ## Requirements
 
 - **Grand Theft Auto VI (Xbox Series build `1.0.2.1`)** via **VODKA**, **Larp**, **VIctory**, or **Darner**.
-- **ViceHook `>= 0.3.2`** — compatible with both official ViceHook `0.9.x` ([0x000NULL/vicehook](https://github.com/0x000NULL/vicehook/releases)) and the `0.3.4` fork included with Kerosene.
+- **Mod Loader (either one):**
+  - **ViceHook `>= 0.3.2`** — compatible with both official ViceHook `0.9.x` ([0x000NULL/vicehook](https://github.com/0x000NULL/vicehook/releases)) and the `0.3.4` fork included with Kerosene.
+  - **VISE (VI Script Extender)** ([letilav0/VISE](https://github.com/letilav0/VISE/releases)) — install `OStimGTA.asi` and the `OStimGTA\` folder into VISE's `plugins\` directory and make sure `enable_overlay = true` is set in `vise.ini` (the default on fresh VISE installs).
 - **Standalone:** `BodyDetails.asi` and `Kerosene.asi` are not required (and 100% compatible if installed).
 
 ---
@@ -40,7 +42,7 @@
 
 1. Extract `OStimGTA_v5.0.0.zip` to any folder.
 2. Run **`OStimGTA_Installer.exe`**.
-3. Confirm the auto-detected `mods\` folder (usually `%LOCALAPPDATA%\VODKA\mods`) and keep **"Install / update OStimGTA.asi"** checked.
+3. Confirm the target folder — for **ViceHook** choose `mods\` (usually `%LOCALAPPDATA%\VODKA\mods`), or for **VISE** choose your runner's `plugins\` folder — and keep **"Install / update OStimGTA.asi"** checked.
 4. Click **Install / Update** to install the plugin and base OStimNG pack. To add more animation packs, paste any GitHub pack link or pick a local `.zip` / `.7z` archive in the importer at the top of the window.
 5. Launch GTA VI. `OStimGTA.ini` is created automatically on first run.
 
@@ -101,7 +103,7 @@ See [NOTICE.md](NOTICE.md) for full third-party licenses and credits:
 > **Обновление с v1.5.x:** старые лаунчеры больше не поддерживаются — скачайте новый `OStimGTA_v5.0.0.zip` и запустите новый `OStimGTA_Installer.exe`. Нажмите **«Установить / Обновить»**: установщик обновит `OStimGTA.asi` и автоматически рассчитает карту касаний для ваших уже установленных паков **без их удаления и повторного скачивания**.
 
 1. Распакуйте `OStimGTA_v5.0.0.zip` в любую папку и запустите **`OStimGTA_Installer.exe`**.
-2. Проверьте папку модов (обычно `%LOCALAPPDATA%\VODKA\mods`) и оставьте галочку **«Установить / обновить OStimGTA.asi»**.
+2. Проверьте целевую папку: для **ViceHook** выберите `mods\` (обычно `%LOCALAPPDATA%\VODKA\mods`), для **VISE** — папку `plugins\` рядом с раннером (и убедитесь, что в `vise.ini` стоит `enable_overlay = true`). Оставьте галочку **«Установить / обновить OStimGTA.asi»**.
 3. Нажмите **«Установить / Обновить»** — установщик поставит плагин и базу OStimNG. Дополнительные паки можно добавить в любое время через импортёр в верхней части окна (по ссылке на GitHub или из `.zip`/`.7z`).
 4. Запустите GTA VI.
 

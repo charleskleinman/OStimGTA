@@ -96,6 +96,8 @@ inline std::string formatActorPlaceholders(std::string text, const std::vector<s
     if (actorNames.empty()) return text;
     for (size_t i = 0; i < actorNames.size(); ++i) {
         const std::string tok = "{" + std::to_string(i) + "}";
+        // Fix missing apostrophe in English OStim nav strings like "hold {1}s chin" -> "hold Партнёр's chin"
+        text = replaceAll(std::move(text), tok + "s ", actorNames[i] + "'s ");
         text = replaceAll(std::move(text), tok, actorNames[i]);
     }
     return text;

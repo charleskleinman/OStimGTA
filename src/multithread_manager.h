@@ -278,13 +278,15 @@ public:
         const std::vector<Ped> pair = {cands[static_cast<size_t>(bestA)].ped,
                                        cands[static_cast<size_t>(bestB)].ped};
 
-        // Optional nearby furniture near ped A (bed, bench, chair, vehicle, or ground)
+        // Safe floor placement for autonomous background NPC scenes:
+        // Always anchor on verified flat walkable ground at pair[0] ("none") rather than
+        // auto-snapping onto heuristic prop bboxes (which can misclassify cafe/diner tables or
+        // display counters as chairs/benches). Trust FurnitureScanner's groundZ directly — do NOT
+        // subtract 0.95m from p0Pos.z because seated NPCs sit ~0.5m lower, which sinks actors below floor.
         FurnitureSpot chosenSpot{};
-        const auto spots = FurnitureScanner::scanNearby(pair[0], 4.5f);
-        if (spots.size() > 1) {
-            chosenSpot = spots[1];  // closest real furniture/vehicle
-        } else if (!spots.empty()) {
-            chosenSpot = spots[0];
+        const auto spots = FurnitureScanner::scanNearby(pair[0], 2.0f);
+        if (!spots.empty()) {
+            chosenSpot = spots[0];  // Current Ground ("none")
         }
 
         const SceneNode* startNode = graph.getRandomStartNode(2, chosenSpot.valid ? chosenSpot.type : "none");

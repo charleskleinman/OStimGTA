@@ -243,6 +243,38 @@ static std::string dirOfModule(HMODULE mod) {
     return s;
 }
 
+// VISE hot-reload shadow-copies plugins/<name>.asi into plugins/.vise-hot/<hash>_<name>.asi.
+// Strip a trailing ".vise-hot" segment so config, assets, and saves stay in plugins/.
+static std::string normalizePluginDir(std::string dir) {
+    while (dir.size() > 3 && (dir.back() == '\\' || dir.back() == '/')) dir.pop_back();
+    const size_t slash = dir.find_last_of("\\/");
+    if (slash != std::string::npos && slash + 1 < dir.size()) {
+        std::string leaf = dir.substr(slash + 1);
+        for (char& c : leaf) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (leaf == ".vise-hot") {
+            dir.resize(slash);
+        }
+    }
+    return dir;
+}
+
+static const char* detectModLoaderHost() {
+#ifdef OSTIM_PENGVIN
+    return "PengVIn";
+#else
+    if (GetModuleHandleW(L"vise_core.dll") != nullptr) {
+        return "VISE (ViceHook compat)";
+    }
+    HMODULE vh = GetModuleHandleW(L"ViceHook.dll");
+    if (vh != nullptr && GetProcAddress(vh, "vise_compat_vicehook_init") != nullptr) {
+        return "VISE (ViceHook compat)";
+    }
+    return "ViceHook";
+#endif
+}
+
 static void ensureDirRecursive(const std::string& dir) {
     if (dir.empty()) return;
     size_t pos = 0;
@@ -2791,10 +2823,10 @@ static void processUiCommands() {
 
             case ui::UiCommandType::TRIGGER_PULLOUT:
                 if (g_thread.isActive()) {
-                    if (!g_thread.triggerPullout()) {
-                        // Fallback: trigger climax on lead actor
-                        g_thread.triggerClimax(0);
-                    }
+                    // If the current scene has an explicit pullout/cum transition, switch to it
+                    // AND still trigger climax so OCum/OInflation/audio/archive climax events fire.
+                    g_thread.triggerPullout(/*allowIdleFallback=*/false);
+                    g_thread.triggerClimax(0);
                     g_viewDirty = true;
                 }
                 break;
@@ -4790,7 +4822,7 @@ static void refreshDetectedLanguageFromGame() {
 // ============================================================================
 static void scriptMain() {
     g_gameDir = dirOfModule(GetModuleHandleW(nullptr));
-    g_dllDir  = dirOfModule(g_module);
+    g_dllDir  = normalizePluginDir(dirOfModule(g_module));
 
     // 1. Load / auto-create OStimGTA.ini & resolve asset root
     g_cfg.loadFromIni(g_dllDir, g_gameDir);
@@ -4908,14 +4940,17 @@ static void scriptMain() {
     applyAllConfigToEngines();
 
     const auto& ls = g_graph.loadStats();
-    logf("OStimGTA v5.0.0 initialized: ver=%u base=0x%llX engineOk=%d kbFilter=%d llMouse=%d forceFallback=%d dataDir='%s' "
+    logf("OStimGTA v5.0.0 initialized: host=%s hookVer=0x%06X ver=%u base=0x%llX engineOk=%d kbFilter=%d llMouse=%d forceFallback=%d dllDir='%s' dataDir='%s' "
          "scenes=%zu(playable=%zu) actions=%zu anims=%zu(manifest=%zu disk=%zu missing=%zu) trans=%zu audio=%d(%zu wavs)",
+         detectModLoaderHost(),
+         getHookVersion(),
          getGameVersion(),
          static_cast<unsigned long long>(gameBase),
          g_engineReady ? 1 : 0,
          kbHooked,
          hooks::kb_filter::isLlMouseInstalled() ? 1 : 0,
          hooks::kb_filter::g_forceInputFallback.load(std::memory_order_relaxed) ? 1 : 0,
+         g_dllDir.c_str(),
          g_cfg.dataDir.c_str(),
          g_graph.sceneCount(),
          g_graph.playableSceneCount(),
@@ -5416,7 +5451,9 @@ static void scriptMain() {
                     g_freeCam.onWheelDelta(wheelDelta);
                 }
             }
-            if (camHookActive && cam_hook::g_camHook.fcOutValid.load(std::memory_order_acquire)) {
+            if (camHookActive &&
+                cam_hook::g_camHook.fcOutValid.load(std::memory_order_acquire) &&
+                cam_hook::g_camHook.fcOutSerial.load(std::memory_order_acquire) == g_freeCam.initSerial()) {
                 g_freeCam.syncFromPerFrameHook(
                     Vector3{cam_hook::g_camHook.fcOutPosX.load(std::memory_order_relaxed),
                             cam_hook::g_camHook.fcOutPosY.load(std::memory_order_relaxed),

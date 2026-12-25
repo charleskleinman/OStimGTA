@@ -128,6 +128,7 @@ struct CamHookState {
     std::atomic<float>      fcOutPitch{0.0f};
     std::atomic<float>      fcOutRoll{0.0f};
     std::atomic<float>      fcOutFov{55.0f};
+    std::atomic<uint32_t>   fcOutSerial{0};
     std::atomic<bool>       fcOutValid{false};
 
     CamHookSnapshot         snap{};
@@ -789,6 +790,7 @@ inline void __fastcall onCamPreUpdate(uintptr_t /*unused*/) {
             g_camHook.fcOutPitch.store(g_camHook.fcPitchRad, std::memory_order_relaxed);
             g_camHook.fcOutRoll.store(g_camHook.fcRollRad, std::memory_order_relaxed);
             g_camHook.fcOutFov.store(g_camHook.fcFovCur, std::memory_order_relaxed);
+            g_camHook.fcOutSerial.store(g_camHook.lastFcSerial, std::memory_order_release);
             g_camHook.fcOutValid.store(true, std::memory_order_release);
         }
     }

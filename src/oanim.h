@@ -603,6 +603,7 @@ public:
         };
         if (!gameDir.empty()) {
             addDir(gameDir + "\\mods\\OStimGTA\\animations");
+            addDir(gameDir + "\\plugins\\OStimGTA\\animations");
             addDir(gameDir + "\\OStimGTA\\animations");
         }
         if (!dllDir.empty() && dllDir != gameDir) {
@@ -610,6 +611,7 @@ public:
             addDir(dllDir + "\\animations");
         }
         addDir("mods\\OStimGTA\\animations");
+        addDir("plugins\\OStimGTA\\animations");
     }
 
     std::shared_ptr<const OAnimClip> get(const std::string& clipName) {
