@@ -390,6 +390,7 @@ inline bool reload(const std::string& dllDir, const std::string& gameDir = {}) {
     pushModsRoot(parent);
     if (!gameDir.empty()) {
         pushModsRoot(detail::joinPath(gameDir, "mods"));
+        pushModsRoot(detail::joinPath(gameDir, "plugins"));
     }
 
     for (const std::string& dir : candidates) {

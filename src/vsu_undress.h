@@ -71,11 +71,11 @@ inline StageCategoryFlags computeStageFlags(UndressStage stage, bool bottomOnly)
         f.stripHands      = true;
         f.stripBodyGear   = true;
         f.stripOuterUpper = true;
+        f.stripFeet       = true;  // shoes/boots/socks off on Stage 1 so casual outfits visibly change
     }
     if (s >= 2u) {
         f.stripMidUpper = true;
         f.stripMidLower = true;
-        f.stripFeet     = true;
     }
     if (s >= 3u) {
         f.stripUnderUpper   = true;

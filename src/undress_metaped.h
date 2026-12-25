@@ -2644,6 +2644,24 @@ inline int undressPedVsuStage(Ped ped, vsu::UndressStage stage, bool bottomOnly,
     const bool bodySafe = isPlayer || hasBodyLayers(worn);
     const vsu::StageCategoryFlags fl = vsu::computeStageFlags(stage, bottomOnly);
 
+    // Check whether the ped actually wears separate underwear beneath outer/mid layers.
+    // Most GTA VI peds have no separate panties/boxers under shorts/pants; at Stage 2 (Underwear),
+    // never strip lower garments (or one-piece dresses/costumes) unless underwear is actually worn,
+    // so Stage 2 stays genuinely half-undressed instead of accidentally stripping 100% nude.
+    bool hasUnderLower = false;
+    for (const auto& x : worn) {
+        if (inList(kUnderLowerCats, std::size(kUnderLowerCats), x.cat)) {
+            hasUnderLower = true;
+            break;
+        }
+    }
+    static constexpr uint32_t kOnePieceCats[] = {
+        0xE067789Fu, 0xF6DA9DB6u, 0x98647411u, // dress
+        0x596DBAB8u, 0x9C8E8332u, 0xA5314752u, // costume
+        0xF6D4976Du, 0xF9DC7A39u, 0xC97D976Au, // cycling
+    };
+    const bool allowLowerMidStrip = fl.stripMidLower && (fl.stripUnderLower || hasUnderLower);
+
     std::vector<uint32_t> catsToRemove;
     std::vector<SavedPieceKey> newlyRemoved;
 
@@ -2656,13 +2674,17 @@ inline int undressPedVsuStage(Ped ped, vsu::UndressStage stage, bool bottomOnly,
 
         if (bodySafe) {
             if (fl.stripOuterUpper && inList(kOuterUpperCats, std::size(kOuterUpperCats), x.cat)) take = true;
-            if (fl.stripMidUpper   && inList(kMidUpperCats,   std::size(kMidUpperCats),   x.cat)) take = true;
+            if (fl.stripMidUpper && inList(kMidUpperCats, std::size(kMidUpperCats), x.cat)) {
+                if (!inList(kOnePieceCats, std::size(kOnePieceCats), x.cat) || fl.stripUnderLower || hasUnderLower) {
+                    take = true;
+                }
+            }
             if (fl.stripUnderUpper && inList(kUnderUpperCats, std::size(kUnderUpperCats), x.cat)) take = true;
-            if (fl.stripMidLower   && inList(kMidLowerCats,   std::size(kMidLowerCats),   x.cat)) take = true;
+            if (allowLowerMidStrip && inList(kMidLowerCats, std::size(kMidLowerCats), x.cat)) take = true;
             if (fl.stripUnderLower && inList(kUnderLowerCats, std::size(kUnderLowerCats), x.cat)) take = true;
         }
         if (skinBody) {
-            if ((fl.stripUnderUpper || fl.stripUnderLower || (!bottomOnly && fl.stripMidUpper && fl.stripMidLower)) &&
+            if ((fl.stripUnderUpper || fl.stripUnderLower) &&
                 inList(kSkinBackedFullCats, std::size(kSkinBackedFullCats), x.cat)) {
                 take = true;
             }
@@ -2912,14 +2934,49 @@ inline int redressPed(Ped ped) {
     // Wait for any in-flight RAGE MetaPed composite build before mutating
     const bool readyBefore = waitPedReadyToRender(ped, 800);
     if (!nat::doesEntityExist(ped)) return 0;
+    metaped_detail::g_lowerUndressCache.erase(metaped_detail::pedLiftKey(ped));
 
-    // Remove anatomy pieces that we added so they don't clip through tight restored garments
+    // Remove anatomy pieces (both added ones and any pre-existing genitals/nipples when restoring
+    // covering garments) so they never clip through restored shorts/pants/shirts.
+    bool restoringLower = false;
+    bool restoringUpper = false;
+    for (const auto& sp : saved.removedItems) {
+        if (inList(kMidLowerCats, std::size(kMidLowerCats), sp.cat) ||
+            inList(kUnderLowerCats, std::size(kUnderLowerCats), sp.cat) ||
+            inList(kSkinBackedLowerCats, std::size(kSkinBackedLowerCats), sp.cat) ||
+            inList(kSkinBackedFullCats, std::size(kSkinBackedFullCats), sp.cat)) {
+            restoringLower = true;
+        }
+        if (inList(kMidUpperCats, std::size(kMidUpperCats), sp.cat) ||
+            inList(kUnderUpperCats, std::size(kUnderUpperCats), sp.cat) ||
+            inList(kOuterUpperCats, std::size(kOuterUpperCats), sp.cat) ||
+            inList(kSkinBackedUpperCats, std::size(kSkinBackedUpperCats), sp.cat) ||
+            inList(kSkinBackedFullCats, std::size(kSkinBackedFullCats), sp.cat)) {
+            restoringUpper = true;
+        }
+    }
+    std::vector<uint32_t> anatToRemove = saved.addedAnatomyCats;
+    auto pushUniqueAnat = [&](uint32_t c) {
+        if (std::find(anatToRemove.begin(), anatToRemove.end(), c) == anatToRemove.end()) {
+            anatToRemove.push_back(c);
+        }
+    };
+    if (restoringLower) {
+        pushUniqueAnat(kCatMaleGenitals);
+        pushUniqueAnat(kCatFemaleGenitals);
+    }
+    if (restoringUpper && saved.isFemale) {
+        pushUniqueAnat(kCatFemaleNipples);
+        pushUniqueAnat(kCatAreolaA);
+        pushUniqueAnat(kCatAreolaB);
+    }
+
     bool removedAnatomy = false;
-    if (!saved.addedAnatomyCats.empty() && g_canRemove) {
+    if (!anatToRemove.empty() && g_canRemove) {
         uint64_t cped = 0, meta = 0;
         if (getObjects(ped, &cped, &meta)) {
-            const Slice sl{saved.addedAnatomyCats.data(),
-                           static_cast<uint32_t>(saved.addedAnatomyCats.size()), 0};
+            const Slice sl{anatToRemove.data(),
+                           static_cast<uint32_t>(anatToRemove.size()), 0};
             removedAnatomy = guardedRemove(cped, &sl);
         }
     }
@@ -2929,12 +2986,48 @@ inline int redressPed(Ped ped) {
         readyMid = waitPedReadyToRender(ped, 600) ? 1 : 0;
     }
 
+    // Restore inner layers before outer layers (especially socks before shoes/boots).
+    // On player ped (Jason), slip-on footwear originally hides his socks; re-equipping socks via
+    // wearMetaPedPiece exposes tall white crew socks over his bare ankles, so skip socks when
+    // restoring shoes/boots on the player.
+    static constexpr uint32_t kSockCats[] = { 0x7B420F92u, 0x0F8C1911u, 0x6034E61Eu };
+    static constexpr uint32_t kFootwearCats[] = {
+        0xD7C6BADDu, 0xC694E875u, 0xF861E7CAu, // shoes
+        0x777EC6EFu, 0x2393DFC8u, 0xABDEF141u, // boots
+    };
+    bool restoringFootwear = false;
+    for (const auto& sp : saved.removedItems) {
+        if (inList(kFootwearCats, std::size(kFootwearCats), sp.cat)) {
+            restoringFootwear = true;
+            break;
+        }
+    }
+    const bool skipPlayerSocks = restoringFootwear && nat::isPedAPlayer(ped);
+    auto layerPriority = [&](uint32_t cat) -> int {
+        if (inList(kSockCats, std::size(kSockCats), cat)) return 0;
+        if (inList(kUnderLowerCats, std::size(kUnderLowerCats), cat) ||
+            inList(kUnderUpperCats, std::size(kUnderUpperCats), cat)) return 1;
+        if (inList(kSkinBackedLowerCats, std::size(kSkinBackedLowerCats), cat) ||
+            inList(kSkinBackedUpperCats, std::size(kSkinBackedUpperCats), cat) ||
+            inList(kSkinBackedFullCats, std::size(kSkinBackedFullCats), cat)) return 2;
+        if (inList(kMidLowerCats, std::size(kMidLowerCats), cat) ||
+            inList(kMidUpperCats, std::size(kMidUpperCats), cat)) return 3;
+        if (inList(kFeetCats, std::size(kFeetCats), cat)) return 4;  // shoes/boots AFTER socks
+        if (inList(kOuterUpperCats, std::size(kOuterUpperCats), cat)) return 5;
+        if (inList(kBodyGearCats, std::size(kBodyGearCats), cat)) return 6;
+        return 7;
+    };
+    std::stable_sort(saved.removedItems.begin(), saved.removedItems.end(),
+                     [&](const SavedPieceKey& a, const SavedPieceKey& b) {
+                         return layerPriority(a.cat) < layerPriority(b.cat);
+                     });
+
     int restored = 0;
     const uint32_t g = (saved.keyGender == 1u) ? 1u : 0u;
     for (const auto& sp : saved.removedItems) {
         if (!nat::doesEntityExist(ped)) break;
         if (!sp.item) continue;
-    metaped_detail::g_lowerUndressCache.erase(metaped_detail::pedLiftKey(ped));
+        if (skipPlayerSocks && inList(kSockCats, std::size(kSockCats), sp.cat)) continue;
 
         bool ok = false;
         if (sp.hasKey && sp.keyLo && sp.keyHi) {
@@ -3774,40 +3867,6 @@ inline void forgetSavedWardrobe(Ped ped) {
     metaped_detail::g_heldBodyMorphs.erase(lKey);
     metaped_detail::g_transientMorphOffsets.erase(lKey);
     metaped_detail::g_transientMorphBase.erase(lKey);
-}
-
-// Lightweight periodic refresh of pinned donor kits when active (keeps anatomy assets resident).
-inline void tickDonorPins() {
-    using namespace metaped_detail;
-    if (!g_canPin || g_initState <= 0) return;
-    const ULONGLONG now = GetTickCount64();
-    for (int s = 1; s <= 4; ++s) {
-        if (!g_nextPinTick[s]) continue;
-        if (now >= g_pinExpireTick[s]) {
-            g_nextPinTick[s]   = 0;
-            g_pinExpireTick[s] = 0;
-            continue;
-        }
-        if (now >= g_nextPinTick[s]) {
-            g_nextPinTick[s] = now + 3000ULL;
-            pinDonorOnce(static_cast<DonorSlot>(s));
-        }
-    }
-}
-
-// Safe cleanup helper on DLL unload.
-// Intentionally leaves the 3-byte intimate-gate patch (0x03E49960 -> 31 C0 C3) persistent across
-// hot-reloads rather than unpatching live game code without suspending threads under Loader Lock
-// (patchIntimateGate() is idempotent on reload).
-inline void shutdownUndresser(bool processTerminating = false) {
-    if (!processTerminating) {
-        metaped_detail::g_savedWardrobes.clear();
-        metaped_detail::g_transientMorphOffsets.clear();
-        metaped_detail::g_transientMorphBase.clear();
-    }
-}
-
-}  // namespace ostim
     metaped_detail::g_lowerUndressCache.erase(lKey);
 }
 
@@ -3861,4 +3920,38 @@ inline bool isPedLowerUndressedCached(Ped ped) {
 inline void invalidateLowerUndressedCache(Ped ped) {
     if (!ped.valid()) return;
     metaped_detail::g_lowerUndressCache.erase(metaped_detail::pedLiftKey(ped));
+}
+
+// Lightweight periodic refresh of pinned donor kits when active (keeps anatomy assets resident).
+inline void tickDonorPins() {
+    using namespace metaped_detail;
+    if (!g_canPin || g_initState <= 0) return;
+    const ULONGLONG now = GetTickCount64();
+    for (int s = 1; s <= 4; ++s) {
+        if (!g_nextPinTick[s]) continue;
+        if (now >= g_pinExpireTick[s]) {
+            g_nextPinTick[s]   = 0;
+            g_pinExpireTick[s] = 0;
+            continue;
+        }
+        if (now >= g_nextPinTick[s]) {
+            g_nextPinTick[s] = now + 3000ULL;
+            pinDonorOnce(static_cast<DonorSlot>(s));
+        }
+    }
+}
+
+// Safe cleanup helper on DLL unload.
+// Intentionally leaves the 3-byte intimate-gate patch (0x03E49960 -> 31 C0 C3) persistent across
+// hot-reloads rather than unpatching live game code without suspending threads under Loader Lock
+// (patchIntimateGate() is idempotent on reload).
+inline void shutdownUndresser(bool processTerminating = false) {
+    if (!processTerminating) {
+        metaped_detail::g_savedWardrobes.clear();
+        metaped_detail::g_transientMorphOffsets.clear();
+        metaped_detail::g_transientMorphBase.clear();
         metaped_detail::g_lowerUndressCache.clear();
+    }
+}
+
+}  // namespace ostim
