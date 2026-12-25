@@ -48,8 +48,10 @@ if SCRIPT_DIR not in sys.path:
 
 try:
     import inspect_hkx as ih  # noqa: E402
+    import oanim_writer as ow  # noqa: E402
 except ImportError:
     from tools import inspect_hkx as ih  # type: ignore  # noqa: E402
+    from tools import oanim_writer as ow  # type: ignore  # noqa: E402
 
 
 class ConversionCancelled(Exception):
@@ -914,102 +916,29 @@ def convert_single_hkx(
             and np.all(np.isfinite(spine0_off))):
         raise ValueError(f"Non-finite root transform in {hkx_path}")
 
-    # Merge embedded HKX annotations + injected JSON annotations (deduplicated)
-    seen_anns: Set[Tuple[int, str]] = set()
-    anns: List[Tuple[float, bytes]] = []
-
-    def add_ann(atime: float, atext: str) -> None:
-        atext = atext.strip()
-        if not atext:
-            return
-        dedup_key = (int(round(atime * 1000.0)), atext.lower())
-        if dedup_key in seen_anns:
-            return
-        seen_anns.add(dedup_key)
-        txt_bytes = atext.encode("utf-8")
-        if len(txt_bytes) > 65535:
-            txt_bytes = txt_bytes[:65535]
-        anns.append((float(atime), txt_bytes))
-
+    # Merge embedded HKX annotations + injected JSON annotations
+    all_anns: List[Tuple[float, str]] = []
     for _, _, atime, atext in info.annotations:
         if atext:
-            add_ann(float(atime), atext)
+            all_anns.append((float(atime), atext))
     for atime, atext in extra_annotations:
         if atext:
-            add_ann(float(atime), atext)
+            all_anns.append((float(atime), atext))
 
-    anns.sort(key=lambda x: x[0])
-    if len(anns) > 65535:
-        anns = anns[:65535]
-    num_annotations = len(anns)
-
-    flags = OANIM_FLAG_HAS_ROOT_POS | (OANIM_FLAG_LOOPING if is_looping else 0)
-
-    # 1. OAnimHeader (48 bytes)
-    header = struct.pack(
-        "<4sIIffIHHf4I",
-        OANIM_MAGIC,
-        OANIM_VERSION,
-        flags,
-        duration,
-        OANIM_TARGET_FPS,
-        num_frames,
-        num_bones,
-        num_annotations,
-        float(sky_pelvis_height_m),
-        0, 0, 0, 0,
+    return ow.write_oanim_v2(
+        out_oanim_path,
+        root_pos=root_pos,
+        root_rot_delta=root_rot_delta,
+        spine0_off=spine0_off,
+        q_deltas=q_deltas_i16,
+        slot_ids=[sid for sid, _ in slot_tracks],
+        duration=duration,
+        fps=OANIM_TARGET_FPS,
+        is_looping=is_looping,
+        sky_pelvis_height_m=float(sky_pelvis_height_m),
+        annotations=all_anns,
+        src_tracks=info.num_transform_tracks,
     )
-    assert len(header) == 48
-
-    # 2. Bone Slot Table
-    slot_table = struct.pack(f"<{num_bones}I", *(sid for sid, _ in slot_tracks))
-
-    # 3. Tightly packed frame data
-    frame_dtype = np.dtype(
-        [
-            ("rootPos", "<f4", (3,)),
-            ("rootRotDelta", "<f4", (4,)),
-            ("spine0Off", "<f4", (3,)),
-            ("qDelta", "<i2", (num_bones, 4)),
-        ]
-    )
-    frames_arr = np.empty(num_frames, dtype=frame_dtype)
-    frames_arr["rootPos"] = root_pos
-    frames_arr["rootRotDelta"] = root_rot_delta
-    frames_arr["spine0Off"] = spine0_off
-    frames_arr["qDelta"] = q_deltas_i16
-    frames_bytes = frames_arr.tobytes()
-
-    expected_frame_bytes = num_frames * (12 + 16 + 12 + num_bones * 8)
-    assert len(frames_bytes) == expected_frame_bytes
-
-    # 4. Annotations
-    ann_chunks = []
-    for atime, txt_bytes in anns:
-        ann_chunks.append(struct.pack("<fH", atime, len(txt_bytes)))
-        ann_chunks.append(txt_bytes)
-    ann_bytes = b"".join(ann_chunks)
-
-    os.makedirs(os.path.dirname(out_oanim_path), exist_ok=True)
-    with open(out_oanim_path, "wb") as f:
-        f.write(header)
-        f.write(slot_table)
-        f.write(frames_bytes)
-        f.write(ann_bytes)
-
-    total_bytes = len(header) + len(slot_table) + len(frames_bytes) + len(ann_bytes)
-    return {
-        "duration": round(duration, 6),
-        "fps": OANIM_TARGET_FPS,
-        "frames": num_frames,
-        "numFrames": num_frames,
-        "numBones": num_bones,
-        "flags": flags,
-        "looping": is_looping,
-        "srcTracks": info.num_transform_tracks,
-        "annotations": [{"time": round(t, 4), "text": b.decode("utf-8")} for t, b in anns],
-        "bytes": total_bytes,
-    }
 
 
 def _worker_convert(args: Tuple) -> Tuple[str, Optional[Dict], Optional[str]]:
@@ -1029,35 +958,7 @@ def _worker_convert(args: Tuple) -> Tuple[str, Optional[Dict], Optional[str]]:
 
 def verify_oanim_file(path: str) -> Tuple[int, int, int, float]:
     """Read back a written .oanim file byte-for-byte and verify exact structural integrity."""
-    with open(path, "rb") as f:
-        data = f.read()
-    if len(data) < 48:
-        raise ValueError(f"{path}: truncated header ({len(data)} bytes)")
-    magic, ver, flags, dur, fps, nframes, nbones, nann, pelv_h, r0, r1, r2, r3 = struct.unpack_from(
-        "<4sIIffIHHf4I", data, 0
-    )
-    assert magic == OANIM_MAGIC, f"Bad magic {magic!r}"
-    assert ver == OANIM_VERSION, f"Bad version {ver}"
-    assert nframes >= 1, f"Bad numFrames {nframes}"
-    assert nbones in (52, 56), f"Unexpected numBones {nbones}"
-    assert (r0, r1, r2, r3) == (0, 0, 0, 0), "Non-zero reserved fields"
-
-    off = 48
-    slots = struct.unpack_from(f"<{nbones}I", data, off)
-    off += nbones * 4
-    assert slots[0] == 0, "Slot 0 must be PELVIS"
-
-    frame_stride = 12 + 16 + 12 + nbones * 8
-    off += nframes * frame_stride
-    assert off <= len(data), f"{path}: truncated frame data"
-
-    for _ in range(nann):
-        _, tlen = struct.unpack_from("<fH", data, off)
-        off += 6
-        _ = data[off:off + tlen].decode("utf-8")
-        off += tlen
-    assert off == len(data), f"{path}: trailing bytes ({len(data) - off})"
-    return nframes, nbones, nann, dur
+    return ow.verify_oanim_file(path)
 
 
 def _worker_verify_batch(paths: List[str]) -> Tuple[int, Optional[str]]:
