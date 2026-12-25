@@ -152,24 +152,33 @@ constexpr uint64_t SET_PED_WETNESS_THIS_FRAME_VI         = swapInvertHash(0xB548
 constexpr uint64_t SET_PED_WETNESS_THIS_FRAME_V          = 0xB5485E4907B53019ull;
 constexpr uint64_t CLEAR_PED_WETNESS_VI                  = swapInvertHash(0x9C720776DAA43E7Eull);
 constexpr uint64_t CLEAR_PED_WETNESS_V                   = 0x9C720776DAA43E7Eull;
-constexpr uint64_t IS_ENTITY_IN_WATER_VI                 = swapInvertHash(0xCFB0A0D8EDD145A3ull);
-constexpr uint64_t IS_ENTITY_IN_WATER_RDR                = 0xDDE5C125AC446723ull;
+constexpr uint64_t IS_ENTITY_IN_WATER_VI                 = 0x53BB98DC221A3EDAull;  // verified vi-natives (corroborated, swapInvert(rdr3))
+constexpr uint64_t IS_ENTITY_IN_WATER_RDR                = swapInvertHash(0xCFB0A0D8EDD145A3ull);
 
-// Particles (OCum PTFX bursts)
-constexpr uint64_t REQUEST_NAMED_PTFX_ASSET_VI           = swapInvertHash(0xB80D8756B4668AB6ull);
-constexpr uint64_t REQUEST_NAMED_PTFX_ASSET_RDR          = 0xF2B2353BBC0D4E8Full;
-constexpr uint64_t HAS_NAMED_PTFX_ASSET_LOADED_VI        = swapInvertHash(0x8702416E512EC454ull);
-constexpr uint64_t USE_PARTICLE_FX_ASSET_VI              = swapInvertHash(0x6C38AF3693A69A91ull);
-constexpr uint64_t SET_PTFX_NON_LOOPED_COLOUR_VI         = swapInvertHash(0x26143A59EF48B262ull);
-constexpr uint64_t SET_PTFX_NON_LOOPED_ALPHA_VI          = swapInvertHash(0x77168D722C58B2FCull);
-constexpr uint64_t START_PTFX_NON_LOOPED_AT_COORD_VI     = swapInvertHash(0x25129531F77B9ED3ull);
-constexpr uint64_t START_PTFX_NON_LOOPED_AT_COORD_RDR    = 0x2E80BF72EF7C87ACull;
+// Particles (OCum PTFX bursts — verified vi-natives GTA VI 1.0.2.1; asset & fx names take JOAAT Hash!)
+constexpr uint64_t REQUEST_NAMED_PTFX_ASSET_VI           = 0x43F2B1700D4DCAC4ull;  // corroborated (Hash)
+constexpr uint64_t REQUEST_NAMED_PTFX_ASSET_RDR          = swapInvertHash(0xB80D8756B4668AB6ull);
+constexpr uint64_t HAS_NAMED_PTFX_ASSET_LOADED_VI        = 0x6EC70A299A448D0Dull;  // inferred-medium (Hash)
+constexpr uint64_t USE_PARTICLE_FX_ASSET_VI              = 0x3DCB22ED5EF24F80ull;  // corroborated (Hash)
+constexpr uint64_t SET_PTFX_NON_LOOPED_COLOUR_VI         = 0x9A885CA49F47A412ull;  // corroborated (float, float, float)
+constexpr uint64_t SET_PTFX_NON_LOOPED_ALPHA_VI          = 0x58FD9315175CA6C7ull;  // corroborated (float)
+constexpr uint64_t START_PTFX_NON_LOOPED_AT_COORD_VI     = 0xAEF262DAD70A4BA1ull;  // _TRIGGER_PARTICLE_FX_NON_LOOPED_AT_COORD (11 cells)
+constexpr uint64_t START_PTFX_NON_LOOPED_AT_COORD_RDR    = swapInvertHash(0x25129531F77B9ED3ull);
+constexpr uint64_t START_PTFX_LOOPED_AT_COORD_VI         = 0x98DF1D7AC33CD18Cull;  // _START_PTFX_LOOPED_AT_COORD (11 cells -> handle)
+constexpr uint64_t STOP_PTFX_LOOPED_VI                   = 0xF774ECC4DD68F0C5ull;  // STOP_PARTICLE_FX_LOOPED (corroborated)
+constexpr uint64_t SET_PTFX_LOOPED_COLOUR_VI             = 0x9E39EF33DC678603ull;  // SET_PARTICLE_FX_LOOPED_COLOUR (corroborated)
+constexpr uint64_t SET_PTFX_LOOPED_ALPHA_VI              = 0xDCB08FAB77879189ull;  // SET_PARTICLE_FX_LOOPED_ALPHA (corroborated)
+constexpr uint64_t GET_ENTITY_BONE_INDEX_BY_NAME_VI      = 0x3893EDB145357016ull;  // corroborated (Entity, int boneNameHash -> int)
+constexpr uint64_t START_PTFX_LOOPED_ON_ENTITY_BONE_VI   = 0x4F8D9BFB6F7973B3ull;  // _START_PTFX_LOOPED_ON_ENTITY_BONE (14 cells -> handle)
+constexpr uint64_t START_PTFX_NON_LOOPED_ON_BONE_VI      = 0x57CE79C1E5D77DA6ull;  // _START_PARTICLE_FX_NON_LOOPED_ON_ENTITY_BONE (14 cells -> BOOL)
+constexpr uint64_t SET_PED_WETNESS_AMOUNT_VI             = 0x8F175D3406300A44ull;  // _SET_PED_WETNESS_AMOUNT (3 cells)
+constexpr uint64_t START_PED_WETNESS_EFFECT_VI           = 0x44AA727631184CF8ull;  // _START_PED_WETNESS_EFFECT (2 cells)
 
-// Decals & Blush Overlay (OCum decals + OBlush)
-constexpr uint64_t ADD_DECAL_VI                          = swapInvertHash(0xB302244A1839BDADull);
-constexpr uint64_t REMOVE_DECAL_VI                       = swapInvertHash(0xED3F346429CCD659ull);
+// Decals & Blush Overlay (OCum decals + OBlush — verified vi-natives where present)
+constexpr uint64_t ADD_DECAL_VI                          = 0xDB107A3FA834D989ull;  // hash-proven (20 cells: int, Vec3, Entity, Vec3, 8 floats, 5 BOOLs)
+constexpr uint64_t REMOVE_DECAL_VI                       = 0xD14F4477B658DFAAull;  // corroborated (int)
 constexpr uint64_t APPLY_PED_DAMAGE_DECAL_VI             = swapInvertHash(0x397C38AA7B4A5F83ull);
-constexpr uint64_t CLEAR_PED_DAMAGE_DECAL_BY_ZONE_VI     = swapInvertHash(0x523C79AEEFCC4A2Aull);
+constexpr uint64_t CLEAR_PED_DAMAGE_DECAL_BY_ZONE_VI     = 0x1033B5D5ADC38651ull;  // corroborated (Entity, int, Hash)
 constexpr uint64_t SET_PED_HEAD_OVERLAY_VI               = swapInvertHash(0x48F44967FA05CC1Eull);
 constexpr uint64_t SET_PED_HEAD_OVERLAY_COLOR_VI         = swapInvertHash(0x497BF74A7B9CB952ull);
 
@@ -888,26 +897,57 @@ inline bool isEntityInWater(Entity e) {
     return vh::invoke<BOOL>(h, e) != FALSE;
 }
 
-inline bool requestNamedPtfxAsset(const char* asset) {
-    if (!asset || !*asset) return false;
+inline bool requestNamedPtfxAssetHash(uint32_t assetHash) {
+    if (!assetHash) return false;
     static const uint64_t h = phys_nat_detail::resolveOne(nid::REQUEST_NAMED_PTFX_ASSET_VI, nid::REQUEST_NAMED_PTFX_ASSET_RDR);
     if (!h) return false;
-    vh::invoke<void>(h, asset);
+    vh::invoke<void>(h, static_cast<Hash>(assetHash));
     return true;
+}
+
+inline bool requestNamedPtfxAsset(const char* asset) {
+    if (!asset || !*asset) return false;
+    return requestNamedPtfxAssetHash(joaat(asset));
+}
+
+inline bool hasNamedPtfxAssetLoadedHash(uint32_t assetHash) {
+    if (!assetHash) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::HAS_NAMED_PTFX_ASSET_LOADED_VI);
+    if (!h) return false;
+    return vh::invoke<BOOL>(h, static_cast<Hash>(assetHash)) != FALSE;
 }
 
 inline bool hasNamedPtfxAssetLoaded(const char* asset) {
     if (!asset || !*asset) return false;
-    static const uint64_t h = phys_nat_detail::resolveOne(nid::HAS_NAMED_PTFX_ASSET_LOADED_VI);
+    return hasNamedPtfxAssetLoadedHash(joaat(asset));
+}
+
+inline bool useParticleFxAssetHash(uint32_t assetHash) {
+    if (!assetHash) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::USE_PARTICLE_FX_ASSET_VI);
     if (!h) return false;
-    return vh::invoke<BOOL>(h, asset) != FALSE;
+    vh::invoke<void>(h, static_cast<int>(assetHash));
+    return true;
 }
 
 inline bool useParticleFxAsset(const char* asset) {
     if (!asset || !*asset) return false;
-    static const uint64_t h = phys_nat_detail::resolveOne(nid::USE_PARTICLE_FX_ASSET_VI);
+    return useParticleFxAssetHash(joaat(asset));
+}
+
+inline bool setPedWetnessAmount(Ped ped, float amount) {
+    if (!ped.valid()) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::SET_PED_WETNESS_AMOUNT_VI);
     if (!h) return false;
-    vh::invoke<void>(h, asset);
+    vh::invoke<void>(h, ped, std::clamp(amount, 0.0f, 1.5f));
+    return true;
+}
+
+inline bool startPedWetnessEffect(Ped ped) {
+    if (!ped.valid()) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::START_PED_WETNESS_EFFECT_VI);
+    if (!h) return false;
+    vh::invoke<void>(h, ped);
     return true;
 }
 
@@ -923,29 +963,97 @@ inline void setParticleFxNonLoopedAlpha(float alpha) {
     vh::invoke<void>(h, std::clamp(alpha, 0.0f, 1.0f));
 }
 
+inline int startParticleFxLoopedAtCoord(const char* fxName, Vector3 pos, Vector3 rotDeg, float scale,
+                                        bool xAxis = false, bool yAxis = false, bool zAxis = false) {
+    if (!fxName || !*fxName) return 0;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::START_PTFX_LOOPED_AT_COORD_VI);
+    if (!h) return 0;
+    return vh::invoke<int>(h, static_cast<int>(joaat(fxName)), pos, rotDeg,
+                           std::clamp(scale, 0.02f, 4.0f),
+                           xAxis ? TRUE : FALSE, yAxis ? TRUE : FALSE, zAxis ? TRUE : FALSE,
+                           FALSE, 0);
+}
+
+inline void stopParticleFxLooped(int handle) {
+    if (handle <= 0) return;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::STOP_PTFX_LOOPED_VI);
+    if (!h) return;
+    vh::invoke<void>(h, handle, FALSE);
+}
+
+inline void setParticleFxLoopedColour(int handle, float r, float g, float b) {
+    if (handle <= 0) return;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::SET_PTFX_LOOPED_COLOUR_VI);
+    if (!h) return;
+    vh::invoke<void>(h, handle, std::clamp(r, 0.0f, 1.0f), std::clamp(g, 0.0f, 1.0f), std::clamp(b, 0.0f, 1.0f), FALSE);
+}
+
+inline void setParticleFxLoopedAlpha(int handle, float alpha) {
+    if (handle <= 0) return;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::SET_PTFX_LOOPED_ALPHA_VI);
+    if (!h) return;
+    vh::invoke<void>(h, handle, std::clamp(alpha, 0.0f, 1.0f));
+}
+
+inline int getEntityBoneIndexByName(Entity e, const char* boneName) {
+    if (!e.valid() || !boneName || !*boneName) return -1;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::GET_ENTITY_BONE_INDEX_BY_NAME_VI);
+    if (!h) return -1;
+    return vh::invoke<int>(h, e, static_cast<int>(joaat(boneName)));
+}
+
+inline int startParticleFxLoopedOnEntityBone(const char* fxName, Entity entity, int boneIndex,
+                                             Vector3 offset, Vector3 rotDeg, float scale,
+                                             bool xAxis = false, bool yAxis = false, bool zAxis = false) {
+    if (!fxName || !*fxName || !entity.valid() || boneIndex < 0) return 0;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::START_PTFX_LOOPED_ON_ENTITY_BONE_VI);
+    if (!h) return 0;
+    // GTA VI _START_PTFX_LOOPED_ON_ENTITY_BONE (14 cells -> handle):
+    // (int effectHash, Entity entity, int boneIdx, Vector3 offset, Vector3 rot, float scale, BOOL x, BOOL y, BOOL z, BOOL p9, int p10)
+    return vh::invoke<int>(h, static_cast<int>(joaat(fxName)), entity, boneIndex, offset, rotDeg,
+                           std::clamp(scale, 0.02f, 4.0f),
+                           xAxis ? TRUE : FALSE, yAxis ? TRUE : FALSE, zAxis ? TRUE : FALSE,
+                           FALSE, 0);
+}
+
+inline bool startParticleFxNonLoopedOnEntityBone(const char* fxName, Entity entity, int boneIndex,
+                                                 Vector3 offset, Vector3 rotDeg, float scale,
+                                                 bool xAxis = false, bool yAxis = false, bool zAxis = false) {
+    if (!fxName || !*fxName || !entity.valid() || boneIndex < 0) return false;
+    static const uint64_t h = phys_nat_detail::resolveOne(nid::START_PTFX_NON_LOOPED_ON_BONE_VI);
+    if (!h) return false;
+    return vh::invoke<BOOL>(h, static_cast<Hash>(joaat(fxName)), entity, boneIndex, offset, rotDeg,
+                            std::clamp(scale, 0.02f, 4.0f),
+                            xAxis ? TRUE : FALSE, yAxis ? TRUE : FALSE, zAxis ? TRUE : FALSE,
+                            FALSE, 0) != FALSE;
+}
+
 inline bool startParticleFxNonLoopedAtCoord(const char* fxName, Vector3 pos, Vector3 rotDeg, float scale,
                                             bool xAxis = false, bool yAxis = false, bool zAxis = false) {
     if (!fxName || !*fxName) return false;
     static const uint64_t h = phys_nat_detail::resolveOne(nid::START_PTFX_NON_LOOPED_AT_COORD_VI,
                                                           nid::START_PTFX_NON_LOOPED_AT_COORD_RDR);
     if (!h) return false;
-    vh::invoke<BOOL>(h, fxName, pos.x, pos.y, pos.z, rotDeg.x, rotDeg.y, rotDeg.z,
-                     std::clamp(scale, 0.02f, 3.0f),
-                     xAxis ? TRUE : FALSE, yAxis ? TRUE : FALSE, zAxis ? TRUE : FALSE);
+    // GTA VI _TRIGGER_PARTICLE_FX_NON_LOOPED_AT_COORD (11 cells):
+    // (int effectNameHash, Vector3 coords, Vector3 rot, float scale, BOOL xAxis, BOOL yAxis, BOOL zAxis, BOOL p7, int p8)
+    vh::invoke<int>(h, static_cast<int>(joaat(fxName)), pos, rotDeg,
+                    std::clamp(scale, 0.02f, 3.0f),
+                    xAxis ? TRUE : FALSE, yAxis ? TRUE : FALSE, zAxis ? TRUE : FALSE,
+                    FALSE, 0);
     return true;
 }
 
-inline int addWorldDecal(int decalType, Vector3 pos, Vector3 dir, Vector3 side,
+inline int addWorldDecal(int decalType, Vector3 pos, Vector3 dir, Vector3 /*side*/,
                          float width, float height, float r, float g, float b, float alpha,
                          float timeoutSec) {
     static const uint64_t h = phys_nat_detail::resolveOne(nid::ADD_DECAL_VI);
     if (!h) return 0;
-    return vh::invoke<int>(h, decalType,
-                           pos.x, pos.y, pos.z,
-                           dir.x, dir.y, dir.z,
-                           side.x, side.y, side.z,
-                           width, height, r, g, b, alpha,
-                           timeoutSec, FALSE, FALSE, TRUE);
+    // GTA VI ADD_DECAL (20 cells):
+    // (int p0, Vector3 p1, Entity p2, Vector3 p3, float p4..p11, BOOL p12..p16)
+    const Entity noEnt{};
+    return vh::invoke<int>(h, decalType, pos, noEnt, dir,
+                           width, height, r, g, b, alpha, timeoutSec, 0.0f,
+                           FALSE, FALSE, TRUE, FALSE, FALSE);
 }
 
 inline void removeWorldDecal(int decalHandle) {
@@ -970,7 +1078,7 @@ inline bool clearPedDamageDecalByZone(Ped ped, int zone, const char* decalName) 
     if (!ped.valid() || !decalName || !*decalName) return false;
     static const uint64_t h = phys_nat_detail::resolveOne(nid::CLEAR_PED_DAMAGE_DECAL_BY_ZONE_VI);
     if (!h) return false;
-    vh::invoke<void>(h, ped, zone, decalName);
+    vh::invoke<void>(h, ped, zone, static_cast<int>(joaat(decalName)));
     return true;
 }
 

@@ -833,7 +833,7 @@ public:
         publishSnapshot();
     }
 
-    bool triggerPullout() {
+    bool triggerPullout(bool allowIdleFallback = false) {
         if (!active_ || !currentNode_ || !graph_) return false;
 
         // 1. Explicit autoTransition "pullout"
@@ -856,14 +856,17 @@ public:
             }
         }
 
-        // 3. Fallback: return navigation (priority <= -1000) or random idle node
-        for (size_t i = 0; i < currentNode_->navigations.size(); ++i) {
-            if (currentNode_->navigations[i].priority <= -1000) {
-                if (navigateOption(i)) return true;
+        // 3. Optional fallback to return / random idle node (disabled by default so manual P
+        //    and AutoMode climax never abort to an idle standing pose without climaxing).
+        if (allowIdleFallback) {
+            for (size_t i = 0; i < currentNode_->navigations.size(); ++i) {
+                if (currentNode_->navigations[i].priority <= -1000) {
+                    if (navigateOption(i)) return true;
+                }
             }
-        }
-        if (const SceneNode* idle = graph_->getRandomStartNode(actorCount(), furniture_.type)) {
-            return changeNode(idle);
+            if (const SceneNode* idle = graph_->getRandomStartNode(actorCount(), furniture_.type)) {
+                return changeNode(idle);
+            }
         }
         return false;
     }

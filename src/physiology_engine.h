@@ -707,7 +707,10 @@ public:
                     const float hdgRad = nat::getEntityHeading(spurtEmitterPed_[i]) * (phys::kPi / 180.0f);
                     dir[0] = -std::sin(hdgRad);
                     dir[1] =  std::cos(hdgRad);
-                    dir[2] =  0.18f;
+                    dir[2] =  0.22f;
+                    pos.x += dir[0] * 0.25f;
+                    pos.y += dir[1] * 0.25f;
+                    pos.z += 0.10f;
                 }
                 emitCumPtfxBurst(pos, dir, res.burstScale);
             }
@@ -740,6 +743,17 @@ public:
                 PedPhysRecord& rec = getOrCreate(spurtReceiverPed_[i]);
                 rec.ped = spurtReceiverPed_[i];
                 phys::triggerInflation(rec.infl, cfgInflationStrength_, cfgInflationDurationSec_);
+            }
+        }
+
+        // 1b. Expire active looped PTFX handles
+        for (size_t i = 0; i < loopedPtfx_.size();) {
+            loopedPtfx_[i].remSec -= dt;
+            if (loopedPtfx_[i].remSec <= 0.0f) {
+                nat::stopParticleFxLooped(loopedPtfx_[i].handle);
+                loopedPtfx_.erase(loopedPtfx_.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                ++i;
             }
         }
 
@@ -898,6 +912,10 @@ public:
             nat::removeWorldDecal(wd.handle);
         }
         worldDecals_.clear();
+        for (const auto& lp : loopedPtfx_) {
+            nat::stopParticleFxLooped(lp.handle);
+        }
+        loopedPtfx_.clear();
         for (auto& sp : spurts_) sp.stop();
         if (resetInflation) {
             records_.clear();
@@ -933,6 +951,16 @@ private:
         int   handle = 0;
         float remSec = 0.0f;
     };
+    struct LoopedPtfxEntry {
+        int      handle = 0;
+        float    remSec = 0.0f;
+        uint64_t pedKey = 0;  // 0 = transient burst, non-zero = persistent skin drip on ped
+    };
+
+    // Verified GTA VI 1.0.2.1 PTFX asset hashes from data.rpf/ptfxassetinfo + fxlists.rpf:
+    static constexpr uint32_t kPtfxAssetCodeCore  = 0xC0FE6B9Au;  // code_core (water_splash_obj_*, ped_blood_drips)
+    static constexpr uint32_t kPtfxAssetSubstance = 0x20D7C96Eu;  // anm_csc_eco_monk_substance_{throw_splash,contact_splash,drips}
+    static constexpr uint32_t kPtfxAssetSaliva    = 0x2448F191u;  // anm_css_rmbdp_saliva_spit (squirt + drops)
 
     bool  cfgEnableCumEffects_     = true;
     bool  cfgEnableCumDecals_      = true;
@@ -954,6 +982,7 @@ private:
     Ped                                   spurtReceiverPed_[ppa::kMaxActors]{};
     std::unordered_map<uint64_t, PedPhysRecord> records_;
     std::vector<WorldDecalEntry>          worldDecals_;
+    std::vector<LoopedPtfxEntry>          loopedPtfx_;
 
     PedPhysRecord& getOrCreate(Ped ped) {
         return records_[pedKey(ped)];
@@ -970,61 +999,200 @@ private:
                       sup.ptfx ? 1 : 0, sup.pedDecal ? 1 : 0, sup.worldDecal ? 1 : 0,
                       sup.blush ? 1 : 0);
         logLine(buf);
+        if (cfgEnableCumEffects_ && sup.ptfx) {
+            ensurePtfxAssetRequested();
+        }
     }
 
     void ensurePtfxAssetRequested() {
         if (ptfxRequested_) return;
         ptfxRequested_ = true;
-        nat::requestNamedPtfxAsset("core");
+        nat::requestNamedPtfxAssetHash(kPtfxAssetSaliva);
+        nat::requestNamedPtfxAssetHash(kPtfxAssetSubstance);
+        nat::requestNamedPtfxAssetHash(kPtfxAssetCodeCore);
     }
 
     void emitCumPtfxBurst(Vector3 pos, const float dir[3], float scale) {
         ensurePtfxAssetRequested();
         float rotDeg[3] = {};
         phys::dirToEulerDeg(dir, rotDeg);
-        if (nat::hasNamedPtfxAssetLoaded("core")) {
-            nat::useParticleFxAsset("core");
-            nat::setParticleFxNonLoopedColour(0.96f, 0.95f, 0.92f);
-            nat::setParticleFxNonLoopedAlpha(0.88f);
-            nat::startParticleFxNonLoopedAtCoord("ent_sht_water", pos,
-                                                 Vector3{rotDeg[0], rotDeg[1], rotDeg[2]},
-                                                 scale, false, false, false);
+        const Vector3 rot{rotDeg[0], rotDeg[1], rotDeg[2]};
+
+        const bool salivaReady    = nat::hasNamedPtfxAssetLoadedHash(kPtfxAssetSaliva);
+        const bool substanceReady = nat::hasNamedPtfxAssetLoadedHash(kPtfxAssetSubstance);
+        const bool codeCoreReady  = nat::hasNamedPtfxAssetLoadedHash(kPtfxAssetCodeCore);
+        const char* usedFx        = "none";
+        int loopedHandle          = 0;
+        float usedScale           = 0.0f;
+
+        // Stop previous transient burst handles (keep persistent skin-drip handles with pedKey != 0)
+        for (size_t i = 0; i < loopedPtfx_.size();) {
+            if (loopedPtfx_[i].pedKey == 0) {
+                nat::stopParticleFxLooped(loopedPtfx_[i].handle);
+                loopedPtfx_.erase(loopedPtfx_.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
         }
+
+        // Use _START_PTFX_LOOPED_AT_COORD (verified visible in GTA VI 1.0.2.1; non-looped renders invisibly).
+        // Priority 1: Viscous liquid splash (anm_csc_eco_monk_substance_throw_splash)
+        if (substanceReady) {
+            usedScale = std::clamp(scale * 0.95f, 0.55f, 1.25f);
+            nat::useParticleFxAssetHash(kPtfxAssetSubstance);
+            loopedHandle = nat::startParticleFxLoopedAtCoord(
+                "anm_csc_eco_monk_substance_throw_splash", pos, rot, usedScale, false, false, false);
+            if (loopedHandle > 0) {
+                usedFx = "looped:substance:throw_splash";
+            }
+        }
+        // Priority 2: Saliva spit squirt + droplets (anm_css_rmbdp_saliva_spit)
+        if (loopedHandle <= 0 && salivaReady) {
+            usedScale = std::clamp(scale * 1.85f, 1.15f, 2.40f);
+            nat::useParticleFxAssetHash(kPtfxAssetSaliva);
+            loopedHandle = nat::startParticleFxLoopedAtCoord(
+                "anm_css_rmbdp_saliva_spit", pos, rot, usedScale, false, false, false);
+            if (loopedHandle > 0) {
+                usedFx = "looped:saliva:spit";
+            }
+        }
+        // Note: code_core:water_cannon_jet renders as a rigid horizontal laser rod and
+        // code_core:water_cannon_spray expands into a 3m opaque grey fog cloud even at scale=0.09,
+        // so we intentionally do NOT fall back to either fire-truck water cannon effect.
+        if (loopedHandle > 0) {
+            nat::setParticleFxLoopedColour(loopedHandle, 1.00f, 0.99f, 0.96f);
+            nat::setParticleFxLoopedAlpha(loopedHandle, 0.98f);
+            loopedPtfx_.push_back(LoopedPtfxEntry{loopedHandle, 0.42f, 0});
+        }
+
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "[OStimGTA] Physiology PTFX burst: sal=%d sub=%d cc=%d h=%d fx='%s' pos=(%.2f,%.2f,%.2f) scale=%.2f",
+                      salivaReady ? 1 : 0, substanceReady ? 1 : 0, codeCoreReady ? 1 : 0,
+                      loopedHandle, usedFx, pos.x, pos.y, pos.z, usedScale);
+        logLine(buf);
     }
 
     void applyPendingCumDecals(PedPhysRecord& rec) {
-        // RAGE ped damage zones: 0=Torso, 1=Head, 2=LeftArm, 3=RightArm, 4=LeftLeg, 5=RightLeg
-        static constexpr struct ZoneMap {
-            int   rageZone;
-            float xOff;
-            float yOff;
-            float scale;
-        } kZoneMaps[static_cast<size_t>(phys::CumZone::COUNT)] = {
-            {1, 0.50f, 0.42f, 0.24f},  // Face
-            {0, 0.50f, 0.62f, 0.34f},  // Chest
-            {0, 0.50f, 0.36f, 0.36f},  // Belly
-            {0, 0.50f, 0.45f, 0.36f},  // Back
-            {4, 0.48f, 0.68f, 0.32f},  // Thighs
-            {0, 0.50f, 0.20f, 0.28f},  // Pelvis
+        if (!rec.ped.valid() || !nat::doesEntityExist(rec.ped)) return;
+        ensurePtfxAssetRequested();
+
+        // Map CumZone -> GTA VI bone name (for GET_ENTITY_BONE_INDEX_BY_NAME), fallback bone ID & offset
+        static constexpr struct BoneZoneMap {
+            const char* boneName;
+            int         boneId;
+            float       ox, oy, oz;
+            float       dripScale;
+            float       worldZOff;
+        } kBoneZones[static_cast<size_t>(phys::CumZone::COUNT)] = {
+            {"SKEL_Head",    31086, 0.04f,  0.10f, 0.00f, 1.15f,  0.58f},  // Face (cheeks/mouth/chin)
+            {"SKEL_Spine3",  24818, 0.00f,  0.13f, 0.02f, 1.25f,  0.34f},  // Chest
+            {"SKEL_Spine1",  24816, 0.00f,  0.13f, 0.00f, 1.25f,  0.14f},  // Belly
+            {"SKEL_Spine2",  24817, 0.00f, -0.13f, 0.00f, 1.25f,  0.22f},  // Back
+            {"SKEL_L_Thigh", 58271, 0.02f,  0.09f, 0.00f, 1.10f, -0.25f},  // Thighs
+            {"SKEL_Pelvis",  11816, 0.00f,  0.10f, -0.02f, 1.10f, -0.05f}, // Pelvis
         };
+
+        const uint64_t pk         = pedKey(rec.ped);
+        const bool substanceReady = nat::hasNamedPtfxAssetLoadedHash(kPtfxAssetSubstance);
+        const bool codeCoreReady  = nat::hasNamedPtfxAssetLoadedHash(kPtfxAssetCodeCore);
+
+        bool appliedAny = false;
         for (size_t i = 0; i < static_cast<size_t>(phys::CumZone::COUNT); ++i) {
             if (!rec.cum.dirtyDecalApply[i]) continue;
             rec.cum.dirtyDecalApply[i] = false;
-            const auto& zm = kZoneMaps[i];
+            appliedAny = true;
+
+            const auto& bm = kBoneZones[i];
             const auto& zl = rec.cum.zones[i];
-            const float sc = zm.scale * (0.85f + 0.20f * static_cast<float>(zl.layers));
-            nat::applyPedDamageDecal(rec.ped, zm.rageZone, zm.xOff, zm.yOff, 0.0f,
-                                     sc, std::clamp(zl.intensity, 0.25f, 1.0f),
-                                     std::max(0, zl.layers - 1), true, "splash");
-            if (i == static_cast<size_t>(phys::CumZone::Thighs)) {
-                nat::applyPedDamageDecal(rec.ped, 5 /*RightLeg*/, zm.xOff, zm.yOff, 0.0f,
-                                         sc * 0.9f, std::clamp(zl.intensity, 0.25f, 1.0f),
-                                         std::max(0, zl.layers - 1), true, "splash");
+            int boneIdx = nat::getEntityBoneIndexByName(rec.ped, bm.boneName);
+            if (boneIdx < 0) boneIdx = nat::getPedBoneIndex(rec.ped, bm.boneId);
+
+            const Vector3 off{bm.ox, bm.oy, bm.oz};
+            const Vector3 rot{0.0f, 0.0f, 0.0f};
+            const float layerMult = 0.90f + 0.18f * static_cast<float>(zl.layers);
+
+            // Replace any prior drip emitter on this ped so we don't stack unbounded handles
+            for (size_t j = 0; j < loopedPtfx_.size();) {
+                if (loopedPtfx_[j].pedKey == pk) {
+                    nat::stopParticleFxLooped(loopedPtfx_[j].handle);
+                    loopedPtfx_.erase(loopedPtfx_.begin() + static_cast<ptrdiff_t>(j));
+                } else {
+                    ++j;
+                }
             }
+
+            int dripH = 0;
+            const char* dripFx = "none";
+            if (boneIdx >= 0) {
+                // Attach persistent looped white drips directly to the target skin bone
+                if (substanceReady) {
+                    nat::useParticleFxAssetHash(kPtfxAssetSubstance);
+                    dripH = nat::startParticleFxLoopedOnEntityBone(
+                        "anm_csc_eco_monk_substance_drips",
+                        rec.ped, boneIdx, off, rot, bm.dripScale * layerMult);
+                    if (dripH > 0) dripFx = "bone:substance:drips";
+                }
+                if (dripH <= 0 && codeCoreReady) {
+                    nat::useParticleFxAssetHash(kPtfxAssetCodeCore);
+                    dripH = nat::startParticleFxLoopedOnEntityBone(
+                        "ped_blood_drips",
+                        rec.ped, boneIdx, off, rot, bm.dripScale * layerMult);
+                    if (dripH > 0) dripFx = "bone:code_core:ped_blood_drips";
+                }
+            } else {
+                // World-coord fallback if bone index didn't resolve
+                Vector3 wp = nat::getEntityCoords(rec.ped);
+                wp.z += bm.worldZOff;
+                if (substanceReady) {
+                    nat::useParticleFxAssetHash(kPtfxAssetSubstance);
+                    dripH = nat::startParticleFxLoopedAtCoord(
+                        "anm_csc_eco_monk_substance_drips", wp, rot, bm.dripScale * layerMult);
+                    if (dripH > 0) dripFx = "coord:substance:drips";
+                }
+                if (dripH <= 0 && codeCoreReady) {
+                    nat::useParticleFxAssetHash(kPtfxAssetCodeCore);
+                    dripH = nat::startParticleFxLoopedAtCoord(
+                        "ped_blood_drips", wp, rot, bm.dripScale * layerMult);
+                    if (dripH > 0) dripFx = "coord:code_core:ped_blood_drips";
+                }
+            }
+
+            if (dripH > 0) {
+                nat::setParticleFxLoopedColour(dripH, 1.00f, 0.99f, 0.97f);
+                nat::setParticleFxLoopedAlpha(dripH, 0.98f);
+                const float persistSec = std::clamp(cfgCumDurationSec_, 15.0f, 60.0f);
+                loopedPtfx_.push_back(LoopedPtfxEntry{dripH, persistSec, pk});
+            }
+
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "[OStimGTA] Physiology skin drip: zone=%zu bone=%d h=%d fx='%s' scale=%.2f",
+                          i, boneIdx, dripH, dripFx, bm.dripScale * layerMult);
+            logLine(buf);
+        }
+
+        // 3. Boost visible wet skin sheen on the receiver (cleared cleanly by CLEAN_ACTORS / water wash)
+        if (appliedAny) {
+            nat::setPedSweat(rec.ped, 95.0f);
+            nat::setPedWetnessHeight(rec.ped, 1.0f);
+            nat::setPedWetnessAmount(rec.ped, 0.92f);
+            nat::startPedWetnessEffect(rec.ped);
+            rec.sb.appliedWetness   = true;
+            rec.sb.lastAppliedSweat = 0.95f;
         }
     }
 
     void clearPedCumDecals(PedPhysRecord& rec) {
+        const uint64_t pk = pedKey(rec.ped);
+        for (size_t i = 0; i < loopedPtfx_.size();) {
+            if (loopedPtfx_[i].pedKey == pk) {
+                nat::stopParticleFxLooped(loopedPtfx_[i].handle);
+                loopedPtfx_.erase(loopedPtfx_.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
         if (rec.ped.valid() && nat::doesEntityExist(rec.ped)) {
             for (int z = 0; z <= 5; ++z) {
                 nat::clearPedDamageDecalByZone(rec.ped, z, "splash");
