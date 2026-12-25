@@ -18,6 +18,13 @@
 #include <windows.h>
 #include "main.h"
 
+#ifdef OSTIM_PENGVIN
+#include <filesystem>
+static std::string soDir, hostDataDir;
+extern "C" const char* pv_get_so_dir() { return soDir.c_str(); }
+extern "C" const char* pv_get_data_dir() { return hostDataDir.c_str(); }
+#endif
+
 // Minimal ViceHook SDK stubs required by headers in standalone test binary
 extern "C" {
 void* getGameBase() { return nullptr; }
@@ -363,6 +370,38 @@ static void testEquipProps() {
     CHECK(!mgr.isStraponActiveForSlot(0) && !skelStrapon[0] && mgr.activeProps().empty());
 }
 
+#ifdef OSTIM_PENGVIN
+static void testPengvinAssetDiscovery() {
+    namespace fs = std::filesystem;
+    std::string tmp = (fs::temp_directory_path() / "ostim-layout-XXXXXX").string();
+    CHECK(mkdtemp(tmp.data()) != nullptr);
+    const fs::path root(tmp);
+    const auto mod = root / "mods" / "plugin";
+    soDir = (root / "bin" / "plugin").string();
+    hostDataDir = (root / "user").string();
+    auto expect = [&](const fs::path& assets) {
+        fs::create_directories(assets / "animations");
+        OStimConfig cfg{};
+        cfg.resolveDataDir(mod.string());
+        CHECK(cfg.dataDir == assets.string());
+        fs::remove(assets / "animations");
+    };
+    expect(mod);
+    for (const char* name : {"OStimGTA", "ostimgta", "OstimGTA", "OStim", "ostim"}) {
+        expect(mod / name);
+    }
+    expect(fs::path(soDir) / "OStimGTA");
+    expect(soDir);
+    expect(hostDataDir);
+    expect(fs::path(hostDataDir) / "ostimgta");
+    expect(mod.parent_path() / "OStimGTA");
+    expect(fs::path(soDir).parent_path() / "OStimGTA");
+    soDir.clear();
+    hostDataDir.clear();
+    fs::remove_all(root);
+}
+#endif
+
 // Config [LivingWorld] round-trip test
 static void testConfigLivingWorldIni() {
     const std::string cfgDir = "/tmp/ostim_test_cfg_dir";
@@ -411,6 +450,9 @@ int main() {
     testPrivateArchive();
     testEquipProps();
     testConfigLivingWorldIni();
+#ifdef OSTIM_PENGVIN
+    testPengvinAssetDiscovery();
+#endif
     std::cout << "[PASS] All Block 5 Living World unit tests passed (" << g_passed << " assertions).\n";
     return 0;
 }
