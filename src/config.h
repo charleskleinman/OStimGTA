@@ -563,12 +563,44 @@ struct OStimConfig {
             return;
         }
 #ifdef OSTIM_PENGVIN
-        // PengVIn mod folders may place animations/, data/, icons/ directly alongside libostimgta.so.
-        const std::string directModCand = stripSlash(dllDir);
-        if (!directModCand.empty() && isValidDataDir(directModCand)) {
-            dataDir = directModCand;
-            return;
-        }
+        // PengVIn layouts: assets may live in OStimGTA/ (or case variants) inside mod_dir,
+        // beside the .so on disk (dladdr), inside host->data_dir, directly in mod_dir,
+        // or in the parent mods/ folder (mods/OStimGTA, matching Windows layout).
+        auto tryNamedSubdirs = [&](const std::string& root) -> bool {
+            const std::string base = stripSlash(root);
+            if (base.empty()) return false;
+            static constexpr const char* kNames[] = {"OStimGTA", "ostimgta", "OstimGTA", "OStim", "ostim"};
+            for (const char* name : kNames) {
+                const std::string cand = base + "/" + name;
+                if (isValidDataDir(cand)) {
+                    dataDir = cand;
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto tryDirect = [&](const std::string& root) -> bool {
+            const std::string base = stripSlash(root);
+            if (!base.empty() && isValidDataDir(base)) {
+                dataDir = base;
+                return true;
+            }
+            return false;
+        };
+        auto parentOf = [&](const std::string& p) -> std::string {
+            const std::string s = stripSlash(p);
+            const size_t slash = s.find_last_of('/');
+            return (slash != std::string::npos && slash > 0) ? s.substr(0, slash) : std::string();
+        };
+
+        const std::string soDir   = pv_get_so_dir() ? std::string(pv_get_so_dir()) : std::string();
+        const std::string pvData  = pv_get_data_dir() ? std::string(pv_get_data_dir()) : std::string();
+
+        if (tryNamedSubdirs(dllDir) || tryDirect(dllDir)) return;
+        if (tryNamedSubdirs(soDir)  || tryDirect(soDir))  return;
+        if (tryNamedSubdirs(pvData) || tryDirect(pvData)) return;
+        if (tryNamedSubdirs(parentOf(dllDir))) return;
+        if (tryNamedSubdirs(parentOf(soDir)))  return;
 #endif
 
         if (!gameDir.empty()) {

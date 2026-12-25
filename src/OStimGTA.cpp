@@ -243,6 +243,21 @@ static std::string dirOfModule(HMODULE mod) {
     return s;
 }
 
+static std::string pjoin(const std::string& a, const char* b) {
+    std::string r = a;
+#ifdef OSTIM_PENGVIN
+    const char sep = '/';
+    for (char& c : r) if (c == '\\') c = '/';
+#else
+    const char sep = '\\';
+#endif
+    if (!r.empty() && r.back() != '/' && r.back() != '\\') r.push_back(sep);
+    for (const char* p = b; *p; ++p) {
+        r.push_back((*p == '\\' || *p == '/') ? sep : *p);
+    }
+    return r;
+}
+
 static void ensureDirRecursive(const std::string& dir) {
     if (dir.empty()) return;
     size_t pos = 0;
@@ -807,9 +822,9 @@ static void dumpPlayerSkeleton() {
     }
 
     const std::string outDir = !g_dllDir.empty() ? g_dllDir
-                             : (!g_gameDir.empty() ? (g_gameDir + "\\mods") : std::string("."));
+                             : (!g_gameDir.empty() ? pjoin(g_gameDir, "mods") : std::string("."));
     ensureDirRecursive(outDir);
-    const std::string outPath = outDir + "\\OStimGTA_skeleton_dump.json";
+    const std::string outPath = pjoin(outDir, "OStimGTA_skeleton_dump.json");
 
     int boneCount = 0;
     const bool ok = skel::dumpSkeletonToJson(player, outPath, &boneCount);
@@ -959,7 +974,7 @@ static void tickPoseRecorder(ULONGLONG nowMs) {
             showNotification("Запись поз: скелет игрока не найден");
             return;
         }
-        const std::string path = g_dllDir + "\\OStimGTA_pose_rec.csv";
+        const std::string path = pjoin(g_dllDir, "OStimGTA_pose_rec.csv");
         if (fopen_s(&f, path.c_str(), "w") != 0) f = nullptr;
         if (!f) { showNotification("Запись поз: не удалось открыть файл"); return; }
         std::fprintf(f, "ms");
@@ -996,7 +1011,7 @@ static void tickPoseRecorder(ULONGLONG nowMs) {
             cr.skelBuf = sv.buf;
             cr.nSlots  = sv.n;
             cr.comps   = 0;
-            const std::string cpath = g_dllDir + "\\OStimGTA_collider_rec.csv";
+            const std::string cpath = pjoin(g_dllDir, "OStimGTA_collider_rec.csv");
             if (fopen_s(&fc, cpath.c_str(), "w") != 0) fc = nullptr;
             if (fc) {
                 std::fprintf(fc, "ms,comp,count");
@@ -1078,7 +1093,7 @@ static void tickAutoSkeletonDump(ULONGLONG nowMs) {
     if (s_done || !g_engineReady || nowMs < s_nextMs) return;
     s_nextMs = nowMs + 1000ULL;
 
-    const std::string outPath = g_dllDir + "\\OStimGTA_skeleton_dump.json";
+    const std::string outPath = pjoin(g_dllDir, "OStimGTA_skeleton_dump.json");
     if (g_dllDir.empty() || GetFileAttributesA(outPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
         s_done = true;
         return;
@@ -4727,25 +4742,8 @@ static void scriptMain() {
     if (!g_engineReady && addr::g_resolution.decision == addr::Decision::SignatureResolved) {
         addr::g_resolution.decision = addr::Decision::Refused;  // validation failed: trust none of the addresses
     }
-    if (g_engineReady) {
-        const bool camHookOk = cam_hook::install(gameBase);
-        logf("CamPerFrameHook: installed=%d (rva=0x%08X)", camHookOk ? 1 : 0, cam_hook::kCamUpdateRva);
-    }
 
-    auto pjoin = [](const std::string& a, const char* b) -> std::string {
-        std::string r = a;
-#ifdef OSTIM_PENGVIN
-        const char sep = '/';
-        for (char& c : r) if (c == '\\') c = '/';
-#else
-        const char sep = '\\';
-#endif
-        if (!r.empty() && r.back() != '/' && r.back() != '\\') r.push_back(sep);
-        for (const char* p = b; *p; ++p) {
-            r.push_back((*p == '\\' || *p == '/') ? sep : *p);
-        }
-        return r;
-    };
+    bool camHookAttempted = false;
     if (g_cfg.dumpSignatureBytes && !g_dllDir.empty()) {
         addr::dumpKnownBytes(gameBase, pjoin(g_dllDir, "OStimGTA_signature_bytes.txt"), &skel::skelLog);
     }
@@ -5269,6 +5267,11 @@ static void scriptMain() {
         const bool menuOpen        = (curPanel != ui::UiPanel::NONE && curPanel != ui::UiPanel::HUD_ONLY);
         const bool typingOrRebind  = g_ui.isTextInputActive() || (g_ui.rebindCaptureIndex() >= 0);
         const int  wheelDelta      = hooks::kb_filter::consumeWheelDelta();
+        if (g_engineReady && !camHookAttempted && (g_freeCam.isActive() || g_cineCam.isActive())) {
+            camHookAttempted = true;
+            const bool ok = cam_hook::install(gameBase);
+            logf("CamPerFrameHook: installed=%d (rva=0x%08X)", ok ? 1 : 0, cam_hook::kCamUpdateRva);
+        }
         const bool camHookActive = cam_hook::isInstalled();
         if (g_freeCam.isActive()) {
             if (g_cineCam.isActive()) {
@@ -5477,6 +5480,9 @@ static void uiScriptMain() {
         if (g_stopping.load(std::memory_order_relaxed)) break;
         pollNavAutoRepeat();  // own accelerated menu scroll while a key is held
         active = g_ui.renderFrame() || g_sceneActive.load(std::memory_order_relaxed);
+#ifdef OSTIM_PENGVIN
+        pv_commit_ui_frame();
+#endif
     }
 }
 
@@ -5500,6 +5506,7 @@ extern "C" void ostim_pengvin_detach(void* modHandle, bool processTerminating) {
     g_stopping.store(true, std::memory_order_release);
     SetEnvironmentVariableA("__OSTIMGTA_MENU_OPEN", "0");
     SetEnvironmentVariableA("__OSTIMGTA_SCENE_ACTIVE", "0");
+    if (ostim::cam_hook::isInstalled()) ostim::cam_hook::shutdown(ostim::skel::g_base, processTerminating);
     ostim::cloth::shutdown(ostim::skel::g_base, processTerminating);
     ostim::hair_fix::shutdown(ostim::skel::g_base, processTerminating);
     ostim::smh::shutdown(ostim::skel::g_base, processTerminating);
