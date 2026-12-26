@@ -7780,6 +7780,21 @@ public:
         if (changed) publishAll();
     }
 
+    // Holds or resumes one thread group's clips; the other groups keep playing (PhotoMode's freeze is for everyone).
+    void setThreadActorsPaused(uint8_t threadGroupId, bool paused) {
+        const double nowSec = math::qpcSeconds();
+        bool changed = false;
+        for (int i = 0; i < kMaxActors; ++i) {
+            if (!slots_[i].occupied || !slots_[i].pose.active || !slots_[i].pose.clip) continue;
+            if (slots_[i].pose.threadGroupId != threadGroupId || slots_[i].pose.playing == !paused) continue;
+            slots_[i].pose.anchorClipTime = evalActorClipTime(slots_[i].pose, nowSec);
+            slots_[i].pose.anchorQpcSec   = nowSec;
+            slots_[i].pose.playing        = !paused;
+            changed = true;
+        }
+        if (changed) publishAll();
+    }
+
     void setAllActorsSpeed(float newSpeed) {
         setThreadActorsSpeed(0, newSpeed);
     }

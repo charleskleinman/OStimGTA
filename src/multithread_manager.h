@@ -342,6 +342,40 @@ public:
         return !outPayload.actors.empty();
     }
 
+    // ---- External API: a scene for two given people (no search, no automatic choice of who) ----
+    // Returns the slot index, or -1 with the reason.
+    int startExternalScene(const std::vector<Ped>& pair,
+                           const SceneNode* startNode,
+                           GraphTable& graph,
+                           AlignmentDB& align,
+                           const std::function<ThreadCallbacks(uint8_t groupId)>& cbFactory,
+                           std::string* outReason = nullptr) {
+        const auto fail = [&](const char* why) { if (outReason) *outReason = why; return -1; };
+        if (pair.size() != 2 || !startNode) return fail("No compatible 2P scene");
+        for (const Ped& p : pair) {
+            if (!safety::isAdultLivingHumanPed(p)) return fail("Adults only");
+            if (isPedInAnyBgThread(p)) return fail("Already in a scene");
+        }
+        int idx = -1;
+        for (int i = 0; i < maxBgThreads_ && idx < 0; ++i) if (!slots_[i].thread.isActive()) idx = i;
+        if (idx < 0) return fail("Max background threads active");
+        FurnitureSpot spot{};
+        const auto spots = FurnitureScanner::scanNearby(pair[0], 2.0f);
+        if (!spots.empty()) spot = spots[0];  // Current Ground ("none"), as in spawnNearbyBgScene
+        BgSlot& slot = slots_[idx];
+        slot.thread.setBackgroundMode(true, groupIdForSlot(idx));
+        ThreadCallbacks cb = cbFactory ? cbFactory(groupIdForSlot(idx)) : ThreadCallbacks{};
+        cb.onNotify = nullptr;
+        if (!slot.thread.start(pair, spot.valid ? &spot : nullptr, startNode, graph, align, cb)) {
+            return fail("Failed to start background thread");
+        }
+        slot.ageSec         = 0.0f;
+        slot.maxDurationSec = kMaxBgDurationSec;
+        return idx;
+    }
+
+    OStimThread& externalThread(int bgIdx) { return slots_[std::clamp(bgIdx, 0, kMaxBgThreads - 1)].thread; }
+
     void stopThread(int bgIdx, bool redress = true) {
         if (bgIdx < 0 || bgIdx >= kMaxBgThreads) return;
         if (slots_[bgIdx].thread.isActive()) {
